@@ -9,6 +9,10 @@ description = "Native non-destructive video editor for OpenQuartz"
 
 [workspace]
 
+[patch.crates-io]
+# Keep one oq-media instance for Studio and open_quartz until the encoder fix ships in a release.
+oq-media = { git = "https://github.com/sanitor/oq-media.git", rev = "91cb49f3e3cd29dbce5dc72533d205323ccfc779" }
+
 [features]
 ui-automation = ["slint/mcp"]
 

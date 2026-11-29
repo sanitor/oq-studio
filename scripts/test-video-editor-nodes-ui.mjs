@@ -333,7 +333,8 @@ const correctorNode = (data, id) => graphFor(data, 'red.mp4').nodes.find(node =>
 async function correctorValue(value) {
   await client.waitFor(async () => {
     try {
-      return (await client.find({ label: CORRECTOR_EXPOSURE, role: 'TextInput', visible: false })).accessibleValue === Number(value).toFixed(4);
+      const inputs = await client.byLabel(CORRECTOR_EXPOSURE, { role: 'TextInput', visible: false });
+      return inputs.length === 1 && inputs[0].accessibleValue === Number(value).toFixed(4);
     } catch (error) { if (/destroyed|stale/i.test(error.message)) return false; throw error; }
   }, { description: `committed native Corrector exposure ${value}` });
 }
@@ -488,15 +489,16 @@ async function runVideoCases() {
     assert(graph.edges.some(edge => edge.source === customId && edge.target === 'output'));
   }, { core: true });
   await step('Bad shader syntax preserves the last valid frame and saved document', async () => {
+    const pipelineErrors = () => client.byLabel('Pipeline error', { role: 'Text' });
     await selectNode(customId);
     const before = await save();
-    assert.equal((await client.byLabel('Pipeline error')).length, 0);
+    assert.equal((await pipelineErrors()).length, 0);
     await setShader(BAD);
-    await client.waitFor(async () => (await client.byLabel('Pipeline error')).length === 1, { description: 'visible real compiler error' });
+    await client.waitFor(async () => (await pipelineErrors()).length === 1, { description: 'visible real compiler error' });
     assert.equal((await client.find({ label: 'Shader source', role: 'TextInput', visible: false })).accessibleValue, BAD);
     await snapshot('13-rejected-shader-retains-green', 'green');
     await activate('Discard changes');
-    await client.waitFor(async () => (await client.byLabel('Pipeline error')).length === 0 && (await client.byLabel('Discard changes', { role: 'Button' })).length === 0, { description: 'discard restores clean valid shader' });
+    await client.waitFor(async () => (await pipelineErrors()).length === 0 && (await client.byLabel('Discard changes', { role: 'Button' })).length === 0, { description: 'discard restores clean valid shader' });
     assert.equal((await client.find({ label: 'Shader source', role: 'TextInput', visible: false })).accessibleValue, GREEN);
     assert.deepEqual(await save(), before, 'Rejected shader must not change the serialized document');
   });
@@ -642,10 +644,11 @@ async function runVideoCases() {
     assert.equal((await client.byLabel('Shader source', { role: 'TextInput', visible: false })).length, 0, 'Native Corrector must not expose a shader disguise');
     assert.deepEqual(await save(), correctorSaved);
     await click('PLAY');
-    await client.waitFor(async () => (await client.byLabel('PAUSE', { role: 'Button' })).length === 1, { description: 'playing transport before Corrector gesture' });
+    const transportShows = async label => (await client.query({ id: 'EditorWindow::play_pause', label })).length === 1;
+    await client.waitFor(() => transportShows('PAUSE'), { description: 'playing transport before Corrector gesture' });
     const playingInput = await revealInspector(CORRECTOR_EXPOSURE);
     await client.click(playingInput); await client.setValue(playingInput, '-1');
-    await client.waitFor(async () => (await client.byLabel('PLAY', { role: 'Button' })).length === 1, { description: 'Corrector gesture publishes paused transport' });
+    await client.waitFor(() => transportShows('PLAY'), { description: 'Corrector gesture publishes paused transport' });
     await client.activate(await revealInspector('Cancel Corrector gesture', 'Button'));
     await correctorValue(-2);
     assert.deepEqual(await save(), correctorSaved, 'Pausing and cancelling must not change accepted clip parameters');

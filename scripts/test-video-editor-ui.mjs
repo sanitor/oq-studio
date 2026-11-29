@@ -59,7 +59,20 @@ async function buttons(label) {
     catch (error) { if (!/destroyed|stale/i.test(error.message)) throw error; }
   }, { description: `stable controls for ${label}` });
 }
-async function click(label,last=false){const items=await buttons(label);assert(items.length,`Missing UI button ${label}`);await client.click(last?items.at(-1):items[0]);}
+async function click(label, last = false) {
+  await client.waitFor(async () => {
+    const items = await buttons(label);
+    const button = last ? items.at(-1) : items[0];
+    if (!button) return false;
+    try {
+      await client.click(button);
+      return true;
+    } catch (error) {
+      if (!/element handle for click refers to element that was destroyed/i.test(error.message)) throw error;
+      return false;
+    }
+  }, { description: `click ${label}` });
+}
 async function fileAction(action, path, submit) {
   await click(action);
   const input = await client.waitFor(async () => {
@@ -71,7 +84,13 @@ async function fileAction(action, path, submit) {
 }
 const timeline=async name=>(await buttons(name)).filter(item=>item.accessibleDescription?.startsWith('Timeline start'));
 const assetCard=async name=>{const cards=(await buttons(name)).filter(item=>item.typeNamesAndIds?.some(type=>type.typeName==='AssetCard'));assert.equal(cards.length,1,`Expected one media card ${name}`);return cards[0];};
-async function waitState(fragment){return client.waitFor(async()=> (await state()).includes(fragment),{description:fragment});}
+async function waitState(fragment, options) {
+  return client.waitFor(async () => {
+    const current = await state();
+    if (fragment === 'Export complete' && current.includes('Export failed')) throw Error(current);
+    return current.includes(fragment);
+  }, { description: fragment, ...options });
+}
 async function previewHasColor(png,color){const preview=await client.find({label:'Video preview',role:'Image'});const image=decodePng(png);const window=await client.windowProperties();const scale=window.scaleFactor||1;const sx=image.width/(window.size.width/scale),sy=image.height/(window.size.height/scale);const x=Math.floor(((preview.absolutePosition.x||0)+preview.size.width/2)*sx);const y=Math.floor(((preview.absolutePosition.y||0)+preview.size.height/2)*sy);let hits=0;for(let dy=-15;dy<15;dy++)for(let dx=-15;dx<15;dx++){const at=((y+dy)*image.width+x+dx)*image.channels;const [r,g,b]=image.pixels.subarray(at,at+3);if(color==='red'?r>220&&g<25&&b<25:color==='blue'?b>220&&r<25&&g<25:color==='magenta'?r>220&&b>220&&g<25:color==='blend'?r>=178&&r<=196&&g<25&&b>=178&&b<=196:color==='three-quarter'?r>=218&&r<=234&&g<25&&b>=125&&b<=150:r<5&&g<5&&b<5)hits++;}return hits>=890;}
 async function snapshot(name,color){const path=join(output,`${name}.png`);const png=await client.screenshot(path);report.screenshots.push(path);if(color)assert(await previewHasColor(png,color),`${name}: wrong visible ${color} pixels`);return png;}
 async function expectColor(color) {
@@ -353,10 +372,10 @@ async function hardwareDeliveryRoundTrip() {
     await click('ADD CLIP'); await waitState('audio clips 1');
     const profile = () => client.find({ label: 'Export color profile', role: 'Combobox' });
     const labels = ['SDR Rec.709', 'HDR10', 'HLG'];
-    for (const [name, index, codec, transfer] of [
-      ['sdr', 0, /Video: h264/, 'bt709'],
-      ['hdr10', 1, /Video: hevc \(Main 10\)/, 'smpte2084'],
-      ['hlg', 2, /Video: hevc \(Main 10\)/, 'arib-std-b67'],
+    for (const [name, index, codec, transfer, frameCount] of [
+      ['sdr', 0, /Video: h264/, 'bt709', 40],
+      ['hdr10', 1, /Video: hevc \(Main 10\)/, 'smpte2084', 6],
+      ['hlg', 2, /Video: hevc \(Main 10\)/, 'arib-std-b67', 6],
     ]) {
       const target = join(output, name + '.mp4');
       await click('EXPORT');
@@ -371,7 +390,7 @@ async function hardwareDeliveryRoundTrip() {
         await client.key('\n');
       }
       assert((await profile()).accessibleValue.startsWith(labels[index]));
-      await client.setValue(await client.find({ label: 'Export end frame (exclusive)', role: 'TextInput' }), '6');
+      await client.setValue(await client.find({ label: 'Export end frame (exclusive)', role: 'TextInput' }), String(frameCount));
       await client.setValue(await client.find({ label: 'File path', role: 'TextInput' }), target);
       await click('Export MP4');
       await client.waitFor(async () => {
@@ -385,7 +404,7 @@ async function hardwareDeliveryRoundTrip() {
       assert.match(probe.stderr, codec);
       assert.match(probe.stderr, /Audio: aac/);
       assert(probe.stderr.includes(transfer), probe.stderr);
-      assert.equal([...probe.stderr.matchAll(/\bn:\s+\d+ pts:/g)].length, 6);
+      assert.equal([...probe.stderr.matchAll(/\bn:\s+\d+ pts:/g)].length, frameCount);
       if (name === 'hdr10') assert((await readFile(target)).includes(Buffer.from('mdcv')));
     }
     const cancelled = join(output, 'cancelled-delivery.mp4');
@@ -425,6 +444,7 @@ async function proxyCacheAndCancellation() {
    const remaining = await entries();
    assert(cached.every(name => remaining.includes(name)), 'Cancellation removed a verified cached proxy');
    assert(!remaining.some(name => name.startsWith('.building')), 'Cancellation left a partial proxy file');
+   await client.setValue(await client.find({ label: 'Search media', role: 'TextInput' }), 'proxy-batch-blue.mp4');
    await client.click(await assetCard('proxy-batch-blue.mp4'));
    await expectColor('blue');
    await fileAction('SAVE AS', join(output, 'proxy-cancel.oqvideo.json'), 'Save project');
@@ -3433,8 +3453,7 @@ async function personMatteRoundTrip() {
     await close(); await launch(saved); await waitState('clips 3');
     await waitMatte();
     await fileAction('EXPORT', exported, 'Export MP4');
-    await client.waitFor(async () => (await state()).includes('Export complete'),
-      { description: 'GPU Person Matte export completes', timeoutMs: 180000 });
+    await waitState('Export complete', { description: 'GPU Person Matte export completes', timeoutMs: 180000 });
     for (const time of ['0', '0.75', '2.5']) {
       const rgb = execFileSync(ffmpeg, ['-v', 'error', '-ss', time, '-i', exported, '-frames:v', '1',
         '-vf', 'scale=320:180', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-']);
@@ -3889,5 +3908,12 @@ try {
     if (!audioOnly) await seekCloseRoundTrip();
   }
   report.passed=true;
-}catch(error){report.error=error.stack;try{await client.screenshot(join(output,'failure.png'));await writeFile(join(output,'failure-tree.json'),JSON.stringify(await client.tree(),null,2));}catch{}throw error;
+} catch (error) {
+  report.error = error.stack;
+  if (child) await writeFile(join(output, 'application-failure.log'), stdout + stderr).catch(() => {});
+  try {
+    await client.screenshot(join(output, 'failure.png'));
+    await writeFile(join(output, 'failure-tree.json'), JSON.stringify(await client.tree(), null, 2));
+  } catch {}
+  throw error;
 }finally{await writeFile(join(output,'result.json'),JSON.stringify(report,null,2));await writeHtmlReport(output,report,{...report,caseDefinitions:report.caseDefinitions});if(child)child.kill('SIGTERM');console.log(`[video-editor] Evidence: ${output}`);}

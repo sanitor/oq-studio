@@ -1312,7 +1312,7 @@ export component EditorWindow inherits Window {
                                 spacing: 6px; cross-axis-alignment: center;
                                 Rectangle { horizontal-stretch: 1; }
                                 ToolButton { label: "PREVIOUS"; symbol: ActionSymbol.previous; tooltip-text: "Previous frame"; clicked => { editor_focus.focus(); root.step_frame(-1); } }
-                                ToolButton { label: root.playing ? "PAUSE" : "PLAY"; symbol: root.playing ? ActionSymbol.pause : ActionSymbol.play; tooltip-text: root.playing ? "Pause" : "Play"; selected: root.playing; clicked => { editor_focus.focus(); root.playback(root.playing ? "pause" : "play"); } }
+                                play_pause := ToolButton { label: root.playing ? "PAUSE" : "PLAY"; symbol: root.playing ? ActionSymbol.pause : ActionSymbol.play; tooltip-text: root.playing ? "Pause" : "Play"; selected: root.playing; clicked => { editor_focus.focus(); root.playback(root.playing ? "pause" : "play"); } }
                                 ToolButton { label: "NEXT"; symbol: ActionSymbol.next; tooltip-text: "Next frame"; clicked => { editor_focus.focus(); root.step_frame(1); } }
                                 Rectangle { horizontal-stretch: 1; }
                                 Text { text: root.timecode; accessible-label: "Current timecode"; color: Theme.accent-text; font-size: 12px; vertical-alignment: center; }

@@ -3837,8 +3837,7 @@ dependencies = [
 [[package]]
 name = "oq-media"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b930b369d76efab1be0506a6abd0f27e33a93ddd8090fae39568ed64662246c"
+source = "git+https://github.com/sanitor/oq-media.git?rev=91cb49f3e3cd29dbce5dc72533d205323ccfc779#91cb49f3e3cd29dbce5dc72533d205323ccfc779"
 dependencies = [
  "ffmpeg-next",
  "windows",
