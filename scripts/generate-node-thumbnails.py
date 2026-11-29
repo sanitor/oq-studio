@@ -136,7 +136,7 @@ def main(model_path):
     # A second branch from the same still gives compositors non-identical inputs.
     alternate = renderer.texture(landscape.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
                                  .resize((SIZE, SIZE), Image.Resampling.LANCZOS))
-    catalog = json.loads((ROOT / "crates/open_quartz/src/project/shader_catalog.json").read_text(encoding="utf-8"))
+    catalog = json.loads((ROOT / "apps/open_quartz_slint/ui/assets/shader_catalog.json").read_text(encoding="utf-8"))
     presets = {group["category"]: group["items"] for group in catalog["groups"]}
     composites = (EDITOR / "src/clip_pipeline.rs").read_text(encoding="utf-8")
 

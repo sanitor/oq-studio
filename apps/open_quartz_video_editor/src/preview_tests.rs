@@ -84,7 +84,7 @@ mod tests {
         crate::media::configure_runtime().unwrap();
         let (mut bridge, _configuration, _) = PreviewBridge::new().unwrap();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/oq-media/tests/source-time.mp4");
+            .join("../../tests/fixtures/source-time.mp4");
         let mut asset = crate::media::probe(&path).unwrap();
         let mut request = PreviewRequest { managed_output: false, managed_view: false, sequence_grade: Default::default(), layers: Vec::new(),
             ticket: 1,

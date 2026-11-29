@@ -717,7 +717,7 @@ Phase0～5已提交；Phase6独立应用、完整窗口编辑工作流和本轮�
 
 | 不变量 | case / oracle / 结果 |
 |---|---|
-| 保留原PTS/time base、VFR/B-frame/long-GOP、nonzero origin、目标边界/EOF、重复lease/顺序cursor/backseek epoch/cancel/reset；采样帧正确 | `oq-media/tests::source_time_access_matches_software_pts_and_frame_markers` 对固定自生成64×64 H.264标记样本的VideoToolbox实际 surface，逐帧匹配另一 FFmpeg software decode 的showinfo PTS与亮度checksum；时间base 1/1000、起点2s、可变duration、含B帧。样本[SHA256 dc6d398a48575e0e3d731c9b28aa8eb1e872a0abad83fa09783213bc04c9b5ee](../../crates/oq-media/tests/source-time.mp4)，MIT自生成、无第三方影像；构造命令[在README](../../crates/oq-media/README.md) |
+| 保留原PTS/time base、VFR/B-frame/long-GOP、nonzero origin、目标边界/EOF、重复lease/顺序cursor/backseek epoch/cancel/reset；采样帧正确 | `oq-media/tests::source_time_access_matches_software_pts_and_frame_markers` 对固定自生成64×64 H.264标记样本的VideoToolbox实际 surface，逐帧匹配另一 FFmpeg software decode 的showinfo PTS与亮度checksum；时间base 1/1000、起点2s、可变duration、含B帧。样本[SHA256 dc6d398a48575e0e3d731c9b28aa8eb1e872a0abad83fa09783213bc04c9b5ee](../../tests/fixtures/source-time.mp4)，MIT自生成、无第三方影像；构造命令[在README](../../crates/oq-media/README.md) |
 | Composition clock→指定source frame→Metal import→GPU graph output，stamp无时间伪造，EOF不交付旧帧 | `execution::pipeline::tests::exact_video_demand_carries_vfr_pts_through_gpu_and_seek_epoch`：targets 0/0.5/repeat/1.0后退(epoch2)/回源0(epoch3)，PTS与独立marker像素一致，检查 exact VideoToolbox copy bytes=0；loop跨EOF时PTS周期重置，non-loop EOF失败单终态但已持有旧output lease不改 |
 | 原图App连续真实 resident inference 仍有效 | `npm run test:desktop:inference:ui` 15/15，七模型 Image+Video lane；真实菜单/typed graph/local model Load/Play/Pause/Resume/reload，Renderer内容随实际解码视频推进并由独立屏幕内容变化 oracle检查；[最终报告](../../test-results/inference-e2e/ui-2026-11-12T04-31-58-931Z/report.html)，CloseRequested exit0/signal null |
 

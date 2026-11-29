@@ -303,7 +303,7 @@ async function linkedAudioPreview() {
 
 async function proxyRoundTrip() {
  await step('Generate a proxy for reordered VFR footage with a nonzero origin', async () => {
-   const original = resolve('crates/oq-media/tests/source-time.mp4');
+   const original = resolve('tests/fixtures/source-time.mp4');
    const cacheFiles = async () => {
      try { return (await readdir(join(output, 'proxies'))).filter(name => /^[a-f0-9]{64}\.mp4$/.test(name)); }
      catch (error) { if (error.code === 'ENOENT') return []; throw error; }

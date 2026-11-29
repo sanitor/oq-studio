@@ -149,7 +149,7 @@ async function packageWindows(root, binary, stage, archive) {
 }
 
 async function verifyAndSaveArchive(root, ffmpeg, extracted, env, zip, archive) {
-  const fixture = join(root, 'crates', 'oq-media', 'tests', 'source-time.mp4');
+  const fixture = join(root, 'tests', 'fixtures', 'source-time.mp4');
   const remuxed = join(extracted, 'runtime-check.mp4');
   await exec(ffmpeg, ['-v', 'error', '-i', fixture, '-map', '0:v:0', '-c:v', 'copy', remuxed], { cwd: extracted, env });
   if (!(await stat(remuxed)).size) throw new Error('Packaged media runtime did not produce the fixture remux');

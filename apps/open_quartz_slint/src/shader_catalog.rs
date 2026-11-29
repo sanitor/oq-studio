@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use serde_json::Value;
 
-const CATALOG_JSON: &str = include_str!("../../../crates/open_quartz/src/project/shader_catalog.json");
+const CATALOG_JSON: &str = include_str!("../ui/assets/shader_catalog.json");
 
 #[derive(Debug)]
 pub(crate) struct ShaderPreset {
