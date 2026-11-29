@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { resolve, join, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mediaSdk, prepareMediaSdk } from './prepare-media-sdk.mjs';
 import { packageVideoEditor } from './package-video-editor.mjs';
+import { findWindowsBuildTools } from './copy-windows-crt.mjs';
 
 const root=resolve(fileURLToPath(new URL('..',import.meta.url)));
 const [mode='dev',...args]=process.argv.slice(2);
@@ -33,6 +35,20 @@ if (windows) {
   const inferenceRuntime = join(root, 'node_modules', '.cache', 'open-quartz', 'desktop-runtime-win32-x64');
   env.ORT_DYLIB_PATH ??= join(inferenceRuntime, 'onnxruntime.dll');
   env.FFMPEG_DIR = join(root, 'apps/open_quartz_slint/runtime/ffmpeg-shared');
+  // Cargo can locate cl.exe on its own, but libclang also needs the MSVC and Windows SDK headers.
+  if (!env.INCLUDE) {
+    const visualStudio = findWindowsBuildTools();
+    if (!visualStudio) throw Error('Visual C++ x64 build tools and a Windows SDK are required for the Video Editor.');
+    const vcvars = join(visualStudio, 'VC', 'Auxiliary', 'Build', 'vcvars64.bat');
+    const output = execFileSync('cmd.exe', ['/d', '/s', '/c', `""${vcvars}" >nul && set INCLUDE"`],
+      { encoding: 'utf8', windowsVerbatimArguments: true });
+    env.INCLUDE = /^INCLUDE=(.+)$/im.exec(output)?.[1];
+    if (!env.INCLUDE) throw Error('Visual Studio did not configure the MSVC and Windows SDK header paths.');
+  }
+  const llvmBin = join(process.env.ProgramFiles || 'C:\\Program Files', 'LLVM', 'bin');
+  if (!env.LIBCLANG_PATH && existsSync(join(llvmBin, 'libclang.dll'))) env.LIBCLANG_PATH = llvmBin;
+  const clang = env.LIBCLANG_PATH && join(env.LIBCLANG_PATH, 'clang.exe');
+  if (!env.CLANG_PATH && clang && existsSync(clang)) env.CLANG_PATH = clang;
   const pathKey = Object.keys(env).find(name => name.toLowerCase() === 'path') || 'PATH';
   env[pathKey] = [join(env.FFMPEG_DIR, 'bin'), inferenceRuntime, env[pathKey]].filter(Boolean).join(delimiter);
 }
