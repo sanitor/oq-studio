@@ -1,0 +1,66 @@
+import { ScrollView } from "std-widgets.slint";
+import { ToolButton } from "../../open_quartz_slint/ui/components/action_button.slint";
+
+export component MobileButton inherits ToolButton {
+    min-width: 48px;
+    max-width: 10000px;
+    height: 48px;
+    label-padding: 4px;
+}
+
+export struct MobileCommand {
+    label: string,
+    key: string,
+    enabled: bool,
+}
+
+export component MobileSheet inherits Rectangle {
+    in property <string> title;
+    callback close();
+    background: #1a202b;
+    border-color: #354151;
+    border-width: 1px;
+    border-radius: 12px;
+    VerticalLayout {
+        padding: 8px;
+        spacing: 4px;
+        HorizontalLayout {
+            height: 48px;
+            Text {
+                text: root.title;
+                color: #eff2fb;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+                font-weight: 650;
+                font-size: 15px;
+            }
+            MobileButton {
+                label: "Close " + root.title;
+                visible-label: "Close";
+                show-label: true;
+                clicked => { root.close(); }
+            }
+        }
+        @children
+    }
+}
+
+export component MobileCommands inherits MobileSheet {
+    in property <[MobileCommand]> entries;
+    callback chosen(string);
+    ScrollView {
+        vertical-stretch: 1;
+        horizontal-scrollbar-policy: always-off;
+        VerticalLayout {
+            spacing: 4px;
+            for entry in root.entries: MobileButton {
+                label: entry.label;
+                active: entry.enabled;
+                show-label: true;
+                horizontal-stretch: 1;
+                clicked => { root.chosen(entry.key); }
+            }
+        }
+    }
+}

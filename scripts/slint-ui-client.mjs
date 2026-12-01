@@ -24,7 +24,9 @@ export function toolValue(result) {
 
 /** Dependency-free HTTP MCP client for Slint's built-in automation server. */
 export class SlintUiClient {
-  constructor(endpoint, { timeoutMs = 15_000, windowId, headers = {}, signal } = {}) {
+  constructor(endpoint, {
+    timeoutMs = 15_000, windowId, headers = {}, signal, fetchResponse = fetch, bulkTreeQueries = false,
+  } = {}) {
     const url = new URL(endpoint);
     if (!['http:', 'https:'].includes(url.protocol)) throw new TypeError('MCP endpoint must be HTTP(S)');
     this.endpoint = url.href;
@@ -32,13 +34,15 @@ export class SlintUiClient {
     this.windowId = windowId;
     this.headers = headers;
     this.signal = signal;
+    this.fetchResponse = fetchResponse;
+    this.bulkTreeQueries = bulkTreeQueries;
     this.nextId = 1;
   }
 
   async request(method, params = {}, { notification = false } = {}) {
     this.signal?.throwIfAborted();
     const id = notification ? undefined : this.nextId++;
-    const response = await fetch(this.endpoint, {
+    const response = await this.fetchResponse(this.endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
@@ -141,7 +145,7 @@ export class SlintUiClient {
   async querySnapshot({ id, type, label, role, root, visible = true, enabled } = {}) {
     if (!this.rootHandle) await this.useWindow();
     let elements;
-    if (id || type || role) {
+    if (id || type || (role && !this.bulkTreeQueries)) {
       let handles;
       if (id && !type && !role && !root) {
         handles = (await this.value('find_elements_by_id', { windowHandle: this.windowId, elementsId: id })).elementHandles ?? [];
@@ -159,7 +163,7 @@ export class SlintUiClient {
     } else {
       const tree = await this.tree({ root: root ?? this.rootHandle });
       if (tree.truncated) throw new SlintMcpError('UI tree truncated; use an ID/type/role or narrower root query', { tree });
-      elements = tree.elements ?? [];
+      elements = (tree.elements ?? []).filter(element => !role || element.accessibleRole === role);
     }
     elements = [...new Map(elements.map((element) => [handleKey(element.handle), element])).values()];
     return elements.filter((element) => {

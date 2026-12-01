@@ -9,6 +9,8 @@
     "package:video-editor": "node scripts/video-editor.mjs package",
     "test:video-editor": "node scripts/video-editor.mjs test",
     "test:video-editor:portable": "node scripts/video-editor.mjs test-portable",
+    "test:video-editor:mobile:unit": "node scripts/test-video-editor-mobile-unit.mjs",
+    "test:video-editor:mobile:ui": "node scripts/test-video-editor-mobile-ui.mjs",
     "test:video-editor:ui": "node scripts/video-editor.mjs test-ui",
     "test:video-editor:ui:smoke": "node scripts/video-editor.mjs test-ui --smoke",
     "test:video-editor:ui:stills": "node scripts/video-editor.mjs test-ui-stills",

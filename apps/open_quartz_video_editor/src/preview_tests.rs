@@ -2,6 +2,23 @@
 mod tests {
     use super::super::*;
     use std::time::Instant;
+
+    // Feed images through the same layered request used by the editor. The
+    // desktop fixture continues to exercise the precise video source.
+    fn visual_request(request: &PreviewRequest) -> PreviewRequest {
+        let mut request = request.clone();
+        if request.asset.as_ref().is_some_and(|asset| asset.still) {
+            let asset = request.asset.take().unwrap();
+            let mut image = asset_request(asset, request.ticket, request.revision,
+                request.frame, request.width, request.height);
+            let mut layer = image.layers.pop().unwrap();
+            layer.pipeline = request.pipeline.clone();
+            layer.transform = request.transform;
+            request.layers.push(layer);
+        }
+        request
+    }
+
     fn wait(bridge: &PreviewBridge, ticket: u64) -> PreviewUpdate {
         let limit = Instant::now() + Duration::from_secs(15);
         loop {
@@ -15,13 +32,11 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "requires native hardware video playback"]
-    fn shared_pipeline_displays_real_video_black_gaps_and_retains_previous_frame_after_cut() {
-        crate::media::configure_runtime().unwrap();
+    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
+    fn shared_pipeline_displays_source_black_gaps_and_retains_previous_frame_after_cut() {
         let (mut bridge, _configuration, _) = PreviewBridge::new().unwrap();
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/white_h264_high_64x64.mp4");
-        let asset = crate::media::probe(&path).unwrap();
+        let (_fixture, asset) = crate::media::test_visual_asset("white_h264_high_64x64.mp4", 255);
+        let still = asset.still;
         let mut request = PreviewRequest { managed_output: false, managed_view: false, sequence_grade: Default::default(), layers: Vec::new(),
             ticket: 1,
             revision: 4,
@@ -33,10 +48,10 @@ mod tests {
             transform: ClipTransform::default(),
             pipeline: ClipPipeline::default(),
         };
-        bridge.request(request.clone()).unwrap();
+        bridge.request(visual_request(&request)).unwrap();
         let first = wait(&bridge, 1);
         assert_eq!(first.cpu_copy_bytes, 0);
-        assert_eq!(first.actual_pts_ns, Some(0));
+        assert_eq!(first.actual_pts_ns, (!still).then_some(0));
         let image = first.image.unwrap();
         let pixels = pollster::block_on(bridge.backend.read_texture_rgba(
             &image.output().texture,
@@ -54,7 +69,7 @@ mod tests {
         request.ticket = 2;
         request.frame = 15;
         request.asset = None;
-        bridge.request(request.clone()).unwrap();
+        bridge.request(visual_request(&request)).unwrap();
         let gap = wait(&bridge, 2).image.unwrap();
         let black = pollster::block_on(bridge.backend.read_texture_rgba(
             &gap.output().texture,
@@ -74,18 +89,16 @@ mod tests {
         );
         drop((image, gap));
         request.ticket = 3;
-        bridge.request(request).unwrap();
+        bridge.request(visual_request(&request)).unwrap();
         assert!(wait(&bridge, 3).image.is_ok());
         bridge.shutdown();
     }
     #[test]
-    #[ignore = "requires native hardware video playback"]
+    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
     fn obsolete_seek_is_never_published_as_newer_request_and_offline_is_an_error() {
-        crate::media::configure_runtime().unwrap();
         let (mut bridge, _configuration, _) = PreviewBridge::new().unwrap();
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/source-time.mp4");
-        let mut asset = crate::media::probe(&path).unwrap();
+        let (_fixture, mut asset) = crate::media::test_visual_asset("source-time.mp4", 255);
+        let still = asset.still;
         let mut request = PreviewRequest { managed_output: false, managed_view: false, sequence_grade: Default::default(), layers: Vec::new(),
             ticket: 1,
             revision: 7,
@@ -97,20 +110,33 @@ mod tests {
             transform: ClipTransform::default(),
             pipeline: ClipPipeline::default(),
         };
-        bridge.request(request.clone()).unwrap();
+        bridge.request(visual_request(&request)).unwrap();
+        let (_other_fixture, replacement) = if still {
+            let (fixture, replacement) = crate::media::test_visual_asset("source-time.mp4", 128);
+            request.asset = Some(replacement.clone());
+            (fixture, Some(replacement))
+        } else {
+            (None, None)
+        };
         request.ticket = 2;
         request.source_ns = 100_000_000;
         request.frame = 3;
-        bridge.request(request.clone()).unwrap();
+        bridge.request(visual_request(&request)).unwrap();
         let selected = wait(&bridge, 2);
         assert_eq!((selected.revision, selected.frame), (7, 3));
-        assert_eq!(selected.actual_pts_ns, Some(100_000_000));
+        assert_eq!(selected.actual_pts_ns, (!still).then_some(100_000_000));
         assert_eq!(selected.cpu_copy_bytes, 0);
+        if still {
+            let frame = selected.image.as_ref().unwrap();
+            let rgba = pollster::block_on(bridge.backend.read_texture_rgba(&frame.output().texture, 64, 64)).unwrap();
+            assert!(rgba.chunks_exact(4).all(|pixel| pixel == [128, 128, 128, 255]));
+        }
         drop(selected);
+        asset = replacement.unwrap_or(asset);
         asset.online = false;
         request.ticket = 3;
         request.asset = Some(asset);
-        bridge.request(request).unwrap();
+        bridge.request(visual_request(&request)).unwrap();
         assert!(wait(&bridge, 3).image.err().unwrap().contains("offline"));
         bridge.shutdown();
     }
@@ -163,28 +189,42 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires native hardware video playback"]
-    fn clip_effect_pixels_are_isolated_and_graph_edits_reuse_the_hardware_source() {
-        crate::media::configure_runtime().unwrap();
-        let render = pollster::block_on(RenderDevice::new()).unwrap().0;
+    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
+    fn clip_effect_pixels_are_isolated_and_graph_edits_reuse_the_source() {
+        let (render, _gpu, _) = create_render_device().unwrap();
         let mut pipeline = FramePipeline::from_render_device(
             render, PlaybackCapabilities { data_paths: vec![] },
         );
-        let asset = crate::media::probe(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/white_h264_high_64x64.mp4")).unwrap();
+        let (_fixture, asset) = crate::media::test_visual_asset("white_h264_high_64x64.mp4", 255);
+        let still = asset.still;
         let mut request = PreviewRequest { managed_output: false, managed_view: false, sequence_grade: Default::default(), layers: Vec::new(),
             ticket: 1, revision: 1, frame: 0, source_ns: 0,
             width: 128, height: 64, asset: Some(asset),
             transform: ClipTransform::default(), pipeline: ClipPipeline::default(),
         };
         let mut configured = None;
-        assert!(configure(&mut pipeline, &mut configured, &request).unwrap().0);
+        let apply = |pipeline: &mut FramePipeline,
+                     configured: &mut Option<PreviewConfiguration>,
+                     request: &PreviewRequest| {
+            configure(pipeline, configured, &visual_request(request)).unwrap().0
+        };
+        let uploads = |pipeline: &FramePipeline| {
+            (!still).then(|| pipeline.video_metrics(SOURCE_ID).unwrap().uploaded_frames)
+        };
+        assert!(apply(&mut pipeline, &mut configured, &request));
         let original = render_request(&mut pipeline, &request);
         let original_pixels = pixels(&pipeline, &original);
-        let original_metrics = pipeline.video_metrics(SOURCE_ID).unwrap();
-        assert!(original_metrics.hardware_decode);
-        assert!(original_metrics.uploaded_frames > 0);
-        assert_eq!(original_metrics.cpu_copy_bytes, 0);
+        let original_uploads = uploads(&pipeline);
+        if still {
+            // A graph-only change must reuse the uploaded image even when its
+            // original file is temporarily unavailable.
+            std::fs::remove_file(&request.asset.as_ref().unwrap().path).unwrap();
+        } else {
+            let metrics = pipeline.video_metrics(SOURCE_ID).unwrap();
+            assert!(metrics.hardware_decode);
+            assert!(metrics.uploaded_frames > 0);
+            assert_eq!(metrics.cpu_copy_bytes, 0);
+        }
 
         let id = request.pipeline.add_serial(SOURCE_ID,
             "@group(0) @binding(2) var<uniform> strength:f32; @fragment fn main(@location(0) uv:vec2f)->@location(0) vec4f { let c=textureSample(image,imageSampler,uv); return vec4f(c.rgb*strength,1.0); }",
@@ -194,13 +234,12 @@ mod tests {
             .data.uniforms.insert("strength".into(), serde_json::json!(0.25));
         request.pipeline.replace_graph(edited).unwrap();
         request.ticket += 1;
-        assert!(configure(&mut pipeline, &mut configured, &request).unwrap().0);
+        assert!(apply(&mut pipeline, &mut configured, &request));
         // Restaging VideoToolbox resets these counters; committing a new graph
         // must leave the exact live source in place before the next demand.
-        assert_eq!(pipeline.video_metrics(SOURCE_ID).unwrap().uploaded_frames,
-            original_metrics.uploaded_frames);
+        assert_eq!(uploads(&pipeline), original_uploads);
         let quarter = render_request(&mut pipeline, &request);
-        assert_eq!(quarter.identity.content_stamp.as_ref().unwrap().media_pts_ns, Some(0));
+        assert_eq!(quarter.identity.content_stamp.as_ref().and_then(|stamp| stamp.media_pts_ns), (!still).then_some(0));
         assert!(pixels(&pipeline, &quarter).chunks_exact(4).enumerate().all(|(index, p)| {
             if index % 128 < 32 || index % 128 >= 96 { p == [0, 0, 0, 255] }
             else { (61..=66).contains(&p[0]) && p[0] == p[1] && p[1] == p[2] && p[3] == 255 }
@@ -213,17 +252,17 @@ mod tests {
         stage.data.label = "Renamed stage".into();
         request.pipeline.replace_graph(edited).unwrap();
         let revision = pipeline.revision();
-        assert!(!configure(&mut pipeline, &mut configured, &request).unwrap().0);
+        assert!(!apply(&mut pipeline, &mut configured, &request));
         assert_eq!(pipeline.revision(), revision);
 
         let mut edited = request.pipeline.graph().clone();
         edited.nodes.iter_mut().find(|node| node.id == id).unwrap()
             .data.uniforms.insert("strength".into(), serde_json::json!(0.5));
         request.pipeline.replace_graph(edited).unwrap();
-        let before = pipeline.video_metrics(SOURCE_ID).unwrap().uploaded_frames;
+        let before = uploads(&pipeline);
         request.ticket += 1;
-        assert!(configure(&mut pipeline, &mut configured, &request).unwrap().0);
-        assert_eq!(pipeline.video_metrics(SOURCE_ID).unwrap().uploaded_frames, before);
+        assert!(apply(&mut pipeline, &mut configured, &request));
+        assert_eq!(uploads(&pipeline), before);
         let half = render_request(&mut pipeline, &request);
         assert!(pixels(&pipeline, &half).chunks_exact(4).enumerate().all(|(index, p)| {
             if index % 128 < 32 || index % 128 >= 96 { p == [0, 0, 0, 255] }
@@ -234,32 +273,42 @@ mod tests {
         // inherit its neighbour's effect, nor mutate an already leased frame.
         request.pipeline = ClipPipeline::default();
         request.ticket += 1;
-        let before = pipeline.video_metrics(SOURCE_ID).unwrap().uploaded_frames;
-        assert!(configure(&mut pipeline, &mut configured, &request).unwrap().0);
-        assert_eq!(pipeline.video_metrics(SOURCE_ID).unwrap().uploaded_frames, before);
+        let before = uploads(&pipeline);
+        assert!(apply(&mut pipeline, &mut configured, &request));
+        assert_eq!(uploads(&pipeline), before);
         let clean = render_request(&mut pipeline, &request);
         assert_eq!(pixels(&pipeline, &clean), original_pixels);
         assert_eq!(pixels(&pipeline, &original), original_pixels);
-        assert_eq!(pipeline.video_metrics(SOURCE_ID).unwrap().cpu_copy_bytes, 0);
+        if !still {
+            assert_eq!(pipeline.video_metrics(SOURCE_ID).unwrap().cpu_copy_bytes, 0);
+        }
         drop((half, clean));
 
-        let before = pipeline.video_metrics(SOURCE_ID).unwrap().uploaded_frames;
+        let before = uploads(&pipeline);
         request.transform.exposure = -1.0;
-        assert!(configure(&mut pipeline, &mut configured, &request).unwrap().0);
-        assert_eq!(pipeline.video_metrics(SOURCE_ID).unwrap().uploaded_frames, before);
+        assert!(apply(&mut pipeline, &mut configured, &request));
+        assert_eq!(uploads(&pipeline), before);
 
         // Both a fingerprint change at the same path and a different file path
         // are source changes, unlike any of the graph-only edits above.
         request.asset.as_mut().unwrap().fingerprint.push_str("-changed");
-        assert!(configure(&mut pipeline, &mut configured, &request).unwrap().0);
-        assert_eq!(pipeline.video_metrics(SOURCE_ID).unwrap().uploaded_frames, 0);
+        if still {
+            image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 0, 255]))
+                .save(&request.asset.as_ref().unwrap().path).unwrap();
+        }
+        assert!(apply(&mut pipeline, &mut configured, &request));
+        assert_eq!(uploads(&pipeline), (!still).then_some(0));
         request.ticket += 1;
-        drop(render_request(&mut pipeline, &request));
-        request.asset = Some(crate::media::probe(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/gray_h264_high_64x64.mp4")).unwrap());
+        let changed = render_request(&mut pipeline, &request);
+        if still {
+            assert!(pixels(&pipeline, &changed).chunks_exact(4).all(|pixel| pixel == [0, 0, 0, 255]));
+        }
+        drop(changed);
+        let (_gray_fixture, gray) = crate::media::test_visual_asset("gray_h264_high_64x64.mp4", 128);
+        request.asset = Some(gray);
         request.transform = ClipTransform::default();
-        assert!(configure(&mut pipeline, &mut configured, &request).unwrap().0);
-        assert_eq!(pipeline.video_metrics(SOURCE_ID).unwrap().uploaded_frames, 0);
+        assert!(apply(&mut pipeline, &mut configured, &request));
+        assert_eq!(uploads(&pipeline), (!still).then_some(0));
         request.ticket += 1;
         let gray = render_request(&mut pipeline, &request);
         assert!(pixels(&pipeline, &gray).chunks_exact(4).enumerate().all(|(index, p)| {
@@ -269,12 +318,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires native hardware video playback"]
+    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
     fn effects_follow_native_size_and_contain_the_actual_upstream_aspect() {
-        crate::media::configure_runtime().unwrap();
         let (mut bridge, _configuration, _) = PreviewBridge::new().unwrap();
-        let asset = crate::media::probe(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/white_h264_high_64x64.mp4")).unwrap();
+        let (_fixture, asset) = crate::media::test_visual_asset("white_h264_high_64x64.mp4", 255);
         let mut clip_pipeline = ClipPipeline::default();
         let id = clip_pipeline.add_serial(SOURCE_ID,
             "@fragment fn main(@location(0) uv:vec2f)->@location(0) vec4f { return textureSample(image,imageSampler,uv)*vec4f(0.0,1.0,0.0,1.0); }",
@@ -284,7 +331,7 @@ mod tests {
             width: 128, height: 64, asset: Some(asset),
             transform: ClipTransform::default(), pipeline: clip_pipeline,
         };
-        bridge.request(request.clone()).unwrap();
+        bridge.request(visual_request(&request)).unwrap();
         let native = wait(&bridge, 1).image.unwrap();
         let native_pixels = pollster::block_on(bridge.backend.read_texture_rgba(
             &native.output().texture, 128, 64,
@@ -300,7 +347,7 @@ mod tests {
         effect.data.height = Some(32);
         request.pipeline.replace_graph(sized).unwrap();
         request.ticket = 2;
-        bridge.request(request).unwrap();
+        bridge.request(visual_request(&request)).unwrap();
         let resized = wait(&bridge, 2).image.unwrap();
         let resized_pixels = pollster::block_on(bridge.backend.read_texture_rgba(
             &resized.output().texture, 128, 64,
@@ -321,7 +368,7 @@ mod tests {
             width: 128, height: 64, asset: None,
             transform: ClipTransform::default(), pipeline: ClipPipeline::default(),
         };
-        bridge.request(request.clone()).unwrap();
+        bridge.request(visual_request(&request)).unwrap();
         let previous = wait(&bridge, 1).image.unwrap();
         // This pipeline is model-valid; only the GPU owner's device limit
         // rejects its requested output dimensions during asynchronous preflight.
@@ -332,7 +379,7 @@ mod tests {
         let valid = bridge.validate_pipeline(ClipPipeline::default(), 128, 64).unwrap();
         assert!(valid.recv_timeout(Duration::from_secs(15)).unwrap().is_ok());
         request.ticket = 2;
-        bridge.request(request).unwrap();
+        bridge.request(visual_request(&request)).unwrap();
         let next = wait(&bridge, 2).image.unwrap();
         assert_eq!(next.identity.graph_revision, previous.identity.graph_revision);
         let previous_pixels = pollster::block_on(bridge.backend.read_texture_rgba(
@@ -345,22 +392,22 @@ mod tests {
         bridge.shutdown();
     }
     #[test]
-    #[ignore = "requires native hardware video playback"]
+    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
     fn worker_play_snapshot_reports_progress_and_exact_seek_cancels_its_window() {
-        crate::media::configure_runtime().unwrap();
         let (mut bridge, _configuration, _) = PreviewBridge::new().unwrap();
-        let asset = crate::media::probe(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/white_h264_high_64x64.mp4")).unwrap();
+        let (_fixture, asset) = crate::media::test_visual_asset("white_h264_high_64x64.mp4", 255);
+        let still = asset.still;
         let mut document = crate::document::EditorDocument::default();
         document.data.width = 64; document.data.height = 64;
         let id = asset.id.clone();
         document.add_asset(asset.clone()).unwrap();
         document.add_clip(&id).unwrap();
         bridge.play(PlaybackRequest { ticket: 10, revision: document.revision,
-            start_frame: 0, project: document.data.clone(), scene_linear_monitor: false, #[cfg(any(target_os = "macos", windows))] audio_clock: None }).unwrap();
+            start_frame: 0, project: document.data.clone(), scene_linear_monitor: false, audio_clock: None }).unwrap();
         let first = wait(&bridge, 10);
+        assert!(first.image.is_ok());
         assert_eq!(first.frame, 0);
-        assert_eq!(first.actual_pts_ns, Some(0));
+        assert_eq!(first.actual_pts_ns, (!still).then_some(0));
         drop(first);
         let deadline = Instant::now() + Duration::from_secs(5);
         let initial = loop {
@@ -371,11 +418,12 @@ mod tests {
         };
         assert!(initial.submitted >= 2, "playback must prefill before its first presentation");
         assert!(initial.queue_peak <= initial.window_high_water);
-        bridge.request(PreviewRequest { managed_output: false, managed_view: false, sequence_grade: Default::default(), layers: Vec::new(), ticket: 11, revision: document.revision,
+        bridge.request(visual_request(&PreviewRequest { managed_output: false, managed_view: false, sequence_grade: Default::default(), layers: Vec::new(), ticket: 11, revision: document.revision,
             frame: 3, source_ns: 100_000_000, width: 64, height: 64, asset: Some(asset),
-            transform: ClipTransform::default(), pipeline: ClipPipeline::default() }).unwrap();
+            transform: ClipTransform::default(), pipeline: ClipPipeline::default() })).unwrap();
         let exact = wait(&bridge, 11);
-        assert_eq!((exact.frame, exact.actual_pts_ns), (3, Some(100_000_000)));
+        assert!(exact.image.is_ok());
+        assert_eq!((exact.frame, exact.actual_pts_ns), (3, (!still).then_some(100_000_000)));
         assert!(exact.epoch > initial.epoch);
         assert_eq!(exact.cpu_copy_bytes, 0);
         drop(exact);
@@ -395,13 +443,11 @@ mod tests {
         bridge.shutdown();
     }
     #[test]
-    #[ignore = "requires native hardware video playback"]
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
     fn playback_crosses_gap_and_cut_epochs_and_retires_the_exact_last_frame() {
-        crate::media::configure_runtime().unwrap();
         let (mut bridge, _configuration, _) = PreviewBridge::new().unwrap();
-        let asset = crate::media::probe(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/white_h264_high_64x64.mp4")).unwrap();
+        let (_fixture, asset) = crate::media::test_visual_asset("white_h264_high_64x64.mp4", 255);
+        let still = asset.still;
         let mut document = crate::document::EditorDocument::default();
         document.data.width = 64; document.data.height = 64;
         let id = asset.id.clone();
@@ -438,7 +484,7 @@ mod tests {
                     clock.set_played_samples(5 * samples_per_frame);
                 }
                 if update.frame == 5 {
-                    assert_eq!(update.actual_pts_ns, Some(100_000_000));
+                    assert_eq!(update.actual_pts_ns, (!still).then_some(100_000_000));
                     assert!(update.epoch >= first_epoch + 2);
                     assert!(pollster::block_on(bridge.backend.read_texture_rgba(
                         &frame.output().texture, 64, 64)).unwrap().chunks_exact(4).all(|pixel| (125..=130).contains(&pixel[0]) && pixel[3] == 255));
@@ -452,12 +498,11 @@ mod tests {
         bridge.shutdown();
     }
     #[test]
-    #[ignore = "requires native hardware video playback"]
-    fn two_native_sources_keep_independent_pts_and_blend_in_linear_light() {
-        crate::media::configure_runtime().unwrap();
+    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
+    fn layer_sources_keep_independent_identity_and_blend_in_linear_light() {
         let (mut bridge, _, _) = PreviewBridge::new().unwrap();
-        let asset = crate::media::probe(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/white_h264_high_64x64.mp4")).unwrap();
+        let (_fixture, asset) = crate::media::test_visual_asset("white_h264_high_64x64.mp4", 255);
+        let still = asset.still;
         let tint = |color: &str| {
             let mut pipeline = ClipPipeline::default();
             let code = format!("@fragment fn main(@location(0) uv:vec2f)->@location(0) vec4f {{
@@ -472,9 +517,17 @@ mod tests {
         document.data.height = 64;
         document.add_asset(asset.clone()).unwrap();
         let background = document.add_clip(&asset.id).unwrap();
+        let (_foreground_fixture, foreground_asset_id) = if still {
+            let (fixture, foreground_asset) = crate::media::test_visual_asset("white_h264_high_64x64.mp4", 252);
+            let id = foreground_asset.id.clone();
+            document.add_asset(foreground_asset).unwrap();
+            (fixture, id)
+        } else {
+            (None, asset.id.clone())
+        };
         let foreground_track = document.add_track(document::DEFAULT_TRACK).unwrap();
-        let foreground = document.place_clip(&asset.id, &foreground_track, Some(0)).unwrap();
-        let start_pts = asset.start_pts.unwrap();
+        let foreground = document.place_clip(&foreground_asset_id, &foreground_track, Some(0)).unwrap();
+        let start_pts = asset.start_pts.unwrap_or_default();
         let two_tenths = i64::from(asset.time_base.denominator) /
             (i64::from(asset.time_base.numerator) * 5);
         document.set_timing(&background, 0, 5, start_pts + two_tenths).unwrap();
@@ -496,7 +549,7 @@ mod tests {
         };
 
         let update = exact(&bridge, &document, 1);
-        assert_eq!(update.layer_pts_ns, [("Video 2".into(), Some(0)), ("Video 1".into(), Some(200_000_000))]);
+        assert_eq!(update.layer_pts_ns, [("Video 2".into(), (!still).then_some(0)), ("Video 1".into(), (!still).then_some(200_000_000))]);
         assert_eq!(update.cpu_copy_bytes, 0);
         let frame = update.image.unwrap();
         let pixels = read(&frame);
@@ -505,7 +558,7 @@ mod tests {
         assert!((185..=190).contains(&r) && (185..=190).contains(&b) && g == 0 && a == 255, "{r}, {g}, {b}, {a}");
 
         bridge.play(PlaybackRequest { ticket: 2, revision: document.revision,
-            start_frame: 0, project: document.data.clone(), scene_linear_monitor: false, #[cfg(any(target_os = "macos", windows))] audio_clock: None }).unwrap();
+            start_frame: 0, project: document.data.clone(), scene_linear_monitor: false, audio_clock: None }).unwrap();
         let played = wait(&bridge, 2);
         assert_eq!(played.frame, 0);
         assert_eq!(read(&played.image.unwrap()), pixels);

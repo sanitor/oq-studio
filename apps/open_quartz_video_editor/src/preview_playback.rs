@@ -37,8 +37,15 @@ pub(super) fn configure_limits(pipeline: &mut FramePipeline, request: &PreviewRe
     pipeline.configure_window(window)?;
     Ok(window)
 }
-struct FrameMetadata { id: u64, frame: u64, deadline_ns: u64 }
+struct FrameMetadata {
+    id: u64, frame: u64, deadline_ns: u64,
+    mobile_pts: Vec<(String, Option<i64>)>,
+    mobile_upload_bytes: u64,
+}
 impl FrameMetadata {
+    fn new(id: u64, frame: u64, deadline_ns: u64) -> Self {
+        Self { id, frame, deadline_ns, mobile_pts: Vec::new(), mobile_upload_bytes: 0 }
+    }
     fn is_due(&self, elapsed_ns: u64) -> bool { self.deadline_ns <= elapsed_ns }
 }
 struct ReadyFrame { metadata: FrameMetadata, image: StableFrame, source_pts_ns: Vec<(String, Option<i64>)> }
@@ -46,14 +53,14 @@ struct WarmRegion { request: PreviewRequest, end: u64, key: PreviewConfiguration
 struct PlaybackSession {
     project: Option<ProjectData>, request: PreviewRequest, end: u64, duration: u64,
     start_frame: u64, next_frame: u64, clock: Option<Instant>, fps: Rational,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(test, target_os = "macos", windows))]
     audio_clock: Option<Arc<crate::audio_output::AudioClock>>,
     config: FrameWindowConfig, pending: VecDeque<FrameMetadata>, ready: VecDeque<ReadyFrame>,
     warm: Option<WarmRegion>, warm_error: Option<String>, refill: bool,
 }
 impl PlaybackSession {
     fn new(command: PreviewCommand) -> Result<Self, String> {
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(test, target_os = "macos", windows))]
         let audio_clock = match &command {
             PreviewCommand::Exact(_) => None,
             PreviewCommand::Play(play) => play.audio_clock.clone(),
@@ -76,7 +83,7 @@ impl PlaybackSession {
         let (config, _) = request_limits(&request, fps)?;
         let start_frame = request.frame;
         Ok(Self { project, request, end, duration, start_frame, next_frame: start_frame, clock: None, fps, config,
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(test, target_os = "macos", windows))]
             audio_clock,
             pending: VecDeque::with_capacity(config.high_water), ready: VecDeque::with_capacity(config.high_water), warm: None, warm_error: None, refill: true })
     }
@@ -84,7 +91,7 @@ impl PlaybackSession {
         self.start_frame.saturating_add(self.fps.ns_to_frames_floor(elapsed_ns).unwrap_or(0)).min(self.duration.saturating_sub(1))
     }
     fn elapsed_ns(&self) -> u64 {
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(test, target_os = "macos", windows))]
         if let Some(clock) = &self.audio_clock { return clock.elapsed_ns(); }
         self.clock.map(|clock| clock.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64).unwrap_or(0)
     }
@@ -125,6 +132,10 @@ pub(super) fn configuration(request: &PreviewRequest) -> Result<PreviewConfigura
         let interpretation = asset.camera_log.map_or(0, |profile| profile.index());
         sources.insert(node, (asset.path.clone(), format!("{}:{interpretation}", asset.fingerprint)));
     }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if !sources.is_empty() && request.managed_output {
+        return Err("Mobile hardware video currently supports the SDR sequence preview".into());
+    }
     let mut images = BTreeMap::new();
     collect_images(request, "", &mut images)?;
     Ok(PreviewConfiguration { sources, images, graph: graph(request)? })
@@ -157,13 +168,14 @@ fn collect_images(
 
 pub(super) fn prepare_region(
     pipeline: &FramePipeline, configured: &Option<PreviewConfiguration>, request: &PreviewRequest,
-    key: &PreviewConfiguration, discontinuity: bool,
+    key: &PreviewConfiguration, _discontinuity: bool,
 ) -> Result<(PreparedNativeGraph, u64), String> {
     validate_dimensions(pipeline, request.width, request.height)?;
     let mut prepared = pipeline.prepare_graph(&key.graph)?;
     crate::person_matte::stage(&mut prepared, configured.as_ref().map(|previous| &previous.graph), || Ok(()))?;
     let (limits, _) = request_limits(request, Rational::new(30, 1)?)?;
     prepared.configure_video_prefetch_limits(limits.max_surfaces, limits.max_bytes / 2)?;
+    #[allow(unused_mut)]
     let mut opened = 0;
     for (node, image) in &key.images {
         let previous = configured.as_ref().and_then(|previous| previous.images.get(node));
@@ -183,8 +195,9 @@ pub(super) fn prepare_region(
             }
         }
     }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     for (node, (path, _)) in &key.sources {
-        if (discontinuity && node == SOURCE_ID)
+        if (_discontinuity && node == SOURCE_ID)
             || configured.as_ref().and_then(|previous| previous.sources.get(node)) != key.sources.get(node) {
             prepared.stage_video(node, NativeVideoConfig { kind: NativeVideoSourceKind::File,
                 source: path.clone(), looping: false, playback_rate: 1.0 }, false)?;
@@ -202,6 +215,10 @@ fn prewarm(graph: &mut PreparedNativeGraph, request: &PreviewRequest, epoch: u64
 
 fn publish(updates: &Mutex<Option<PreviewUpdate>>, request: &PreviewRequest, epoch: u64, frame: u64, image: Result<StableFrame, String>, source_pts_ns: Vec<(String, Option<i64>)>, cpu_copy_bytes: u64) -> bool {
     let actual_pts_ns = image.as_ref().ok().and_then(|frame| frame.identity.content_stamp.as_ref().and_then(|stamp| stamp.media_pts_ns));
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let actual_pts_ns = actual_pts_ns.or_else(|| {
+        if image.is_ok() && source_pts_ns.len() == 1 { source_pts_ns[0].1 } else { None }
+    });
     if let Ok(mut slot) = updates.lock() {
         let replaced = slot.is_some();
         let layer_pts_ns = request.layers.iter().map(|layer| {
@@ -215,7 +232,9 @@ fn publish(updates: &Mutex<Option<PreviewUpdate>>, request: &PreviewRequest, epo
     false
 }
 fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, configured: &mut Option<PreviewConfiguration>,
-    epoch: &mut u64, sequence: &mut u64, stats: &mut PreviewProgress, updates: &Mutex<Option<PreviewUpdate>>) -> Result<bool, String> {
+    epoch: &mut u64, sequence: &mut u64, stats: &mut PreviewProgress, updates: &Mutex<Option<PreviewUpdate>>,
+    #[cfg(any(target_os = "ios", target_os = "android"))] mobile_video: &mut crate::mobile_video::PreviewSources,
+) -> Result<bool, String> {
     // Preparation/prewarm cannot commit or mutate the current clip's graph.
     if session.project.is_some() && session.end < session.duration && session.warm.is_none()
         && session.warm_error.is_none()
@@ -256,6 +275,19 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
             let (source_ns, source_times) = session.source_times(frame)?;
             let deadline_ns = session.fps.frames_to_ns(frame.saturating_sub(session.start_frame))?;
             let id = sequence.saturating_add(1);
+            let metadata = FrameMetadata::new(id, frame, deadline_ns);
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            let (metadata, source_times) = {
+                // upload_image changes the graph binding and cancels any pending
+                // frame. Drain the previous video demand before replacing inputs.
+                if !source_times.is_empty() && !session.pending.is_empty() { break; }
+                let inputs = session.request.sources().map(|(node, asset, initial)| {
+                    let target = source_times.get(&node).copied().unwrap_or(initial);
+                    (node, asset, target)
+                });
+                let (mobile_pts, mobile_upload_bytes) = mobile_video.upload(pipeline, inputs)?;
+                (FrameMetadata { mobile_pts, mobile_upload_bytes, ..metadata }, BTreeMap::<String, u64>::new())
+            };
             let demand = FrameDemand { request_id: id, graph_revision: pipeline.revision(), output_node_id: OUTPUT_ID.into(), sources: Vec::new(),
                 input: FrameEvaluationInput { stamp: FrameStamp { epoch: *epoch, frame: id, timeline_ns: source_ns, deadline_ns },
                     previous_timeline_ns: source_ns, date: [0.0; 4], mouse: [0.0; 4],
@@ -263,7 +295,7 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
             match pipeline.submit_window_with_source_times(demand, &source_times) {
                 FrameAdmission::Accepted => {
                     *sequence = id; session.next_frame += 1; stats.submitted += 1;
-                    session.pending.push_back(FrameMetadata { id, frame, deadline_ns });
+                    session.pending.push_back(metadata);
                 }
                 FrameAdmission::WouldBlock(_) => break,
                 FrameAdmission::Rejected { error, .. } => return Err(error),
@@ -276,7 +308,12 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
         let metadata = session.pending.pop_front().ok_or("Completion has no bounded host metadata")?;
         if metadata.id != completion.request_id || completion.stamp.epoch != *epoch { return Err("Preview completion identity mismatch".into()); }
         match completion.outcome {
-            FrameOutcome::Submitted(image) => session.ready.push_back(ReadyFrame { metadata, image, source_pts_ns: completion.source_pts_ns }),
+            FrameOutcome::Submitted(image) => {
+                let mut metadata = metadata;
+                let source_pts_ns = if metadata.mobile_pts.is_empty() { completion.source_pts_ns }
+                    else { std::mem::take(&mut metadata.mobile_pts) };
+                session.ready.push_back(ReadyFrame { metadata, image, source_pts_ns });
+            }
             FrameOutcome::Failed(error) => return Err(error),
             FrameOutcome::Cancelled => return Err("Active preview frame unexpectedly cancelled".into()),
         }
@@ -284,7 +321,7 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
     stats.ready_peak = stats.ready_peak.max(session.ready.len());
     if session.clock.is_none() && session.prefilled() {
         session.clock = Some(Instant::now());
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(test, target_os = "macos", windows))]
         if let Some(clock) = &session.audio_clock { clock.start(); }
     }
     let elapsed = session.elapsed_ns();
@@ -302,7 +339,8 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
             } else {
                 if elapsed.saturating_sub(selected.metadata.deadline_ns) >= session.fps.frames_to_ns(1)? { stats.late += 1; }
                 stats.presented += 1;
-                if publish(updates, &session.request, *epoch, selected.metadata.frame, Ok(selected.image), selected.source_pts_ns, stats.cpu_copy_bytes) { stats.coalesced += 1; }
+                let copied = if selected.metadata.mobile_upload_bytes > 0 { selected.metadata.mobile_upload_bytes } else { stats.cpu_copy_bytes };
+                if publish(updates, &session.request, *epoch, selected.metadata.frame, Ok(selected.image), selected.source_pts_ns, copied) { stats.coalesced += 1; }
             }
         }
     }
@@ -310,7 +348,7 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
     stats.ready = session.ready.len(); stats.ready_peak = stats.ready_peak.max(stats.ready);
     if session.next_frame == session.end && session.occupancy() == 0 {
         if session.end == session.duration {
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(test, target_os = "macos", windows))]
             if session.audio_clock.as_ref().is_some_and(|clock| !clock.finished()) { return Ok(false); }
             stats.playing = false;
             return Ok(true);
@@ -321,6 +359,8 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
             if let Ok(mut slot) = updates.lock() { slot.take(); }
             session.config = configure_limits(pipeline, &warm.request, session.fps)?;
             pipeline.commit_graph(warm.graph)?; *configured = Some(warm.key);
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            mobile_video.committed_region();
             session.request = warm.request; session.next_frame = session.end; session.end = warm.end;
             *epoch = epoch.saturating_add(1); session.refill = true;
         }
@@ -337,6 +377,8 @@ pub(super) fn run(render: RenderDevice, validation_receiver: mpsc::Receiver<Pipe
     let mut configured: Option<PreviewConfiguration> = None;
     let mut epoch = 0u64; let mut sequence = 0u64;
     let mut stats = PreviewProgress::default();
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let mut mobile_video = crate::mobile_video::PreviewSources::default();
     loop {
         if closed.load(Ordering::Acquire) { break; }
         for validation in validation_receiver.try_iter() {
@@ -365,6 +407,8 @@ pub(super) fn run(render: RenderDevice, validation_receiver: mpsc::Receiver<Pipe
                 wake_result.clone()?;
                 configure_limits(&mut pipeline, &session.request, session.fps)?;
                 stats.source_opens += configure(&mut pipeline, &mut configured, &session.request)?.1;
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                mobile_video.committed_region();
                 stats.width = session.request.width; stats.height = session.request.height; stats.playing = session.project.is_some();
                 Ok(session)
             });
@@ -377,7 +421,10 @@ pub(super) fn run(render: RenderDevice, validation_receiver: mpsc::Receiver<Pipe
             }
         }
         if let Some(session) = &mut current {
-            match worker_step(&mut pipeline, session, &mut configured, &mut epoch, &mut sequence, &mut stats, &updates) {
+            match worker_step(&mut pipeline, session, &mut configured, &mut epoch, &mut sequence, &mut stats, &updates,
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                &mut mobile_video,
+            ) {
                 Ok(true) => { current = None; }
                 Ok(false) => {}
                 Err(error) => {
@@ -453,7 +500,7 @@ mod tests {
         let mut session = session();
         session.fps = Rational::new(30_000, 1001).unwrap();
         assert_eq!(session.position_at(1_001_000_000), 40);
-        let frame = FrameMetadata { id: 1, frame: 11, deadline_ns: session.fps.frames_to_ns(1).unwrap() };
+        let frame = FrameMetadata::new(1, 11, session.fps.frames_to_ns(1).unwrap());
         assert_eq!(frame.deadline_ns, 33_366_666);
         assert!(!frame.is_due(frame.deadline_ns - 1));
         assert!(frame.is_due(frame.deadline_ns));
@@ -463,7 +510,7 @@ mod tests {
     fn host_backpressure_retains_metadata_until_consumed() {
         let mut session = session();
         for id in 0..session.config.high_water {
-            session.pending.push_back(FrameMetadata { id: id as u64, frame: id as u64, deadline_ns: 0 });
+            session.pending.push_back(FrameMetadata::new(id as u64, id as u64, 0));
         }
         assert_eq!(session.occupancy(), session.config.high_water);
         assert!(!session.should_refill());
@@ -475,7 +522,7 @@ mod tests {
     #[test]
     fn late_clock_skips_only_unadmitted_frames_and_preserves_exact_final_target() {
         let mut session = session();
-        session.pending.push_back(FrameMetadata { id: 1, frame: 10, deadline_ns: 0 });
+        session.pending.push_back(FrameMetadata::new(1, 10, 0));
         session.next_frame = 11;
         assert_eq!(session.skip_to_position(90), 79);
         assert_eq!(session.pending.front().unwrap().frame, 10);

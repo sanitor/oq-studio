@@ -1,0 +1,70 @@
+#!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const [library, output] = process.argv.slice(2).map(path => resolve(path));
+if (!library || !output) {
+  throw Error('Usage: package-video-editor-android-test.mjs <ARM64 NativeActivity .so> <test APK>');
+}
+const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || join(homedir(), 'Library/Android/sdk');
+const latest = path => readdirSync(path).sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).at(-1);
+const tools = join(sdk, 'build-tools', latest(join(sdk, 'build-tools')));
+const platform = join(sdk, 'platforms', latest(join(sdk, 'platforms')), 'android.jar');
+const ndkDir = join(sdk, 'ndk');
+const ndk = process.env.ANDROID_NDK_HOME || process.env.ANDROID_NDK_ROOT || join(ndkDir, latest(ndkDir));
+const prebuilt = join(ndk, 'toolchains', 'llvm', 'prebuilt');
+const host = readdirSync(prebuilt).find(name => name.startsWith(process.platform === 'darwin' ? 'darwin-' : 'linux-'));
+if (!host) throw Error(`Cannot find the Android NDK toolchain in ${prebuilt}`);
+const studio = '/Applications/Android Studio.app/Contents/jbr/Contents/Home';
+const javaHome = process.env.JAVA_HOME || (existsSync(studio) ? studio : undefined);
+const env = { ...process.env, ...(javaHome ? { JAVA_HOME: javaHome } : {}) };
+const work = mkdtempSync(join(tmpdir(), 'oq-mobile-apk-'));
+const run = (command, args) => execFileSync(command, args, { cwd: work, env, stdio: 'inherit' });
+try {
+  const manifest = join(work, 'AndroidManifest.xml');
+  writeFileSync(manifest, `<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.openquartz.studio.mobiletest" android:versionCode="1" android:versionName="1">
+  <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34"/>
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <application android:label="OpenQuartz Studio E2E" android:icon="@mipmap/ic_launcher" android:debuggable="true"
+      android:extractNativeLibs="true">
+    <activity android:name="android.app.NativeActivity" android:exported="true"
+        android:configChanges="orientation|screenSize|keyboardHidden">
+      <meta-data android:name="android.app.lib_name" android:value="open_quartz_video_editor_android"/>
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>
+`);
+  const native = 'lib/arm64-v8a/libopen_quartz_video_editor_android.so';
+  mkdirSync(join(work, dirname(native)), { recursive: true });
+  run(join(prebuilt, host, 'bin/llvm-strip'), ['--strip-debug', '-o', native, library]);
+  const hardwareSource = new URL('../apps/open_quartz_video_editor/platform/android/HardwareVideoDecoder.java', import.meta.url);
+  const javac = javaHome ? join(javaHome, 'bin/javac') : 'javac';
+  mkdirSync(join(work, 'classes'));
+  run(javac, ['-source', '8', '-target', '8', '-classpath', platform, '-d', 'classes', decodeURIComponent(hardwareSource.pathname)]);
+  const classes = readdirSync(join(work, 'classes/org/openquartz/studio'))
+    .filter(name => name.endsWith('.class'))
+    .map(name => join('classes/org/openquartz/studio', name));
+  run(join(tools, 'd8'), ['--min-api', '29', '--lib', platform, '--output', work, ...classes]);
+  const res = fileURLToPath(new URL('../apps/open_quartz_video_editor/platform/android/res', import.meta.url));
+  const aapt2 = join(tools, 'aapt2');
+  run(aapt2, ['compile', '--dir', res, '-o', 'resources.zip']);
+  run(aapt2, ['link', '--manifest', manifest, '-I', platform, '-o', 'unsigned.apk', 'resources.zip']);
+  run('zip', ['-q', '-0', 'unsigned.apk', native, 'classes.dex']);
+  run(join(tools, 'zipalign'), ['-f', '4', 'unsigned.apk', 'aligned.apk']);
+  const keytool = javaHome ? join(javaHome, 'bin/keytool') : 'keytool';
+  run(keytool, ['-genkeypair', '-keystore', 'e2e.keystore', '-storepass', 'android', '-keypass', 'android',
+    '-alias', 'e2e', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '30', '-dname', 'CN=OpenQuartz E2E']);
+  mkdirSync(dirname(output), { recursive: true });
+  run(join(tools, 'apksigner'), ['sign', '--ks', 'e2e.keystore', '--ks-pass', 'pass:android', '--out', output, 'aligned.apk']);
+  run(join(tools, 'apksigner'), ['verify', output]);
+} finally {
+  rmSync(work, { recursive: true, force: true });
+}

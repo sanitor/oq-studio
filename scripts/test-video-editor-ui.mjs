@@ -11,6 +11,7 @@ import { writeHtmlReport } from './slint-ui-report.mjs';
 
 const args = process.argv.slice(2);
 const smoke = args.includes('--smoke');
+const mobileOnly = args.includes('--mobile-only');
 const audioOnly = args.includes('--audio-only');
 const previewOnly = args.includes('--preview-only');
 const deliveryOnly = args.includes('--delivery-only');
@@ -22,10 +23,10 @@ const gradeWorkflowOnly = args.includes('--grade-workflow-only');
 const audioDeliveryOnly = args.includes('--audio-delivery-only');
 const multicamOnly = args.includes('--multicam-only');
 const seekCloseOnly = args.includes('--seek-close-only');
-assert([smoke, audioOnly, previewOnly, deliveryOnly, matteOnly, hdrMonitorOnly, transcriptOnly, seekCloseOnly, interchangeOnly, multicamOnly, audioDeliveryOnly, gradeWorkflowOnly].filter(Boolean).length <= 1, 'Choose at most one test filter');
-const positional = args.filter(arg => !['--smoke', '--audio-only', '--preview-only', '--delivery-only', '--matte-only', '--hdr-monitor-only', '--transcript-only', '--seek-close-only', '--interchange-only', '--multicam-only', '--audio-delivery-only', '--grade-workflow-only'].includes(arg));
+assert([smoke, mobileOnly, audioOnly, previewOnly, deliveryOnly, matteOnly, hdrMonitorOnly, transcriptOnly, seekCloseOnly, interchangeOnly, multicamOnly, audioDeliveryOnly, gradeWorkflowOnly].filter(Boolean).length <= 1, 'Choose at most one test filter');
+const positional = args.filter(arg => !['--smoke', '--mobile-only', '--audio-only', '--preview-only', '--delivery-only', '--matte-only', '--hdr-monitor-only', '--transcript-only', '--seek-close-only', '--interchange-only', '--multicam-only', '--audio-delivery-only', '--grade-workflow-only'].includes(arg));
 assert(positional.length <= 1 && positional.every(arg => !arg.startsWith('--')), 'Expected [binary] and an optional suite filter');
-const tier = gradeWorkflowOnly ? 'grade-workflow-only' : audioDeliveryOnly ? 'audio-delivery-only' : multicamOnly ? 'multicam-only' : interchangeOnly ? 'interchange-only' : seekCloseOnly ? 'seek-close-only' : transcriptOnly ? 'transcript-only' : hdrMonitorOnly ? 'hdr-monitor-only' : matteOnly ? 'matte-only' : deliveryOnly ? 'delivery-only' : audioOnly ? 'audio-only' : previewOnly ? 'preview-only' : smoke ? 'smoke' : 'full';
+const tier = mobileOnly ? 'mobile-only' : gradeWorkflowOnly ? 'grade-workflow-only' : audioDeliveryOnly ? 'audio-delivery-only' : multicamOnly ? 'multicam-only' : interchangeOnly ? 'interchange-only' : seekCloseOnly ? 'seek-close-only' : transcriptOnly ? 'transcript-only' : hdrMonitorOnly ? 'hdr-monitor-only' : matteOnly ? 'matte-only' : deliveryOnly ? 'delivery-only' : audioOnly ? 'audio-only' : previewOnly ? 'preview-only' : smoke ? 'smoke' : 'full';
 const output=resolve(process.env.VIDEO_EDITOR_TEST_OUTPUT || `test-results/phase6/ui-${tier}-${new Date().toISOString().replaceAll(/[:.]/g,'-')}`);
 const binary=resolve(positional[0] || 'apps/open_quartz_video_editor/target/debug/open_quartz_video_editor');
 const ffmpeg=resolve(process.env.OPEN_QUARTZ_FFMPEG_PATH || 'apps/open_quartz_slint/runtime/ffmpeg');
@@ -36,14 +37,15 @@ const server=createServer();await new Promise(r=>server.listen(0,'127.0.0.1',r))
 let child,client,exited,stdout='',stderr='';
 const project=join(output,'edit.oqvideo.json');
 async function launch(path){
-  stdout='';stderr='';child=spawn(binary,path?['--project',path]:[],{env:{...process.env,SLINT_MCP_PORT:String(port),OPEN_QUARTZ_UI_CLOSE_STDIN:'1',OPEN_QUARTZ_EDITOR_RECOVERY_DIR:join(output,'recovery'),OPEN_QUARTZ_RENDER_QUEUE_DIR:join(output,'render-queue'),OPEN_QUARTZ_PROXY_CACHE_DIR:join(output,'proxies')},stdio:['pipe','pipe','pipe']});
+  stdout='';stderr='';child=spawn(binary,[...(mobileOnly?['--mobile-ui']:[]),...(path?['--project',path]:[])],{env:{...process.env,SLINT_MCP_PORT:String(port),OPEN_QUARTZ_UI_CLOSE_STDIN:'1',OPEN_QUARTZ_EDITOR_RECOVERY_DIR:join(output,'recovery'),OPEN_QUARTZ_RENDER_QUEUE_DIR:join(output,'render-queue'),OPEN_QUARTZ_PROXY_CACHE_DIR:join(output,'proxies')},stdio:['pipe','pipe','pipe']});
   child.stdout.on('data',data=>stdout+=data);child.stderr.on('data',data=>stderr+=data);
   exited=new Promise((accept,reject)=>{child.once('error',reject);child.once('close',(code,signal)=>accept({code,signal}));});
   client=new SlintUiClient(`http://127.0.0.1:${port}/mcp`);
   await client.waitFor(async()=>{try{await client.init();await client.useWindow();return true;}catch{return false;}},{description:'native editor window'});
 }
 async function close() {
-  await client.activate((await buttons('Close window'))[0]);
+  if (mobileOnly) child.stdin.end('close\n');
+  else await client.activate((await buttons('Close window'))[0]);
   const exit = await Promise.race([exited, delay(10000, undefined, {ref: false}).then(() => {
     throw Error('Window did not close normally');
   })]);
@@ -2563,6 +2565,11 @@ async function runVideoCases() {
    assert.equal((await clipControl('Mask shape', 'Combobox')).accessibleValue, 'Rectangle');
    await click('UNDO');
    assert.equal((await clipControl('Mask shape', 'Combobox')).accessibleValue, 'Ellipse');
+   await waitState('Unsaved changes');
+   await click('REDO');
+   assert.equal((await clipControl('Mask shape', 'Combobox')).accessibleValue, 'Rectangle');
+   await click('REDO');
+   assert.equal((await clipControl('Mask shape', 'Combobox')).accessibleValue, 'None');
    await client.waitFor(async () => !(await buttons('SAVE'))[0].accessibleEnabled,
      { description: 'Save is disabled after restoring the saved project state' });
    await close();
@@ -3878,8 +3885,91 @@ async function seekCloseRoundTrip() {
   }, { core: true });
 }
 
+async function mobileWorkspaceRoundTrip() {
+  await step('Mobile workspace edits and exports through the native editor', async () => {
+    const clip = generate('mobile-timeline.mp4', 'red');
+    const logicalWindowSize = async () => {
+      const window = await client.windowProperties();
+      return { width: window.size.width / window.scaleFactor, height: window.size.height / window.scaleFactor };
+    };
+    const monitorHeight = async () => (await client.find({ label: 'Video preview', role: 'Image' })).size.height;
+    const field = async (label, value) => client.setValue(await client.find({ label, role: 'TextInput' }), value);
+
+    await launch();
+    assert.deepEqual(await logicalWindowSize(), { width: 390, height: 760 });
+    assert.ok(Math.abs(await monitorHeight() - 219.375) < 1);
+    await click('Media');
+    await fileAction('Import media', clip, 'Import media');
+    await waitState('assets 1');
+    await click('Add mobile-timeline.mp4 to timeline');
+    await waitState('clips 1');
+    await click('More');
+    await click('Fit timeline');
+    await snapshot('mobile-edit', 'red');
+
+    await click('Properties');
+    await client.find({ label: 'Timeline start', role: 'TextInput' });
+    await click('Transform');
+    await client.find({ label: 'Scale', role: 'TextInput' });
+    await click('Close inspector');
+    await click('Next frame');
+    await waitState('playhead 1 frames');
+    await click('Split');
+    await waitState('clips 2');
+    await click('Undo');
+    await waitState('clips 1');
+
+    await click('Nodes');
+    await client.find({ label: 'Parameters', role: 'Button' });
+    await snapshot('mobile-nodes');
+    await click('Edit');
+    await click('Fullscreen preview');
+    await client.waitFor(async () => (await logicalWindowSize()).width === 760,
+      { description: 'landscape review geometry' });
+    await snapshot('mobile-fullscreen');
+    await click('Next frame in fullscreen');
+    await click('Exit fullscreen');
+    await waitState('playhead 2 frames');
+    await client.waitFor(async () => (await logicalWindowSize()).width === 390,
+      { description: 'restored portrait editor' });
+
+    await click('Sequence settings');
+    await field('Sequence width', '1080');
+    await field('Sequence height', '1920');
+    await click('Apply settings');
+    await client.waitFor(async () => Math.abs(await monitorHeight() - 380) < 1,
+      { description: 'portrait preview height cap' });
+    await click('Add');
+    await click('Add video track');
+    const tone = join(output, 'mobile-tone.wav');
+    execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', '-c:a', 'pcm_s16le', '-y', tone],
+      { env: { ...process.env, DYLD_LIBRARY_PATH: '', DYLD_FALLBACK_LIBRARY_PATH: '' } });
+    await click('Media');
+    await click('Media actions');
+    await fileAction('Import media', tone, 'Import media');
+    await waitState('assets 2');
+    await click('Add mobile-tone.wav to timeline');
+    await waitState('audio clips 1');
+    await snapshot('mobile-vertical-canvas');
+    await click('Audio');
+    await client.find({ label: /^Mute Audio /, role: 'Button' });
+    await click('Close Audio mixer');
+
+    await click('Delivery');
+    const exported = join(output, 'mobile-export.mp4');
+    await fileAction('Export MP4', exported, 'Export MP4');
+    await waitState('Export complete', { timeoutMs: 40_000 });
+    assert.ok((await readFile(exported)).length > 100);
+    await click('Project menu');
+    await fileAction('Save project as', project, 'Save project');
+    await waitState('Project saved');
+    await close();
+  });
+}
+
 try {
-  if (gradeWorkflowOnly) {
+  if (mobileOnly) await mobileWorkspaceRoundTrip();
+  else if (gradeWorkflowOnly) {
     await polygonMaskRoundTrip();
     await sharedGradeRoundTrip();
     await maskTrackingRoundTrip(fixtureCommand);

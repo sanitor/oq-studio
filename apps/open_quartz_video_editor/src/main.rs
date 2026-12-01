@@ -3,20 +3,28 @@ mod batch_media;
 mod controller;
 #[cfg(any(target_os = "macos", windows))]
 mod audio_mix;
+#[cfg(any(target_os = "macos", windows))]
 mod audio_delivery;
 #[cfg(any(target_os = "macos", windows))]
 mod audio_rate;
 #[cfg(any(target_os = "macos", windows))]
 mod audio_waveform;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(test, target_os = "macos", windows))]
 mod audio_output;
 mod delivery;
 mod document;
 mod document_recovery;
+mod file_lock;
 mod media;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod mobile_dialog;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod mobile_video;
 mod preview;
 #[cfg(any(target_os = "macos", windows))]
 mod proxy;
+#[cfg(any(test, target_os = "macos", windows))]
+mod proxy_cache;
 mod title_raster;
 mod clip_pipeline;
 mod output_queue;
@@ -50,14 +58,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     media::configure_runtime()?;
     let mut args = std::env::args_os().skip(1);
     let mut project = None;
+    let mut mobile_ui = false;
     while let Some(arg) = args.next() {
         if arg == "--project" {
             project = Some(std::path::PathBuf::from(
                 args.next().ok_or("--project requires a file path")?,
             ));
+        } else if arg == "--mobile-ui" {
+            mobile_ui = true;
         } else if arg == "--help" {
             println!(
-                "OpenQuartz Studio\nUsage: open_quartz_video_editor [--project FILE.oqvideo.json]"
+                "OpenQuartz Studio\nUsage: open_quartz_video_editor [--project FILE.oqvideo.json] [--mobile-ui]"
             );
             return Ok(());
         } else {
@@ -79,14 +90,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hdr_monitor = hdr_monitor::Monitor::new(&configuration);
     #[cfg(windows)]
     let platform = windows_platform::WindowsPlatform::install(configuration, hdr_monitor.clone())?;
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "android")))]
     slint::BackendSelector::new()
         .with_winit_custom_application_handler(hdr_monitor.clone())
         .require_wgpu_30(configuration)
         .select()?;
+    #[cfg(target_os = "android")]
+    slint::BackendSelector::new()
+        .require_wgpu_30(configuration)
+        .select()?;
     let window = EditorWindow::new()?;
+    let mobile_platform = cfg!(any(target_os = "ios", target_os = "android"));
+    window.set_mobile_ui(mobile_ui || mobile_platform);
+    window.set_mobile_file_dialogs(mobile_platform);
+    if mobile_ui && !mobile_platform {
+        window.window().set_size(slint::LogicalSize::new(390.0, 760.0));
+        let weak = window.as_weak();
+        let edit_size = std::cell::Cell::new(None);
+        window.on_review_fullscreen(move |active| {
+            if let Some(window) = weak.upgrade() {
+                if active {
+                    let size = window.window().size();
+                    edit_size.set(Some(size));
+                    let landscape = window.get_project_data_width() > window.get_project_data_height();
+                    if landscape != (size.width > size.height) {
+                        window.window().set_size(slint::PhysicalSize::new(size.height, size.width));
+                    }
+                } else if let Some(size) = edit_size.take() {
+                    window.window().set_size(size);
+                }
+            }
+        });
+    }
     window.set_window_controls_on_left(controls_on_left);
     window.set_mac_style_controls(cfg!(target_os = "macos"));
+    #[cfg(not(target_os = "android"))]
     slint_code_editor::install_editor!(window, CodeEditorBridge);
     let controller = controller::Controller::new(&window, bridge, backend.clone(), description, hdr_monitor);
     if let Some(path) = project {
@@ -95,7 +133,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weak = std::rc::Rc::downgrade(&controller);
     window.window().on_close_requested(move || {
         if let Some(controller) = weak.upgrade() {
-            if !controller.borrow().may_close() {
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            let may_close = controller.borrow_mut().may_close();
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            let may_close = controller.borrow().may_close();
+            if !may_close {
                 return slint::CloseRequestResponse::KeepWindowShown;
             }
         }
@@ -117,6 +159,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    #[cfg(all(target_os = "ios", feature = "ui-automation"))]
+    ios_ui_automation::start()?;
     let result = window.run();
     controller.borrow_mut().shutdown();
     drop(controller);
@@ -135,3 +179,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     result.map_err(Into::into)
 }
+
+#[cfg(all(target_os = "ios", feature = "ui-automation"))]
+mod ios_ui_automation;

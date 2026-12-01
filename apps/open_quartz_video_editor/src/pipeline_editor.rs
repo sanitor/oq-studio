@@ -168,7 +168,7 @@ impl Controller {
         let mut groups = Vec::new();
         for category in ["CUSTOM", "COMPOSITE", "COLOR", "FILTER", "DISTORTION", "BLEND"] {
             let mut effects = match category {
-                "CUSTOM" => vec![effect("Custom Shader", -1)],
+                "CUSTOM" if !cfg!(target_os = "android") => vec![effect("Custom Shader", -1)],
                 "COMPOSITE" => vec![
                     effect("Blend", -4),
                     effect("Luma Mask", -5),
@@ -193,7 +193,8 @@ impl Controller {
     }
 
     fn can_edit_shader(node: &ProjectNode) -> bool {
-        node.node_type == NodeType::Shader
+        !cfg!(target_os = "android")
+            && node.node_type == NodeType::Shader
             && !ClipPipeline::is_protected(&node.id)
             && node.data.shader_template_id.is_none()
             // Older Studio projects stored catalog identity in the factory template name.

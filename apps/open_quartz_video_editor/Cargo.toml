@@ -15,18 +15,23 @@ oq-media = { git = "https://github.com/sanitor/oq-media.git", rev = "91cb49f3e3c
 
 [features]
 ui-automation = ["slint/mcp"]
+android-app = ["slint/backend-android-activity-06"]
+
+[lib]
+name = "open_quartz_video_editor_android"
+path = "src/android_app.rs"
+test = false
+doctest = false
 
 [dependencies]
 base64 = "0.22"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 cosmic-text = { version = "=0.18.2", default-features = false, features = ["std", "swash"] }
 open_quartz = { git = "https://github.com/sanitor/open_quartz.git", rev = "1dc9acd11e4494801460c4ec88fff9aa8c81e777", features = ["native-runtime", "native-video", "model-cache"] }
-slint_code_editor = { version = "=0.1.0" }
-slint = { version = "=1.18.1", features = ["renderer-femtovg-wgpu", "unstable-wgpu-30", "unstable-winit-030"] }
+slint = { version = "=1.18.1", features = ["renderer-femtovg-wgpu", "unstable-wgpu-30"] }
 wgpu = { version = "30", default-features = false, features = ["wgsl", "dx12", "metal", "vulkan"] }
 naga = { version = "30", features = ["wgsl-in"] }
 pollster = "0.4"
-rfd = "0.16"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -36,6 +41,24 @@ url = "2"
 [target.'cfg(target_os = "macos")'.dependencies]
 oq-media = { version = "=0.1.0", features = ["videotoolbox"] }
 
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+rfd = "0.16"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+slint = { version = "=1.18.1", features = ["unstable-winit-030"] }
+slint_code_editor = { version = "=0.1.0" }
+
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+robius-file-picker = "=0.3.1"
+robius-directories = "=6.0.1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Slint's desktop renderer normally enables these for embedded UI assets.
+i-slint-core = { version = "=1.18.1", default-features = false, features = ["image-decoders", "svg"] }
+jni = "=0.21.1"
+robius-android-env = "=0.2.0"
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(windows)'.dependencies]
 i-slint-backend-winit = { version = "=1.18.1", default-features = false }
 i-slint-core = { version = "=1.18.1", default-features = false }
@@ -44,6 +67,7 @@ oq-media = { version = "=0.1.0", features = ["audio"] }
 windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
 
 [build-dependencies]
+cc = "1"
 slint-build = "=1.18.1"
 
 [target.'cfg(windows)'.build-dependencies]

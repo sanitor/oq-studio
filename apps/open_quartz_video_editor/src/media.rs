@@ -4,7 +4,9 @@ use crate::document::AudioAsset;
 #[cfg(any(target_os = "macos", windows))]
 use crate::document::HdrTransfer;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(test, not(any(target_os = "ios", target_os = "android"))))]
+use std::path::PathBuf;
 
 const MAX_STILL_EDGE: u32 = 8192;
 
@@ -108,7 +110,30 @@ pub fn probe(path: &Path) -> Result<MediaAsset, String> {
             online: true,
         })
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let video = crate::mobile_video::probe(&canonical)?;
+        Ok(MediaAsset {
+            id: new_id("asset", 0),
+            name: canonical.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            path: canonical.to_string_lossy().into_owned(),
+            fingerprint: fingerprint(&canonical)?,
+            size_bytes: metadata.len(),
+            still: false,
+            width: video.width,
+            height: video.height,
+            duration_pts: Some(video.duration_ns),
+            start_pts: Some(0),
+            time_base: Rational::new(1, 1_000_000_000)?,
+            fps: None,
+            camera_log: None,
+            hdr_transfer: None,
+            has_audio: false,
+            audio: None,
+            online: true,
+        })
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "ios", target_os = "android")))]
     {
         Err("Precise video editing requires macOS VideoToolbox or Windows D3D12VA".into())
     }
@@ -177,6 +202,12 @@ pub fn proxy_encoder_path() -> Result<PathBuf, String> {
     open_quartz::media::native::find_ffmpeg()
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn configure_runtime() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub fn configure_runtime() -> Result<(), String> {
     if std::env::var_os("OPEN_QUARTZ_FFMPEG_PATH").is_some() {
         return Ok(());
@@ -205,52 +236,55 @@ pub fn configure_runtime() -> Result<(), String> {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", windows)))]
+#[cfg(test)]
+pub(crate) fn test_fixture(name: &str) -> PathBuf {
+    std::env::var_os("OPEN_QUARTZ_TEST_FIXTURE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"))
+        .join(name)
+}
+
+#[cfg(test)]
+pub(crate) fn test_visual_asset(
+    video_fixture: &str,
+    gray: u8,
+) -> (Option<tempfile::TempDir>, MediaAsset) {
+    if cfg!(any(target_os = "macos", windows)) {
+        configure_runtime().unwrap();
+        return (None, probe(&test_fixture(video_fixture)).unwrap());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame.png");
+    RgbaImage::from_pixel(64, 64, image::Rgba([gray, gray, gray, 255]))
+        .save(&path)
+        .unwrap();
+    let asset = probe(&path).unwrap();
+    (Some(dir), asset)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     #[cfg_attr(windows, ignore = "requires D3D12VA; run with test:video-editor on a GPU host")]
-    fn probe_records_unused_audio_and_rejects_corrupt_media() {
+    fn probe_validates_media_and_rejects_corrupt_images() {
         configure_runtime().unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("audio-video.mp4");
-        let video = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/white_h264_high_64x64.mp4");
-        let ffmpeg = std::env::var_os("OPEN_QUARTZ_TEST_FFMPEG_PATH")
-            .map(PathBuf::from).unwrap_or_else(|| open_quartz::media::native::find_ffmpeg().unwrap());
-        let output = std::process::Command::new(ffmpeg)
-            .env_remove("DYLD_LIBRARY_PATH")
-            .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
-            .args(["-hide_banner", "-loglevel", "error", "-i"])
-            .arg(video)
-            .args([
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=44100",
-                "-t",
-                "1",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-y",
-            ])
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let asset = probe(&path).unwrap();
-        assert!(asset.has_audio);
+        let (_fixture, asset) = test_visual_asset("white_h264_aac_64x64.mp4", 255);
         assert_eq!((asset.width, asset.height), (64, 64));
-        assert_eq!(asset.start_pts, Some(0));
         assert!(asset.online);
-        let bad = directory.path().join("broken.mp4");
-        std::fs::write(&bad, b"not a video").unwrap();
+        if asset.still {
+            assert_eq!(asset.start_pts, None);
+            assert!(asset.audio.is_none() && !asset.has_audio);
+        } else {
+            assert!(asset.has_audio);
+            assert_eq!(asset.start_pts, Some(0));
+            let bad_video = directory.path().join("broken.mp4");
+            std::fs::write(&bad_video, b"not a video").unwrap();
+            assert!(probe(&bad_video).is_err());
+        }
+        let bad = directory.path().join("broken.png");
+        std::fs::write(&bad, b"not an image").unwrap();
         assert!(probe(&bad).is_err());
     }
 }

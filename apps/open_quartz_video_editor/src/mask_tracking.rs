@@ -1,9 +1,13 @@
 use super::*;
-use open_quartz::rendering::{GpuPreviewImage, GpuPreviewReader};
+use open_quartz::rendering::GpuPreviewImage;
+#[cfg(any(target_os = "macos", windows))]
+use open_quartz::rendering::GpuPreviewReader;
 
+#[cfg(any(target_os = "macos", windows))]
 const TRACK_EDGE: u32 = 128;
 const SEARCH: i32 = 10;
 
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) fn track_mask(
     render: RenderDevice,
     asset: MediaAsset,
@@ -68,6 +72,7 @@ pub(crate) fn track_mask(
     Ok(trail)
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn tracking_frame(
     pipeline: &mut FramePipeline,
     width: u32,

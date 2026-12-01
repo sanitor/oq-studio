@@ -1,22 +1,33 @@
 use open_quartz::outputs::{FrameColorSpace, FrameImageDescription, FrameSnapshotIdentity};
 use open_quartz::rendering::{GpuBackend, GpuOutputHandle, StableFrame};
+#[cfg(not(target_os = "android"))]
 use slint::winit_030::{
     invoke_from_active_event_loop, winit, CustomApplicationHandler, EventResult,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use wgpu::{SurfaceColorSpace, TextureFormat};
+#[cfg(not(target_os = "android"))]
+use std::time::Instant;
+#[cfg(any(test, not(target_os = "android")))]
+use std::time::Duration;
+#[cfg(not(target_os = "android"))]
+use wgpu::SurfaceColorSpace;
+use wgpu::TextureFormat;
+#[cfg(not(target_os = "android"))]
 use winit::{
     event::WindowEvent,
     event_loop::ActiveEventLoop,
     window::{Window, WindowId},
 };
 
+#[cfg(not(target_os = "android"))]
 const SDR_FALLBACK: &str = "HDR monitor · SDR fallback";
+#[cfg(not(target_os = "android"))]
 const NATIVE_HDR: &str = "HDR monitor · native HDR";
+#[cfg(not(target_os = "android"))]
 const WAITING: &str = "HDR monitor waiting for managed sequence frame";
 const CLOSED: &str = "HDR monitor closed";
+#[cfg(not(target_os = "android"))]
 const OPENING: &str = "Opening HDR monitor";
 
 #[derive(Clone)]
@@ -24,6 +35,7 @@ pub struct Monitor(Arc<Mutex<State>>);
 
 struct State {
     gpu: Option<Gpu>,
+    #[cfg(not(target_os = "android"))]
     monitor: Option<NativeWindow>,
     sdr: Option<Blit>,
     status: &'static str,
@@ -31,12 +43,15 @@ struct State {
 
 #[derive(Clone)]
 struct Gpu {
+    #[cfg(not(target_os = "android"))]
     instance: wgpu::Instance,
+    #[cfg(not(target_os = "android"))]
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
 }
 
+#[cfg(not(target_os = "android"))]
 struct NativeWindow {
     surface: wgpu::Surface<'static>,
     window: Arc<Window>,
@@ -66,12 +81,17 @@ impl Monitor {
         use slint::wgpu_30::WGPUConfiguration;
         let gpu = match configuration {
             WGPUConfiguration::Manual {
+                #[cfg(not(target_os = "android"))]
                 instance,
+                #[cfg(not(target_os = "android"))]
                 adapter,
                 device,
                 queue,
+                ..
             } => Some(Gpu {
+                #[cfg(not(target_os = "android"))]
                 instance: instance.clone(),
+                #[cfg(not(target_os = "android"))]
                 adapter: adapter.clone(),
                 device: device.clone(),
                 queue: queue.clone(),
@@ -80,6 +100,7 @@ impl Monitor {
         };
         Self(Arc::new(Mutex::new(State {
             gpu,
+            #[cfg(not(target_os = "android"))]
             monitor: None,
             sdr: None,
             status: CLOSED,
@@ -90,6 +111,7 @@ impl Monitor {
     pub fn disabled() -> Self {
         Self(Arc::new(Mutex::new(State {
             gpu: None,
+            #[cfg(not(target_os = "android"))]
             monitor: None,
             sdr: None,
             status: CLOSED,
@@ -98,9 +120,14 @@ impl Monitor {
 
     pub fn status(&self) -> (&'static str, bool) {
         let state = self.0.lock().unwrap();
-        (state.status, state.monitor.is_some())
+        #[cfg(not(target_os = "android"))]
+        let open = state.monitor.is_some();
+        #[cfg(target_os = "android")]
+        let open = false;
+        (state.status, open)
     }
 
+    #[cfg(not(target_os = "android"))]
     pub fn toggle(&self) {
         let mut state = self.0.lock().unwrap();
         if state.monitor.take().is_some() || state.status == OPENING {
@@ -132,19 +159,30 @@ impl Monitor {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub fn toggle(&self) {
+        self.0.lock().unwrap().status = "HDR monitor unavailable";
+    }
+
     pub fn close(&self) {
         let mut state = self.0.lock().unwrap();
-        state.monitor = None;
+        #[cfg(not(target_os = "android"))]
+        {
+            state.monitor = None;
+        }
         state.status = CLOSED;
     }
 
     pub fn refresh_display(&self) {
-        let mut state = self.0.lock().unwrap();
-        let State { gpu, monitor, .. } = &mut *state;
-        if let (Some(gpu), Some(monitor)) = (gpu, monitor) {
-            if Instant::now() >= monitor.probe_at {
-                monitor.probe(gpu);
-                monitor.window.request_redraw();
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut state = self.0.lock().unwrap();
+            let State { gpu, monitor, .. } = &mut *state;
+            if let (Some(gpu), Some(monitor)) = (gpu, monitor) {
+                if Instant::now() >= monitor.probe_at {
+                    monitor.probe(gpu);
+                    monitor.window.request_redraw();
+                }
             }
         }
     }
@@ -156,10 +194,15 @@ impl Monitor {
     ) -> Result<DisplayFrame, String> {
         let mut state = self.0.lock().unwrap();
         let State {
-            gpu, monitor, sdr, ..
+            gpu,
+            #[cfg(not(target_os = "android"))]
+            monitor,
+            sdr,
+            ..
         } = &mut *state;
         let input = frame.output().texture.as_ref();
         let scene_linear = frame.image.color_space == FrameColorSpace::AcesCgLinear;
+        #[cfg(not(target_os = "android"))]
         if let Some(monitor) = monitor {
             monitor.frame = scene_linear.then(|| frame.clone());
             monitor.window.request_redraw();
@@ -208,6 +251,7 @@ impl Monitor {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl CustomApplicationHandler for Monitor {
     fn window_event(
         &mut self,
@@ -262,6 +306,7 @@ impl CustomApplicationHandler for Monitor {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl NativeWindow {
     fn open(gpu: &Gpu, event_loop: &ActiveEventLoop) -> Option<Self> {
         let window = Arc::new(
@@ -423,6 +468,7 @@ fn windows_display_headroom(window: &Window, white: f32) -> Option<f32> {
     None
 }
 
+#[cfg(any(test, not(target_os = "android")))]
 fn display_parameters(extended: bool, headroom: Option<f32>, white: f32, srgb: bool) -> [f32; 4] {
     let headroom = headroom.filter(|value| extended && value.is_finite() && *value > 1.01);
     [

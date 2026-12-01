@@ -55,12 +55,28 @@ enum IoResult {
     Import(u64, Result<MediaAsset, String>),
     Open(u64, Result<EditorDocument, String>),
     ImportOtio(u64, Result<(EditorDocument, String), String>),
-    ExportOtio(u64, Result<String, String>),
-    AudioDelivery(u64, Result<String, String>),
+    FileDelivered(u64, Result<String, String>),
     Recover(u64, Option<PathBuf>, Result<EditorDocument, String>),
     Relink(u64, String, PathBuf, Result<(), String>),
 }
+enum DiscardAction {
+    New,
+    Open(PathBuf),
+    ImportTimeline(PathBuf),
+    Recover(PathBuf, bool),
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    Close,
+}
+
 enum UiCommand {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    MobileFileSelected {
+        kind: String,
+        previous_path: String,
+        result: Result<Option<PathBuf>, String>,
+    },
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    MobileFileExported(Result<bool, String>),
     TimelineViewport(TimelineViewport),
     SelectAsset(String),
     AddAsset(String),
@@ -86,6 +102,8 @@ pub struct Controller {
     pub document: EditorDocument,
     preview: PreviewBridge,
     backend: Arc<GpuBackend>,
+    #[cfg(target_os = "android")]
+    monitor_readback: open_quartz::rendering::GpuPreviewReader,
     io_send: mpsc::Sender<IoResult>,
     io_receive: mpsc::Receiver<IoResult>,
     ui_send: mpsc::Sender<UiCommand>,
@@ -129,6 +147,8 @@ pub struct Controller {
     deferred_refresh: bool,
     recovery: crate::document_recovery::Recovery,
     busy: bool,
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pending_discard: Option<DiscardAction>,
     #[cfg(any(target_os = "macos", windows))]
     export: Option<crate::preview::export::ExportTask>,
     #[cfg(any(target_os = "macos", windows))]
@@ -174,6 +194,8 @@ impl Controller {
             delivery_queue: OutputQueue::open(),
             delivery_model,
             preview,
+            #[cfg(target_os = "android")]
+            monitor_readback: open_quartz::rendering::GpuPreviewReader::new(backend.clone()),
             backend,
             io_send,
             io_receive,
@@ -215,6 +237,8 @@ impl Controller {
             deferred_refresh: false,
             recovery: crate::document_recovery::Recovery::new(),
             busy: false,
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            pending_discard: None,
             #[cfg(any(target_os = "macos", windows))]
             export: None,
             #[cfg(any(target_os = "macos", windows))]
@@ -246,6 +270,18 @@ impl Controller {
         this
     }
     fn connect(this: &Rc<RefCell<Self>>, window: &EditorWindow) {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let weak = Rc::downgrade(this);
+            window.on_discard_answer(move |discard| {
+                let Some(controller) = weak.upgrade() else { return; };
+                let mut controller = controller.borrow_mut();
+                let action = controller.pending_discard.take();
+                if let (true, Some(action)) = (discard, action) {
+                    controller.perform_discard_action(action);
+                }
+            });
+        }
         let weak = Rc::downgrade(this);
         window.on_transcript_action(move |action, index, query| {
             if let Some(controller) = weak.upgrade() {
@@ -376,8 +412,9 @@ impl Controller {
             }
         });
         let viewport_send = this.borrow().ui_send.clone();
-        window.on_timeline_view_changed(move |left, top, width, height| {
-            let _ = viewport_send.send(UiCommand::TimelineViewport(TimelineViewport::new(left, top, width, height)));
+        window.on_timeline_view_changed(move |left, top, width, height, lane_height| {
+            let viewport = TimelineViewport::new(left, top, width, height, lane_height);
+            let _ = viewport_send.send(UiCommand::TimelineViewport(viewport));
         });
         let weak = Rc::downgrade(this);
         window.on_timeline_capture(move |id| {
@@ -802,6 +839,7 @@ impl Controller {
     fn import_dialog(&mut self) {
         self.path_dialog("import");
     }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn confirm_discard(&self) -> bool {
         (!self.document.is_dirty() && !self.pipeline_has_drafts())
             || rfd::MessageDialog::new()
@@ -810,6 +848,63 @@ impl Controller {
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show()
                 == rfd::MessageDialogResult::Yes
+    }
+    fn request_discard(&mut self, action: DiscardAction) {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if !self.confirm_discard() {
+            return;
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        if self.document.is_dirty() || self.pipeline_has_drafts() {
+            self.prompt_discard(action);
+            return;
+        }
+        self.perform_discard_action(action);
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    fn prompt_discard(&mut self, action: DiscardAction) {
+        if self.pending_discard.is_none() {
+            if let Some(window) = self.window.upgrade() {
+                self.pending_discard = Some(action);
+                window.set_discard_prompt_open(true);
+            }
+        }
+    }
+
+    fn perform_discard_action(&mut self, action: DiscardAction) {
+        match action {
+            DiscardAction::New => {
+                self.pause();
+                self.generation += 1;
+                self.busy = false;
+                self.recovery.reset_current();
+                self.document = EditorDocument::default();
+                self.selected_asset = None;
+                self.selected_clip = None;
+                self.extra_selection.clear();
+                self.selected_audio = None;
+                self.playhead = 0;
+                self.clear_images();
+                self.changed();
+            }
+            DiscardAction::Open(path) => self.open_path(path),
+            DiscardAction::ImportTimeline(path) => {
+                self.busy = true;
+                let generation = self.generation;
+                let sender = self.io_send.clone();
+                std::thread::spawn(move || {
+                    let _ = sender.send(IoResult::ImportOtio(generation, document::otio::import(&path)));
+                });
+            }
+            DiscardAction::Recover(path, autosave) => self.begin_recovery(path, autosave),
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            DiscardAction::Close => {
+                if let Some(window) = self.window.upgrade() {
+                    let _ = window.hide();
+                }
+            }
+        }
     }
     fn action(&mut self, action: &str) {
         if let Some(index) = action.strip_prefix("camera-").and_then(|value| value.parse::<usize>().ok()) {
@@ -869,30 +964,15 @@ impl Controller {
                 }
             }
             "lut" => self.path_dialog("lut"),
-            "new" => {
-                if self.confirm_discard() {
-                    self.pause();
-                    self.generation += 1;
-                    self.busy = false;
-                    self.recovery.reset_current();
-                    self.document = EditorDocument::default();
-                    self.selected_asset = None;
-                    self.selected_clip = None;
-                    self.extra_selection.clear();
-                    self.selected_audio = None;
-                    self.playhead = 0;
-                    self.clear_images();
-                    self.changed();
-                }
-            }
+            "new" => self.request_discard(DiscardAction::New),
             "recover-autosave" => {
                 if let Some(path) = self.recovery.offer().map(PathBuf::from) {
-                    self.begin_recovery(path, true);
+                    if !self.busy { self.request_discard(DiscardAction::Recover(path, true)); }
                 }
             }
             "recover-previous" => {
                 if let Some(path) = self.document.path().map(document::previous_project_path) {
-                    self.begin_recovery(path, false);
+                    if !self.busy { self.request_discard(DiscardAction::Recover(path, false)); }
                 }
             }
             "discard-autosave" => {
@@ -922,6 +1002,8 @@ impl Controller {
             }
             "save-as" => self.save_as(),
             "import-otio" | "export-otio" => self.path_dialog(action),
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            "copy-out" => self.path_dialog(action),
             "register-camera" => {
                 if let Some(id) = self.selected_asset.clone() {
                     let result = self.document.register_angle(&id, self.source_state(&id).cursor);
@@ -1053,6 +1135,12 @@ impl Controller {
                 window.set_export_start_frame("0".into());
                 window.set_export_end_frame(self.document.duration_frames().to_string().into());
             }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            if let Some(path) = self.mobile_dialog_path(kind) {
+                window.set_file_path(path.to_string_lossy().as_ref().into());
+                window.set_file_dialog_open(true);
+                return;
+            }
             window.set_file_path(if kind == "save-as" {
                 self.document
                     .path()
@@ -1070,6 +1158,7 @@ impl Controller {
             window.set_file_dialog_open(true);
         }
     }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn browse_native_file_dialog(controller: &Rc<RefCell<Self>>, kind: &str) {
         let mut state = controller.borrow_mut();
         if state.busy {
@@ -1142,12 +1231,94 @@ impl Controller {
             state.status("File selection cancelled");
         }
     }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    fn mobile_dialog_path(&self, kind: &str) -> Option<PathBuf> {
+        if matches!(kind, "open" | "copy-out" | "save-as") {
+            if let Some(path) = self.document.path() {
+                return Some(path.to_owned());
+            }
+        }
+        let name = match kind {
+            "save-as" => "Untitled.oqvideo.json",
+            "export" => "export.mp4",
+            "export-srt" => "subtitles.srt",
+            "export-master" => "master.mov",
+            "export-otio" => "timeline.otio",
+            "deliver-audio" => "delivery.audio",
+            _ => return None,
+        };
+        let result = crate::mobile_dialog::storage_dir().and_then(|dir| {
+            std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+            Ok(dir.join(name))
+        });
+        result.map_err(|error| self.status(error)).ok()
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    fn browse_native_file_dialog(controller: &Rc<RefCell<Self>>, kind: &str) {
+        let mut state = controller.borrow_mut();
+        if state.busy { return; }
+        let Some(window) = state.window.upgrade() else { return; };
+        let previous_path = window.get_file_path().to_string();
+        state.busy = true;
+        window.set_file_dialog_open(false);
+        state.status("Choose a local file…");
+        let sender = state.ui_send.clone();
+        let selected_kind = kind.to_owned();
+        let cancelled_path = previous_path.clone();
+        drop(state);
+        if let Err(error) = crate::mobile_dialog::pick_file(kind, move |result| {
+            let _ = sender.send(UiCommand::MobileFileSelected {
+                kind: selected_kind, previous_path: cancelled_path, result,
+            });
+        }) {
+            controller.borrow_mut().finish_mobile_file_dialog(kind, previous_path, Err(error));
+        }
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    fn finish_mobile_file_dialog(
+        &mut self,
+        kind: &str,
+        previous_path: String,
+        result: Result<Option<PathBuf>, String>,
+    ) {
+        self.busy = false;
+        match result {
+            Ok(Some(path)) => self.file_submit(kind, path),
+            other => {
+                if let Some(window) = self.window.upgrade() {
+                    window.set_file_path(previous_path.into());
+                    window.set_file_dialog_open(true);
+                }
+                self.status(other.err().unwrap_or_else(|| "File selection cancelled".into()));
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    fn export_mobile_file(&mut self, path: PathBuf) {
+        let sender = self.ui_send.clone();
+        match crate::mobile_dialog::export_file(path, move |result| {
+            let _ = sender.send(UiCommand::MobileFileExported(result));
+        }) {
+            Ok(()) => {
+                self.busy = true;
+                self.status("Saving a copy…");
+            }
+            Err(error) => self.status(error),
+        }
+    }
+
     fn file_submit(&mut self, kind: &str, path: PathBuf) {
         if self.busy {
             return;
         }
         if kind == "deliver-audio" {
+            #[cfg(any(target_os = "macos", windows))]
             self.submit_audio_delivery(path);
+            #[cfg(not(any(target_os = "macos", windows)))]
+            self.status("Audio delivery requires the desktop media runtime");
             return;
         }
         if matches!(kind, "export" | "export-srt" | "export-master" | "queue-export") {
@@ -1167,23 +1338,21 @@ impl Controller {
                     self.status("Enter an absolute path ending in .otio");
                     return;
                 }
-                let importing = kind == "import-otio";
-                if importing && !self.confirm_discard() { return; }
-                self.busy = true;
-                let generation = self.generation;
-                let sender = self.io_send.clone();
-                if importing {
-                    std::thread::spawn(move || {
-                        let _ = sender.send(IoResult::ImportOtio(generation, document::otio::import(&path)));
-                    });
+                if kind == "import-otio" {
+                    self.request_discard(DiscardAction::ImportTimeline(path));
                 } else {
+                    self.busy = true;
+                    let generation = self.generation;
+                    let sender = self.io_send.clone();
                     let snapshot = self.document.data.clone();
                     let revision = self.document.revision;
                     std::thread::spawn(move || {
-                        let _ = sender.send(IoResult::ExportOtio(generation, document::otio::export(&snapshot, revision, &path)));
+                        let _ = sender.send(IoResult::FileDelivered(generation, document::otio::export(&snapshot, revision, &path)));
                     });
                 }
             }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            "copy-out" => self.export_mobile_file(path),
             "import" => self.import_path(path),
             "lut" => self.import_clip_lut(&path),
             "import-files" => {
@@ -1200,11 +1369,7 @@ impl Controller {
                 }
                 Err(error) => self.status(error),
             },
-            "open" => {
-                if self.confirm_discard() {
-                    self.open_path(path);
-                }
-            }
+            "open" => self.request_discard(DiscardAction::Open(path)),
             "save-as" => {
                 let result = self.document.save_as(path);
                 match result {
@@ -1713,6 +1878,15 @@ impl Controller {
     }
 
     fn source_action(&mut self, action: &str, value: &str) {
+        if action == "program" {
+            if self.asset_preview {
+                self.asset_preview = false;
+                self.requested = None;
+                self.refresh_source();
+                self.request_preview();
+            }
+            return;
+        }
         let Some(asset) = self.selected_asset.as_deref().and_then(|id| self.document.asset(id))
             .filter(|asset| asset.has_video() && asset.online && self.asset_preview) else { return; };
         let id = asset.id.clone();
@@ -1809,6 +1983,8 @@ impl Controller {
                 project: visual_project.clone(),
                 #[cfg(any(target_os = "macos", windows))]
                 audio_clock: self.audio.as_ref().map(|audio| audio.clock.clone()),
+                #[cfg(all(test, not(any(target_os = "macos", windows))))]
+                audio_clock: None,
             };
             match self.preview.play(request) {
                 Ok(()) => self.requested = Some((self.document.revision, self.playhead, false)),
@@ -1846,6 +2022,7 @@ impl Controller {
             Err(error) => self.status(error),
         }
     }
+    #[cfg(any(target_os = "macos", windows))]
     fn submit_audio_delivery(&mut self, path: PathBuf) {
         let Some(window) = self.window.upgrade() else { return; };
         let options = (|| {
@@ -1869,7 +2046,7 @@ impl Controller {
                 self.status("Measuring audio delivery?");
                 std::thread::spawn(move || {
                     let result = crate::audio_delivery::export(project, frames, &path, settings);
-                    let _ = sender.send(IoResult::AudioDelivery(generation, result));
+                    let _ = sender.send(IoResult::FileDelivered(generation, result));
                 });
             }
             Err(error) => {
@@ -1936,7 +2113,7 @@ impl Controller {
     }
 
     fn begin_recovery(&mut self, path: PathBuf, autosave: bool) {
-        if self.busy || !self.confirm_discard() { return; }
+        if self.busy { return; }
         self.pause();
         self.busy = true;
         self.generation += 1;
@@ -1988,7 +2165,9 @@ impl Controller {
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
-            let _ = spec;
+            if spec.path.exists() {
+                return Err("Export target already exists".into());
+            }
             Err("MP4 export requires VideoToolbox or Direct3D 12 hardware".into())
         }
     }
@@ -2135,6 +2314,19 @@ impl Controller {
         }
         while let Ok(command) = self.ui_receive.try_recv() {
             match command {
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                UiCommand::MobileFileSelected { kind, previous_path, result } => {
+                    self.finish_mobile_file_dialog(&kind, previous_path, result);
+                }
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                UiCommand::MobileFileExported(result) => {
+                    self.busy = false;
+                    self.status(match result {
+                        Ok(true) => "File copy saved".into(),
+                        Ok(false) => "File export cancelled".into(),
+                        Err(error) => error,
+                    });
+                }
                 UiCommand::TimelineViewport(viewport) => {
                     if self.timeline_viewport != viewport {
                         self.timeline_viewport = viewport;
@@ -2272,7 +2464,7 @@ impl Controller {
                         Err(error) => self.status(error),
                     }
                 }
-                IoResult::ExportOtio(generation, result) | IoResult::AudioDelivery(generation, result) if generation == self.generation => {
+                IoResult::FileDelivered(generation, result) if generation == self.generation => {
                     self.busy = false;
                     self.status(result.unwrap_or_else(|error| error));
                 }
@@ -2362,8 +2554,24 @@ impl Controller {
                             Ok(frame) => frame,
                             Err(error) => { self.pause(); self.status(error); return; }
                         };
+                        let cpu_copy_bytes = update.cpu_copy_bytes;
+                        #[cfg(target_os = "android")]
+                        let mut cpu_copy_bytes = cpu_copy_bytes;
                         if let Some(window) = self.window.upgrade() {
-                            match slint::Image::try_from((*frame.output().texture).clone()) {
+                            #[cfg(not(target_os = "android"))]
+                            let image = slint::Image::try_from((*frame.output().texture).clone())
+                                .map_err(|error| format!("{error:?}"));
+                            #[cfg(target_os = "android")]
+                            let image = pollster::block_on(self.monitor_readback.read(frame.output(), 1024))
+                                .map(|preview| {
+                                    // Skia's Vulkan texture import can show a black
+                                    // frame when the preview pool reuses its image.
+                                    cpu_copy_bytes += preview.rgba.len() as u64;
+                                    slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
+                                        &preview.rgba, preview.width, preview.height,
+                                    ))
+                                });
+                            match image {
                                 Ok(image) => {
                                     window.set_monitor_image(image);
                                     window.set_has_monitor_image(true);
@@ -2372,7 +2580,7 @@ impl Controller {
                                 }
                                 Err(e) => {
                                     self.pause();
-                                    self.status(format!("Cannot present GPU frame: {e:?}"));
+                                    self.status(format!("Cannot present GPU frame: {e}"));
                                     return;
                                 }
                             }
@@ -2414,7 +2622,7 @@ impl Controller {
                             };
                             window.set_monitor_status(format!(
                                 "Frame {} · source PTS {pts} ns · CPU image bytes {}",
-                                update.frame, update.cpu_copy_bytes
+                                update.frame, cpu_copy_bytes
                             ).into());
                         }
                     }
@@ -2868,6 +3076,7 @@ impl Controller {
         #[cfg(any(target_os = "macos", windows))]
         self.export.take();
     }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn may_close(&self) -> bool {
         #[cfg(any(target_os = "macos", windows))]
         if self.export.is_some() {
@@ -2875,6 +3084,18 @@ impl Controller {
             return false;
         }
         self.confirm_discard()
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub fn may_close(&mut self) -> bool {
+        if self.busy {
+            return false;
+        }
+        if self.document.is_dirty() || self.pipeline_has_drafts() {
+            self.prompt_discard(DiscardAction::Close);
+            return false;
+        }
+        true
     }
 }
 
@@ -2991,6 +3212,7 @@ fn timecode(frame: u64, fps: Rational) -> String {
 
 /// AppKit's synchronous RFD panel runs a nested UI event loop; transfer the guard
 /// into this helper so the controller borrow is released for every callback.
+#[cfg(any(test, not(any(target_os = "ios", target_os = "android"))))]
 fn run_reentrant_native_dialog<T, R>(
     owner: std::cell::RefMut<'_, T>,
     dialog: impl FnOnce() -> R,
@@ -3020,13 +3242,11 @@ mod native_dialog_tests {
     }
 
     #[test]
-    #[ignore = "requires native hardware video playback"]
+    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
     fn worker_owns_playback_clock_and_clip_cuts_but_exact_seek_supersedes() {
-        crate::media::configure_runtime().unwrap();
         let (preview, _configuration, _) = PreviewBridge::new().unwrap();
         let backend = preview.backend.clone();
-        let asset = crate::media::probe(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/white_h264_high_64x64.mp4")).unwrap();
+        let (_fixture, asset) = crate::media::test_visual_asset("white_h264_high_64x64.mp4", 255);
         let mut document = EditorDocument::default();
         document.data.width = 64;
         document.data.height = 64;
@@ -3044,7 +3264,10 @@ mod native_dialog_tests {
         let (io_send, io_receive) = mpsc::channel();
         let (ui_send, ui_receive) = mpsc::channel();
         let mut controller = Controller {
-            window: slint::Weak::default(), document, preview, backend, delivery_queue: Default::default(),
+            window: slint::Weak::default(), document, preview,
+            #[cfg(target_os = "android")]
+            monitor_readback: open_quartz::rendering::GpuPreviewReader::new(backend.clone()),
+            backend, delivery_queue: Default::default(),
             delivery_model: Rc::new(VecModel::default()),
             io_send, io_receive, ui_send, ui_receive, generation: 0, ticket: 0,
             selected_asset: None, selected_clip: Some(first), asset_preview: false,
@@ -3061,7 +3284,9 @@ mod native_dialog_tests {
             asset_model: Rc::new(VecModel::default()), clip_model: Rc::new(VecModel::default()),
             audio_track_model: Rc::new(VecModel::default()), audio_clip_model: Rc::new(VecModel::default()),
             timer: slint::Timer::default(), deferred_refresh: false, busy: false,
-            recovery: crate::document_recovery::Recovery::new(),
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            pending_discard: None,
+            recovery: crate::document_recovery::Recovery::from_directory(None),
             #[cfg(any(target_os = "macos", windows))]
             export: None,
             #[cfg(any(target_os = "macos", windows))]

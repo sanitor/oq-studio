@@ -190,7 +190,8 @@ fn composition(request: &PreviewRequest, clock: Option<NodeClock>) -> Result<Gra
                     }).collect());
                 }
             }
-            if node.id == SOURCE_ID && !matches!(layer.source, LayerSource::Video { .. }) {
+            if node.id == SOURCE_ID && (cfg!(any(target_os = "ios", target_os = "android"))
+                || !matches!(layer.source, LayerSource::Video { .. })) {
                 node.data.input_mode = Some(InputMode::Image);
             }
             node.id = namespace(&node.id);

@@ -29,10 +29,18 @@ impl Recovery {
         let directory = std::env::var_os("OPEN_QUARTZ_EDITOR_RECOVERY_DIR")
             .map(PathBuf::from)
             .or_else(|| {
-                std::env::var_os("HOME")
+                #[cfg(target_os = "android")]
+                let path = crate::mobile_dialog::storage_dir().ok().map(|root| root.join("Recovery"));
+                #[cfg(not(target_os = "android"))]
+                let path = std::env::var_os("HOME")
                     .map(PathBuf::from)
-                    .map(|home| home.join("Library/Application Support/OpenQuartz Studio/Recovery"))
+                    .map(|home| home.join("Library/Application Support/OpenQuartz Studio/Recovery"));
+                path
             });
+        Self::from_directory(directory)
+    }
+
+    pub(crate) fn from_directory(directory: Option<PathBuf>) -> Self {
         let path = directory
             .as_ref()
             .map(|dir| dir.join(format!("{}{SUFFIX}", new_id("edit", 0))));
@@ -179,7 +187,7 @@ fn latest_snapshot(directory: &Path) -> Option<PathBuf> {
                 .write(true)
                 .open(lock_path(&path))
                 .ok();
-            if lease.is_some_and(|file| file.try_lock().is_err()) {
+            if lease.is_some_and(|file| crate::file_lock::try_lock(&file).is_err()) {
                 return None;
             }
             Some((metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH), path))
@@ -203,7 +211,7 @@ fn lock_snapshot(path: &Path) -> Result<File, String> {
         .truncate(false)
         .open(lock_path(path))
         .map_err(|error| format!("Cannot reserve recovery snapshot: {error}"))?;
-    file.try_lock()
+    crate::file_lock::try_lock(&file)
         .map_err(|error| format!("Cannot lock recovery snapshot: {error}"))?;
     Ok(file)
 }

@@ -60,12 +60,15 @@ impl OutputQueue {
     pub fn open() -> Self {
         let directory = std::env::var_os("OPEN_QUARTZ_RENDER_QUEUE_DIR").map(PathBuf::from)
             .or_else(|| {
+                #[cfg(target_os = "android")]
+                let root = crate::mobile_dialog::storage_dir().ok();
+                #[cfg(not(target_os = "android"))]
                 let root = if cfg!(windows) {
-                    std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+                    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|root| root.join("OpenQuartz Studio"))
                 } else {
-                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support/OpenQuartz Studio"))
                 };
-                root.map(|root| root.join("OpenQuartz Studio/Render Queue"))
+                root.map(|root| root.join("Render Queue"))
             });
         let loaded = directory.ok_or_else(|| "No render queue data directory is available".to_owned())
             .and_then(|directory| Self::load(&directory));
@@ -79,7 +82,7 @@ impl OutputQueue {
         fs::create_dir_all(directory).map_err(|error| format!("Cannot open render queue directory: {error}"))?;
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
             .open(directory.join("queue.lock")).map_err(|error| format!("Cannot open render queue lock: {error}"))?;
-        lock.try_lock().map_err(|error| format!("Cannot lock render queue: {error}"))?;
+        crate::file_lock::try_lock(&lock).map_err(|error| format!("Cannot lock render queue: {error}"))?;
         let path = directory.join("queue.json");
         let specs = match fs::read(&path) {
             Ok(bytes) => {

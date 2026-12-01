@@ -4,7 +4,7 @@
 
 1. 拆出 Video Editor 仓库，梳理与 OpenQuartz 图执行、媒体运行时和 UI 共用组件的依赖边界。
 2. 建立独立仓库的 GitHub CI，覆盖构建、Rust 测试、原生 UI 回归和 Windows／macOS 硬件验收。
-3. 支持移动平台，先验证触控剪辑、GPU 视频预览和端上导出。
+3. 支持移动平台，先验证触控剪辑、GPU 视频预览和端上导出。见[手机界面设计](MOBILE_UI_DESIGN.md)。
 
 ## 后续储备
 

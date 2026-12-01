@@ -4,6 +4,7 @@ use open_quartz::execution::{
     FrameAdmission, FrameDemand, FrameEvaluationInput, FrameOutcome, FramePipeline, FrameWindowConfig,
     PreparedNativeGraph,
 };
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use open_quartz::media::native::{NativeVideoConfig, NativeVideoSourceKind};
 use open_quartz::project::ClockStep;
 use open_quartz::outputs::{FrameStamp, PlaybackCapabilities};
@@ -404,7 +405,7 @@ pub struct PlaybackRequest {
     pub start_frame: u64,
     pub project: ProjectData,
     pub scene_linear_monitor: bool,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(test, target_os = "macos", windows))]
     pub audio_clock: Option<Arc<crate::audio_output::AudioClock>>,
 }
 enum PreviewCommand {
@@ -472,49 +473,62 @@ pub struct PreviewBridge {
     render_info: open_quartz::rendering::RenderDeviceInfo,
     pub backend: Arc<open_quartz::rendering::GpuBackend>,
 }
+fn create_render_device() -> Result<(RenderDevice, WGPUConfiguration, open_quartz::rendering::RenderDeviceInfo), String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else if cfg!(windows) {
+            wgpu::Backends::DX12
+        } else {
+            wgpu::Backends::PRIMARY
+        },
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .map_err(|e| e.to_string())?;
+    let supported = adapter.features();
+    let mut features = supported & (wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+        | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    if cfg!(windows) {
+        features |= supported & wgpu::Features::TEXTURE_FORMAT_NV12;
+        let p010 = wgpu::Features::TEXTURE_FORMAT_P010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        if supported.contains(p010) {
+            features |= p010;
+        }
+    }
+    let mut descriptor = wgpu::DeviceDescriptor {
+        label: Some("OpenQuartz Studio shared GPU"),
+        required_features: features,
+        ..Default::default()
+    };
+    if cfg!(target_os = "ios") {
+        // The iOS simulator's Metal adapter can expose 15 varying slots.
+        descriptor.required_limits.max_inter_stage_shader_variables = descriptor
+            .required_limits
+            .max_inter_stage_shader_variables
+            .min(adapter.limits().max_inter_stage_shader_variables);
+    }
+    let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))
+        .map_err(|e| e.to_string())?;
+    let (render, info) =
+        RenderDevice::from_shared_wgpu(device.clone(), queue.clone(), &adapter)?;
+    let config = WGPUConfiguration::Manual {
+        instance,
+        adapter,
+        device,
+        queue,
+    };
+    Ok((render, config, info))
+}
+
 impl PreviewBridge {
     pub fn new() -> Result<(Self, WGPUConfiguration, String), String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: if cfg!(target_os = "macos") {
-                wgpu::Backends::METAL
-            } else if cfg!(windows) {
-                wgpu::Backends::DX12
-            } else {
-                wgpu::Backends::PRIMARY
-            },
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .map_err(|e| e.to_string())?;
-        let supported = adapter.features();
-        let mut features = supported & (wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
-            | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
-        if cfg!(windows) {
-            features |= supported & wgpu::Features::TEXTURE_FORMAT_NV12;
-            let p010 = wgpu::Features::TEXTURE_FORMAT_P010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
-            if supported.contains(p010) {
-                features |= p010;
-            }
-        }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("OpenQuartz Studio shared GPU"),
-            required_features: features,
-            ..Default::default()
-        }))
-        .map_err(|e| e.to_string())?;
-        let (render, info) =
-            RenderDevice::from_shared_wgpu(device.clone(), queue.clone(), &adapter)?;
+        let (render, config, info) = create_render_device()?;
         let backend = render.backend();
-        let config = WGPUConfiguration::Manual {
-            instance,
-            adapter,
-            device,
-            queue,
-        };
         // One shared coordinator also charges native imports, stable outputs and
         // thumbnails. Extent-specific sublimits below never enlarge this cap.
         backend.set_frame_budget(open_quartz::resources::FrameBudget::new(64, 2 * 1024 * 1024 * 1024)?)?;
@@ -552,8 +566,13 @@ impl PreviewBridge {
             },
             config,
             format!(
-                "{} · {} · resident video only",
-                info.adapter_name, info.backend
+                "{} · {} · {}",
+                info.adapter_name, info.backend,
+                if cfg!(any(target_os = "ios", target_os = "android")) {
+                    "platform hardware decode"
+                } else {
+                    "resident video only"
+                }
             ),
         ))
     }
@@ -641,6 +660,10 @@ fn graph(request: &PreviewRequest) -> Result<open_quartz::Graph, String> {
     if let Some(asset) = &request.asset {
         if let Some(source) = graph.nodes.iter_mut().find(|node| node.id == SOURCE_ID) {
             source.data.camera_log = asset.camera_log;
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                source.data.input_mode = Some(open_quartz::project::InputMode::Image);
+            }
         }
     }
     let code = if let Some(asset) = &request.asset {
@@ -722,7 +745,7 @@ use playback::run;
 #[path = "sequence_export.rs"]
 pub(crate) mod export;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(test, target_os = "macos", windows))]
 #[path = "mask_tracking.rs"]
 pub(crate) mod mask_tracking;
 

@@ -1,0 +1,12 @@
+// Android hides the shader source editor. These declarations let the shared
+// inspector compile without pulling in the code editor or its clipboard backend.
+export global CodeEditorBridge {}
+
+export component CodeEditor inherits Rectangle {
+    in-out property <string> text;
+    in property <string> language;
+    in property <bool> dark;
+    in property <string> label;
+    in property <bool> enabled;
+    callback edited(string);
+}

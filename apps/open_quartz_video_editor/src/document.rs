@@ -998,6 +998,14 @@ pub(crate) fn write_project_atomic(path: &Path, serialized: &[u8], revision: u64
     let installed = if replace {
         fs::rename(&temp, path)
     } else {
+        #[cfg(target_os = "android")]
+        {
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            // Android's app sandbox rejects hard links. Publish the staged
+            // file atomically without replacing an existing destination.
+            renameat_with(CWD, &temp, CWD, path, RenameFlags::NOREPLACE).map_err(std::io::Error::from)
+        }
+        #[cfg(not(target_os = "android"))]
         fs::hard_link(&temp, path)
     };
     if !replace || installed.is_err() {
