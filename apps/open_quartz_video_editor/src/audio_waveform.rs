@@ -1,5 +1,8 @@
 use crate::document::{AudioInterval, MediaAsset, ProjectData};
+#[cfg(any(target_os = "macos", windows))]
 use oq_media::{audio_sample, AudioReader, RationalTimeBase, MAX_AUDIO_BLOCK};
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use crate::{document::Rational as RationalTimeBase, mobile_audio::{audio_sample, AudioReader, MAX_AUDIO_BLOCK}};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::Path;

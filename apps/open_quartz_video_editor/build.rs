@@ -4,9 +4,22 @@ fn main() {
         println!("cargo:rerun-if-changed={source}");
         let titles = "platform/ios/title_raster.m";
         println!("cargo:rerun-if-changed={titles}");
+        println!("cargo:rustc-link-lib=framework=CoreText");
+        let encoder = "platform/ios/video_encoder.m";
+        println!("cargo:rerun-if-changed={encoder}");
+        let audio = "platform/ios/audio_decoder.m";
+        println!("cargo:rerun-if-changed={audio}");
+        let audio_encoder = "platform/ios/audio_encoder.m";
+        println!("cargo:rerun-if-changed={audio_encoder}");
+        let review = "platform/ios/review_orientation.m";
+        println!("cargo:rerun-if-changed={review}");
         cc::Build::new()
             .file(source)
+            .file(audio_encoder)
+            .file(audio)
+            .file(encoder)
             .file(titles)
+            .file(review)
             .flag("-fobjc-arc")
             .flag("-Wno-deprecated-declarations")
             .compile("oq_ios_hardware_video");

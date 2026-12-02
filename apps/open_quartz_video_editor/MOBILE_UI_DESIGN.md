@@ -103,11 +103,17 @@ iOS 和 Android 沿用 Studio 的紫色标志和深色底。iOS 的 AppIcon 由 
 
 iPhone 17 Pro 模拟器已验证通过系统「文件」导入 JPEG、取消后恢复对话框、保存工程后重启并重新打开、将已有工程另存为副本，以及未保存项目的确认操作。
 
-Android 测试 APK 通过 NativeActivity 启动，并已在 Android 真机验证 Slint 编辑器和 Vulkan 预览。Android 构建省略自定义 Shader 源码编辑器及其剪贴板依赖，也省略独立 HDR 监看窗口。Android 系统文件选择器仍需设备验收。
+Android 测试 APK 通过 NativeActivity 启动，真机运行 Slint 编辑器和 Vulkan 预览。正式 Android 构建保留节点参数和预设。启用 `ui-automation` 的开发构建还提供用于验证编译、撤销和保存的多行 Shader 输入框，使用 Slint 的原生文本控件。
 
 ### 移动视频硬解
 
-SDR 视频预览接入了 H.264 和 HEVC 硬解。Android 10 及以上通过 MediaCodec 选择系统标记为硬件加速的解码器。iOS 17 及以上通过 AVFoundation 按源时间戳定位样本，并要求 VideoToolbox 创建硬件会话，随后检查硬件状态。两端在硬件不可用时返回错误。当前解码帧经 CPU 端 RGBA 缓冲上传给 GPU。Android 预览从 GPU 读回一张最长边 1024 像素的图像交给 Slint，以规避 Vulkan 纹理池复用时的黑帧。移动视频音轨、HDR 处理、零拷贝和硬件交付仍待实现。
+SDR 视频预览接入了 H.264 和 HEVC 硬解。Android 10 及以上通过 MediaCodec 选择系统标记为硬件加速的解码器。iOS 17 及以上通过 AVFoundation 按源时间戳定位样本，并要求 VideoToolbox 创建硬件会话，随后检查硬件状态。两端在硬件不可用时返回错误。当前解码帧经 CPU 端 RGBA 缓冲上传给 GPU。Android 预览从 GPU 读回一张最长边 1024 像素的图像交给 Slint，以规避 Vulkan 纹理池复用时的黑帧。
+
+移动端可导入单声道或双声道 PCM WAV、AAC 或带 AAC 音轨的视频，并用同一条混音路径播放和导出。SDR Rec.709 MP4 输出采用 H.264 和 48 kHz 立体声 AAC。Android 使用 MediaCodec 和 MediaMuxer。iOS 使用 AVFoundation 和 AudioToolbox。两端还可导出归一化的 24 位 WAV、时间对齐的分轨和响度报告。
+
+HDR10 和 HLG 交付采用 HEVC Main10。Android 优先选择系统硬件编码器，若该设备没有可用的 Main10 编码器，测试 APK 使用 Kvazaar 编码并通过 MediaMuxer 封装。视频输入继续使用硬解。Samsung SM-P610 的 Exynos 解码器通过 P010 接口暴露拆分缓冲中的高 8 位，其他设备的标准 P010 路径保留全部 10 位。Android 原生监看窗口使用独立的 GPU Surface，显示能力和色彩空间不足时采用 SDR 映射。
+
+ProRes 422 HQ MOV 使用 48 kHz 立体声 24 位 PCM。Android 测试 APK 通过独立的 FFmpeg 原生库编码和封装，iOS 使用 AVAssetWriter。移动端 Whisper 在本机从导入视频提取音频，首次使用时选择本地 GGML 模型。Person Matte 使用 GPU 驻留推理。零拷贝仍待接入。
 
 Android 真机的 Exynos H.264 和 HEVC 解码器已验证导入、时间戳、前后定位以及连续播放到末帧的预览像素。Studio 的开发签名测试包已在 iPhone 15 Pro 安装并启动。iPhone 真机诊断使用 Studio 的导入、VideoToolbox 硬解和 Metal 预览路径，H.264 和 HEVC 均通过首帧导入、第 20 帧定位、返回首帧，以及连续播放到第 29 帧的时间戳和像素检查。iOS 模拟器仍会拒绝硬解请求。同一 Apple 解码实现也已在 Mac 的 VideoToolbox 硬件会话验证两种格式的色块、时间戳、前后定位与末尾帧。
 
@@ -123,32 +129,36 @@ npm run test:video-editor:mobile:unit -- android DEVICE_SERIAL
 移动 E2E 从两套桌面 Studio 用例读取功能清单。每条移动用例使用相同的用例名称和对应的移动端操作。失败和缺项都进入 `result.json`，任意一项未通过都会令命令退出失败。
 
 ```sh
-cargo build --locked --manifest-path apps/open_quartz_video_editor/Cargo.toml \
-  --target aarch64-apple-ios-sim --features ui-automation
+npm run build:video-editor:mobile -- ios-sim
 npm run test:video-editor:mobile:ui -- ios booted \
   apps/open_quartz_video_editor/target/aarch64-apple-ios-sim/debug/open_quartz_video_editor
 
 # 真机包使用 iOS ARM64 构建、ui-automation 和开发签名。
+npm run build:video-editor:mobile -- ios
 npm run test:video-editor:mobile:ui -- ios-device DEVICE_UDID \
   test-results/StudioHardwareAcceptance.app
 
-# 为 Android 工具链设置 ANDROID_HOME、ANDROID_NDK_HOME、ANDROID_NDK_ROOT、
-# JAVA_HOME 和 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER（NDK 中的 aarch64-linux-android26-clang）。
-cargo rustc --locked --manifest-path apps/open_quartz_video_editor/Cargo.toml \
-  --target aarch64-linux-android --lib --crate-type cdylib --features android-app,ui-automation
-node scripts/package-video-editor-android-test.mjs \
-  apps/open_quartz_video_editor/target/aarch64-linux-android/debug/libopen_quartz_video_editor_android.so \
-  test-results/StudioMobileTest.apk
+npm run build:video-editor:mobile -- android test-results/StudioMobileTest.apk
 npm run test:video-editor:mobile:ui -- android DEVICE_SERIAL test-results/StudioMobileTest.apk
 ```
 
 真机 iOS 跑测通过 CoreDevice 在开发签名测试包的沙盒传递请求，Slint 监听仍限于手机本地。测试结束清理本次工程和临时文件。排查单条失败可追加 `--case "用例标题"`。单条重跑会在报告中保留其余未执行用例。
 
+Android 真机用例各自从干净的测试应用数据开始。同一用例内的重启会保留工程和缓存。USB 自动化的请求断开后，运行器会重新准备该用例的数据并重跑，在报告中保留每次断开记录。
+
 共享的预览和播放单元测试在桌面继续使用 H.264 夹具，验证硬解时间戳和零拷贝。移动单元测试用 PNG 夹具在实际 GPU 上验证画面、合成、时间线和请求取消。移动 H.264 和 HEVC 硬解使用对应的设备 E2E 验收。
 
-iPhone 模拟器和 Android 真机各通过 78 条单元测试，均为 0 条跳过。两端执行的测试名称与桌面完整清单一致。
+iPhone 模拟器和 Android 真机各通过 79 条单元测试，均为 0 条跳过。两端执行的测试名称与桌面完整清单一致。
 
-137 条桌面 E2E 用例中，双端共享的 25 条移动端场景已分别在 Android 和 iPhone 真机通过，结果包含针对性复测。剩余 112 条仍计为未适配，双端全量门槛尚未通过。真机用例验证了 H.264 和 HEVC 硬解导入、逐帧定位和播放，也检查了中文字幕的实际预览像素。Android 模拟器的 Vulkan 初始化失败。iOS 26.5 模拟器上的 `VTIsHardwareDecodeSupported` 对两种格式都返回 `false`，所以硬解场景必须在真机验收。
+移动端运行器为 138 条桌面 E2E 用例登记了一一对应的同名场景，包含手机工作区的竖屏编辑、横屏审看和竖版交付。Samsung Galaxy Tab S6 Lite（SM-P610，Android 13）通过 USB 使用同一份测试 APK 跑完全部 138 条，用例全部通过。验收覆盖 H.264 和 HEVC 硬解、SDR、HDR10、HLG、AAC、ProRes 422 HQ 和 CUBE LUT 交付，以及从真实语音生成粗剪与字幕。人像抠像用例完成跨剪切合成、工程重开、78 帧 MP4 导出和独立解码像素验证，导出在该平板上约耗时 21 分钟。
+
+iOS 26.5 模拟器累计通过 30 条 E2E，其余 108 条因 H.264 和 HEVC 的 VideoToolbox 硬解不可用而阻塞。iPhone 15 Pro 真机已通过先前适配的 25 条，本轮扩充后的完整清单待真机验收。Android 模拟器的 Vulkan 初始化失败。各次运行的 `result.json` 记录设备、用例状态和自动重跑记录。
+
+完整语音回归通过 `OPEN_QUARTZ_TEST_TRANSCRIPT_AUDIO` 指定 JFK WAV 夹具，通过 `OPEN_QUARTZ_WHISPER_MODEL` 指定本地 Whisper GGML 模型。运行器将模型导入测试 App 的沙盒。Android 测试 APK 打包时用 CMake、Make 和 NDK 构建并嵌入原生库，依赖源码采用固定版本和校验值。移动构建脚本在独立目录为锁定版本的 Open Quartz SDK 应用 GPU 推理补丁。若已有含该版本的 Git 仓库，可通过 `VIDEO_EDITOR_CORE_SOURCE` 指定它以复用本地历史。
+
+新导入的 CUBE LUT 和旧工程中的内嵌 LUT 均在渲染时使用 GPU 纹理查表。旧工程的原始采样值、域和节点连线保留在工程中。
+
+`npm run build:video-editor:mobile -- android --native` 生成供 Android 应用打包的 NativeActivity 库。`npm run build:video-editor:mobile -- ios --native` 生成供 iOS 应用签名的 ARM64 可执行文件。iOS 应用的方向配置可同时声明竖屏和两种横屏，供全屏审看请求使用。
 
 1. **竖屏端到端**。在小屏和大屏完成导入、源 In／Out、跨轨、精修、字幕、节点效果、音频混音、保存重开、MP4 导出。逐行验证上表功能可达，覆盖空工程、离线素材、锁定轨、任务失败与恢复。
 2. **姿态与画幅**。用 360×640、390×844、844×390 和 640×360 尺寸开始验证。交叉覆盖 16:9、9:16、1:1 序列、刘海和系统方向锁。横屏全屏进出、编辑中旋转、软键盘打开时旋转，各自检查播放头、选区、草稿、足够的点击区和焦点还原。

@@ -1,30 +1,47 @@
 use super::{VideoFrame, VideoInfo};
+use crate::document::Rational;
 use jni::{
     errors::{Error, Result},
-    objects::{GlobalRef, JByteArray, JObject, JString, JValue},
+    objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue},
     JNIEnv,
 };
 use std::{
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::Mutex,
 };
 
-static ACTIVITY: AtomicBool = AtomicBool::new(false);
+static ACTIVITY: Mutex<Option<GlobalRef>> = Mutex::new(None);
 
 #[cfg(feature = "android-app")]
-pub(crate) fn initialize_android() {
-    ACTIVITY.store(true, Ordering::Release);
+pub(crate) struct ActivityRegistration;
+
+#[cfg(feature = "android-app")]
+pub(crate) fn initialize_android(app: &slint::android::AndroidApp) -> std::result::Result<ActivityRegistration, String> {
+    let reference = robius_android_env::with_activity(|env, _application| {
+        // android-activity 0.6 publishes an Application to ndk-context.
+        // Hold our own reference to the actual Activity for window operations.
+        let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+        env.new_global_ref(&activity)
+    }).map_err(|error| error.to_string())?.map_err(|error| error.to_string())?;
+    *ACTIVITY.lock().unwrap() = Some(reference);
+    Ok(ActivityRegistration)
 }
 
-fn with_jni<T>(
+#[cfg(feature = "android-app")]
+impl Drop for ActivityRegistration {
+    fn drop(&mut self) {
+        ACTIVITY.lock().unwrap().take();
+    }
+}
+
+pub(crate) fn with_jni<T>(
     run: impl for<'local> FnOnce(&mut JNIEnv<'local>, &JObject<'local>) -> Result<T>,
 ) -> std::result::Result<T, String> {
-    if !ACTIVITY.load(Ordering::Acquire) {
-        return Err("Hardware MediaCodec requires an Android application Activity".into());
-    }
-    let result = robius_android_env::with_activity(|env, activity| {
+    let activity = ACTIVITY.lock().unwrap().clone()
+        .ok_or("This operation requires the Studio Android Activity")?;
+    let result = robius_android_env::with_activity(|env, _application| {
         let result = env.with_local_frame(24, |env| {
-            let activity = env.new_local_ref(activity)?;
+            let activity = env.new_local_ref(activity.as_obj())?;
             run(env, &activity)
         });
         match result {
@@ -46,6 +63,73 @@ fn with_jni<T>(
     result.map_err(|error| error.to_string())?
 }
 
+#[cfg(all(feature = "android-app", feature = "ui-automation"))]
+fn automation_portrait(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> Result<bool> {
+    let intent = env.call_method(activity, "getIntent", "()Landroid/content/Intent;", &[])?.l()?;
+    let extra = env.new_string("studio_test_portrait")?;
+    env.call_method(intent, "getBooleanExtra", "(Ljava/lang/String;Z)Z",
+        &[JValue::Object(extra.as_ref()), JValue::Bool(0)])?.z()
+}
+
+#[cfg(all(feature = "android-app", feature = "ui-automation"))]
+pub(crate) fn apply_android_test_orientation() -> std::result::Result<(), String> {
+    with_jni(|env, activity| {
+        if automation_portrait(env, activity)? {
+            env.call_method(activity, "setRequestedOrientation", "(I)V", &[JValue::Int(1)])?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn review_orientation(
+    active: bool, landscape: bool, previous: &std::cell::Cell<Option<i32>>,
+) -> std::result::Result<(), String> {
+    with_jni(|env, activity| {
+        if active {
+            if previous.get().is_some() {
+                return Ok(());
+            }
+            let resolver = env.call_method(activity, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?.l()?;
+            let setting = env.new_string("accelerometer_rotation")?;
+            let auto_rotate = env.call_static_method("android/provider/Settings$System", "getInt",
+                "(Landroid/content/ContentResolver;Ljava/lang/String;I)I",
+                &[JValue::Object(&resolver), JValue::Object(setting.as_ref()), JValue::Int(0)])?.i()? != 0;
+            #[cfg(all(feature = "android-app", feature = "ui-automation"))]
+            let auto_rotate = auto_rotate || automation_portrait(env, activity)?;
+            if auto_rotate {
+                let original = env.call_method(activity, "getRequestedOrientation", "()I", &[])?.i()?;
+                let sensor_orientation = if landscape { 6 } else { 7 };
+                env.call_method(activity, "setRequestedOrientation", "(I)V", &[JValue::Int(sensor_orientation)])?;
+                previous.set(Some(original));
+            }
+        } else if let Some(original) = previous.get() {
+            env.call_method(activity, "setRequestedOrientation", "(I)V", &[JValue::Int(original)])?;
+            previous.set(None);
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn load_class<'local>(
+    env: &mut JNIEnv<'local>,
+    activity: &JObject<'local>,
+    name: &str,
+) -> Result<JClass<'local>> {
+    let loader = env
+        .call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .l()?;
+    let name = env.new_string(name)?;
+    let class = env
+        .call_method(
+            loader,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&name)],
+        )?
+        .l()?;
+    Ok(JClass::from(class))
+}
+
 pub(super) struct Decoder {
     pub(super) info: VideoInfo,
     instance: GlobalRef,
@@ -55,28 +139,15 @@ impl Decoder {
     pub(super) fn open(path: &Path) -> std::result::Result<Self, String> {
         let path = path.to_str().ok_or("Invalid Android video path")?;
         with_jni(|env, activity| {
-            let loader = env
-                .call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
-                .l()?;
-            let name = env.new_string("org.openquartz.studio.HardwareVideoDecoder")?;
-            let class = env
-                .call_method(
-                    loader,
-                    "loadClass",
-                    "(Ljava/lang/String;)Ljava/lang/Class;",
-                    &[JValue::Object(&name)],
-                )?
-                .l()?;
+            let class = load_class(env, activity, "org.openquartz.studio.HardwareVideoDecoder")?;
             let path = env.new_string(path)?;
-            let object = env.new_object(
-                jni::objects::JClass::from(class),
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&path)],
-            )?;
+            let object =
+                env.new_object(class, "(Ljava/lang/String;)V", &[JValue::Object(&path)])?;
             let instance = env.new_global_ref(&object)?;
             let width = env.get_field(&object, "width", "I")?.i()? as u32;
             let height = env.get_field(&object, "height", "I")?.i()? as u32;
             let duration = env.get_field(&object, "durationUs", "J")?.j()?;
+            let hdr_transfer = VideoInfo::hdr_from_code(env.get_field(&object, "hdrTransfer", "I")?.i()?);
             let duration_ns = duration
                 .checked_mul(1000)
                 .ok_or(Error::NullPtr("video duration exceeds nanosecond range"))?;
@@ -86,6 +157,7 @@ impl Decoder {
                     width,
                     height,
                     duration_ns,
+                    hdr_transfer,
                 },
             })
         })
@@ -94,27 +166,136 @@ impl Decoder {
     pub(super) fn frame_at(&mut self, target_ns: u64) -> std::result::Result<VideoFrame, String> {
         let target_us = i64::try_from(target_ns / 1000)
             .map_err(|_| "Video timestamp exceeds supported range")?;
+        self.decode(
+            "frameAt",
+            "(J)Lorg/openquartz/studio/HardwareVideoDecoder$Frame;",
+            &[JValue::Long(target_us)],
+        )?.ok_or_else(|| "Hardware codec produced no presentation frame".into())
+    }
+
+    pub(super) fn next_frame(&mut self, pixels: bool) -> std::result::Result<Option<VideoFrame>, String> {
+        self.decode(
+            "nextFrame", "(Z)Lorg/openquartz/studio/HardwareVideoDecoder$Frame;", &[JValue::Bool(u8::from(pixels))]
+        )
+    }
+
+    fn decode(&self, method: &str, signature: &str, args: &[JValue]) -> std::result::Result<Option<VideoFrame>, String> {
         with_jni(|env, _| {
-            let frame = env
-                .call_method(
-                    self.instance.as_obj(),
-                    "frameAt",
-                    "(J)Lorg/openquartz/studio/HardwareVideoDecoder$Frame;",
-                    &[JValue::Long(target_us)],
-                )?
-                .l()?;
+            let frame = env.call_method(self.instance.as_obj(), method, signature, args)?.l()?;
+            if frame.is_null() { return Ok(None); }
             let pts_us = env.get_field(&frame, "ptsUs", "J")?.j()?;
             let pts_ns = pts_us
                 .checked_mul(1000)
                 .ok_or(Error::NullPtr("video timestamp exceeds nanosecond range"))?;
             let pixels = env.get_field(&frame, "rgba", "[B")?.l()?;
-            let rgba = env.convert_byte_array(JByteArray::from(pixels))?;
-            Ok(VideoFrame { pts_ns, rgba })
+            let rgba = if pixels.is_null() { Vec::new() } else { env.convert_byte_array(JByteArray::from(pixels))? };
+            Ok(Some(VideoFrame { pts_ns, rgba }))
         })
     }
 }
 
 impl Drop for Decoder {
+    fn drop(&mut self) {
+        let _ = with_jni(|env, _| {
+            env.call_method(self.instance.as_obj(), "close", "()V", &[])?;
+            Ok(())
+        });
+    }
+}
+
+pub(crate) struct Encoder {
+    instance: GlobalRef,
+    fps: Rational,
+}
+
+impl Encoder {
+    pub(crate) fn open(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: Rational,
+        bitrate: u64,
+    ) -> std::result::Result<Self, String> {
+        Self::open_with_color(path, width, height, fps, bitrate, crate::delivery::ExportColor::Sdr)
+    }
+
+    pub(crate) fn open_with_color(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: Rational,
+        bitrate: u64,
+        color: crate::delivery::ExportColor,
+    ) -> std::result::Result<Self, String> {
+        let path = path.to_str().ok_or("Invalid Android output path")?;
+        let rate = (f64::from(fps.numerator) / f64::from(fps.denominator)).ceil() as i32;
+        let profile = match color {
+            crate::delivery::ExportColor::Sdr => 0,
+            crate::delivery::ExportColor::Hdr10 => 1,
+            crate::delivery::ExportColor::Hlg => 2,
+        };
+        with_jni(|env, activity| {
+            let class = load_class(env, activity, "org.openquartz.studio.HardwareVideoEncoder")?;
+            let path = env.new_string(path)?;
+            let object = env.new_object(
+                class,
+                "(Ljava/lang/String;IIIII)V",
+                &[
+                    JValue::Object(&path),
+                    JValue::Int(width as i32),
+                    JValue::Int(height as i32),
+                    JValue::Int(rate),
+                    JValue::Int(bitrate as i32),
+                    JValue::Int(profile),
+                ],
+            )?;
+            Ok(Self {
+                instance: env.new_global_ref(&object)?,
+                fps,
+            })
+        })
+    }
+
+    pub(crate) fn frame(&mut self, rgba: &mut [u8], frame: u64) -> std::result::Result<(), String> {
+        self.frame_time(rgba, self.fps.frames_to_ns(frame)?)
+    }
+
+    pub(super) fn frame_time(&mut self, rgba: &mut [u8], time: u64) -> std::result::Result<(), String> {
+        let time = i64::try_from(time / 1000)
+            .map_err(|error| error.to_string())?;
+        with_jni(|env, _| {
+            // Java copies the pixels into codec-owned input synchronously and retains no reference.
+            let pixels = unsafe { env.new_direct_byte_buffer(rgba.as_mut_ptr(), rgba.len())? };
+            env.call_method(
+                self.instance.as_obj(),
+                "frame",
+                "(Ljava/nio/ByteBuffer;J)V",
+                &[JValue::Object(&pixels), JValue::Long(time)],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn finish(&mut self, frames: u64) -> std::result::Result<(), String> {
+        self.finish_time(self.fps.frames_to_ns(frames)?)
+    }
+
+    pub(super) fn finish_time(&mut self, duration: u64) -> std::result::Result<(), String> {
+        let end = i64::try_from(duration / 1000)
+            .map_err(|error| error.to_string())?;
+        with_jni(|env, _| {
+            env.call_method(
+                self.instance.as_obj(),
+                "finish",
+                "(J)V",
+                &[JValue::Long(end)],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+impl Drop for Encoder {
     fn drop(&mut self) {
         let _ = with_jni(|env, _| {
             env.call_method(self.instance.as_obj(), "close", "()V", &[])?;

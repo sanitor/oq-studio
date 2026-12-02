@@ -15,7 +15,7 @@ impl Drop for Encoder {
     }
 }
 
-pub(super) fn run(
+pub(in crate::preview) fn run(
     render: RenderDevice,
     project: ProjectData,
     revision: u64,

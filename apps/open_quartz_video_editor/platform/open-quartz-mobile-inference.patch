@@ -1,0 +1,1049 @@
+diff --git a/crates/open_quartz/src/execution/pipeline.rs b/crates/open_quartz/src/execution/pipeline.rs
+index e5128d9..535d66a 100644
+--- a/crates/open_quartz/src/execution/pipeline.rs
++++ b/crates/open_quartz/src/execution/pipeline.rs
+@@ -263,2 +263,3 @@ impl FramePipeline {
+-            (cfg!(target_os = "macos") && render_device.info().backend == "Metal")
+-                || (cfg!(windows) && render_device.info().backend == "Dx12");
++            (cfg!(any(target_os = "macos", target_os = "ios")) && render_device.info().backend == "Metal")
++                || (cfg!(windows) && render_device.info().backend == "Dx12")
++                || (cfg!(target_os = "android") && render_device.info().backend == "Vulkan");
+diff --git a/crates/open_quartz/src/inference/prepared.rs b/crates/open_quartz/src/inference/prepared.rs
+index d45b1b4..fda4b12 100644
+--- a/crates/open_quartz/src/inference/prepared.rs
++++ b/crates/open_quartz/src/inference/prepared.rs
+@@ -85 +85 @@ impl PreparedInferenceModel {
+-        if !cfg!(any(target_os = "macos", windows)) {
++        if !cfg!(any(target_os = "macos", target_os = "ios", target_os = "android", windows)) {
+@@ -222 +222 @@ pub(crate) fn resident_session_info(plan: &ModelPlan, config: &InferenceConfig)
+-        backend: if cfg!(windows) { "dx12" } else { "metal" }.to_owned(),
++        backend: if cfg!(windows) { "dx12" } else if cfg!(target_os = "android") { "vulkan" } else { "metal" }.to_owned(),
+@@ -227 +227,2 @@ pub(crate) fn resident_session_info(plan: &ModelPlan, config: &InferenceConfig)
+-            configured_backend: BackendPreference::native_gpu(), configured_providers: vec![if cfg!(windows) { oq_inference::InferenceProvider::Dx12 } else { oq_inference::InferenceProvider::Metal }],
++            configured_backend: BackendPreference::native_gpu(), configured_providers: vec![if cfg!(windows) { oq_inference::InferenceProvider::Dx12 }
++            else if cfg!(target_os = "android") { oq_inference::InferenceProvider::Vulkan } else { oq_inference::InferenceProvider::Metal }],
+diff --git a/crates/oq-inference/Cargo.toml b/crates/oq-inference/Cargo.toml
+index f35b9a9..327b6dc 100644
+--- a/crates/oq-inference/Cargo.toml
++++ b/crates/oq-inference/Cargo.toml
+@@ -26,0 +27,3 @@ objc2-metal = { version = "0.3.2", optional = true, features = ["MTLDevice", "MT
++[target.'cfg(target_os = "android")'.dependencies]
++wgpu = { version = "30", optional = true, default-features = false, features = ["vulkan"] }
++
+diff --git a/crates/oq-inference/src/catalog_gpu.rs b/crates/oq-inference/src/catalog_gpu.rs
+index 6d24f65..fb9e6ca 100644
+--- a/crates/oq-inference/src/catalog_gpu.rs
++++ b/crates/oq-inference/src/catalog_gpu.rs
+@@ -33 +33,3 @@ struct NativeGraph {
+-#[cfg(not(any(target_os = "macos", all(windows, feature = "dml-resident"))))]
++#[cfg(any(target_os = "ios", target_os = "android"))]
++struct NativeGraph(crate::portable_catalog::PortableCatalog);
++#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android", all(windows, feature = "dml-resident"))))]
+@@ -38,0 +41,14 @@ impl NativeGraph {
++    #[cfg(any(target_os = "ios", target_os = "android"))]
++    fn new(device: &wgpu::Device, model: &CatalogModel, _: &[usize], _: &[usize]) -> Result<Self, GpuError> {
++        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
++        let graph = crate::portable_catalog::PortableCatalog::prepare(device, model);
++        if let Some(error) = pollster_validation(scope) { return Err(GpuError::Validation(error)); }
++        graph.map(Self)
++    }
++    #[cfg(any(target_os = "ios", target_os = "android"))]
++    fn encode(&mut self, queue: &wgpu::Queue, input: &NativeBuffer, output: &NativeBuffer,
++        diagnostic: Option<&NativeBuffer>) -> Result<(), GpuError> {
++        if diagnostic.is_some() { return Err(GpuError::Validation("Mobile catalog diagnostics are unavailable".into())); }
++        self.0.encode(queue, &input.buffer, &output.buffer);
++        Ok(())
++    }
+@@ -47 +63 @@ impl NativeGraph {
+-    #[cfg(not(any(target_os="macos", all(windows, feature="dml-resident"))))]
++    #[cfg(not(any(target_os="macos", target_os="ios", target_os="android", all(windows, feature="dml-resident"))))]
+@@ -86 +102 @@ impl NativeGraph {
+-    #[cfg(not(any(target_os="macos", all(windows, feature="dml-resident"))))]
++    #[cfg(not(any(target_os="macos", target_os="ios", target_os="android", all(windows, feature="dml-resident"))))]
+@@ -114 +130 @@ impl NativeBuffer {
+-    #[cfg(all(windows, feature = "dml-resident"))]
++    #[cfg(any(all(windows, feature = "dml-resident"), target_os = "ios", target_os = "android"))]
+@@ -120 +136 @@ impl NativeBuffer {
+-            label: Some("private DirectML graph tensor"), size: bytes,
++            label: Some("native inference tensor"), size: bytes,
+@@ -126 +142 @@ impl NativeBuffer {
+-    #[cfg(not(any(target_os="macos", all(windows, feature="dml-resident"))))]
++    #[cfg(not(any(target_os="macos", target_os="ios", target_os="android", all(windows, feature="dml-resident"))))]
+@@ -181 +197,2 @@ impl CatalogGpuSession {
+-        let expected = if cfg!(all(windows, feature = "dml-resident")) { wgpu::Backend::Dx12 } else { wgpu::Backend::Metal };
++        let expected = if cfg!(all(windows, feature = "dml-resident")) { wgpu::Backend::Dx12 }
++            else if cfg!(target_os = "android") { wgpu::Backend::Vulkan } else { wgpu::Backend::Metal };
+@@ -202 +219,4 @@ impl CatalogGpuSession {
+-        let counters=GpuCounters{weight_upload_bytes:model.tensor_blob.len()as u64,scratch_bytes:buffer_bytes(&model.input_shape)?,..Default::default()};
++        let scratch = buffer_bytes(&model.input_shape)?;
++        #[cfg(any(target_os = "ios", target_os = "android"))]
++        let scratch = scratch + native.0.scratch_bytes();
++        let counters=GpuCounters{weight_upload_bytes:model.tensor_blob.len()as u64,scratch_bytes:scratch,..Default::default()};
+@@ -374 +394,4 @@ impl CatalogGpuSession {
+-        self.counters.submissions+=1;self.counters.compute_dispatches+=if self.kind==2{3}else if self.kind==4{108}else{1};self.counters.last_wall_time=started.elapsed();self.counters.total_wall_time+=self.counters.last_wall_time;
++        self.counters.submissions+=1;self.counters.compute_dispatches+=if self.kind==2{3}else if self.kind==4{108}else{1};
++        #[cfg(any(target_os = "ios", target_os = "android"))]
++        { self.counters.compute_dispatches += self.native.0.dispatches(); }
++        self.counters.last_wall_time=started.elapsed();self.counters.total_wall_time+=self.counters.last_wall_time;
+diff --git a/crates/oq-inference/src/lib.rs b/crates/oq-inference/src/lib.rs
+index d69170e..f868c6e 100644
+--- a/crates/oq-inference/src/lib.rs
++++ b/crates/oq-inference/src/lib.rs
+@@ -13,0 +14,2 @@ mod catalog_detect;
++#[cfg(all(feature = "gpu", any(test, target_os = "ios", target_os = "android")))]
++mod portable_catalog;
+@@ -34,0 +37 @@ pub enum BackendPreference {
++    VulkanGpu,
+@@ -38 +41 @@ impl BackendPreference {
+-        if cfg!(windows) { Self::Dx12Gpu } else { Self::MetalGpu }
++        if cfg!(windows) { Self::Dx12Gpu } else if cfg!(target_os = "android") { Self::VulkanGpu } else { Self::MetalGpu }
+@@ -42 +45 @@ impl BackendPreference {
+-        matches!(self, Self::MetalGpu | Self::Dx12Gpu)
++        matches!(self, Self::MetalGpu | Self::Dx12Gpu | Self::VulkanGpu)
+@@ -109,0 +113 @@ pub enum InferenceProvider {
++    Vulkan,
+@@ -132,0 +137 @@ impl From<InferenceOptions> for ExecutionPolicy {
++                InferenceProvider::Vulkan => BackendPreference::VulkanGpu,
+@@ -188 +193 @@ pub fn select_execution_plan(
+-        BackendPreference::OrtCpu | BackendPreference::OrtCoreMl | BackendPreference::MetalGpu | BackendPreference::Dx12Gpu => false,
++        BackendPreference::OrtCpu | BackendPreference::OrtCoreMl | BackendPreference::MetalGpu | BackendPreference::Dx12Gpu | BackendPreference::VulkanGpu => false,
+@@ -193 +198 @@ pub fn select_execution_plan(
+-        BackendPreference::OrtCpu | BackendPreference::OrtDirectMl | BackendPreference::MetalGpu | BackendPreference::Dx12Gpu => false,
++        BackendPreference::OrtCpu | BackendPreference::OrtDirectMl | BackendPreference::MetalGpu | BackendPreference::Dx12Gpu | BackendPreference::VulkanGpu => false,
+@@ -237 +242 @@ pub fn select_execution_plan(
+-        BackendPreference::Auto | BackendPreference::OrtCpu | BackendPreference::MetalGpu | BackendPreference::Dx12Gpu => vec![InferenceProvider::Cpu],
++        BackendPreference::Auto | BackendPreference::OrtCpu | BackendPreference::MetalGpu | BackendPreference::Dx12Gpu | BackendPreference::VulkanGpu => vec![InferenceProvider::Cpu],
+diff --git a/crates/oq-inference/src/portable_catalog.rs b/crates/oq-inference/src/portable_catalog.rs
+new file mode 100644
+index 0000000..87657db
+--- /dev/null
++++ b/crates/oq-inference/src/portable_catalog.rs
+@@ -0,0 +1,773 @@
++use crate::{catalog_model::CatalogModel, gpu::GpuError};
++use serde::Deserialize;
++use serde_json::Value;
++use std::collections::{HashMap, HashSet};
++use wgpu::util::DeviceExt;
++
++const WEIGHT_SHA256: &str = "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8";
++const SCRATCH_LIMIT: u64 = 192 * 1024 * 1024;
++
++fn invalid(message: impl Into<String>) -> GpuError {
++    GpuError::Validation(message.into())
++}
++
++#[derive(Deserialize)]
++struct Descriptor {
++    nodes: Vec<Node>,
++    initializers: Vec<NamedTensor>,
++}
++
++#[derive(Deserialize)]
++struct Node {
++    op: String,
++    inputs: Vec<String>,
++    outputs: Vec<String>,
++    attributes: Value,
++}
++
++#[derive(Deserialize)]
++struct NamedTensor {
++    name: String,
++    #[serde(flatten)]
++    tensor: Tensor,
++}
++
++#[derive(Clone, Deserialize)]
++struct Tensor {
++    shape: Vec<u32>,
++    dtype: u32,
++    offset: usize,
++    length: usize,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Shape {
++    width: u32,
++    height: u32,
++    channels: u32,
++}
++
++impl Shape {
++    fn from_dimensions(dimensions: &[u32]) -> Result<Self, GpuError> {
++        match *dimensions {
++            [1, channels, height, width] if width > 0 && height > 0 && channels > 0 => Ok(Self {
++                width,
++                height,
++                channels,
++            }),
++            _ => Err(invalid("Catalog tensor must be single-batch NCHW")),
++        }
++    }
++    fn dimensions(self) -> [u32; 4] {
++        [1, self.channels, self.height, self.width]
++    }
++    fn bytes(self) -> u64 {
++        u64::from(self.width) * u64::from(self.height) * u64::from(self.channels) * 4
++    }
++    fn words(self) -> [u32; 4] {
++        [self.width, self.height, self.channels, 0]
++    }
++}
++
++#[derive(Clone, Copy)]
++struct ImageTensor {
++    slot: usize,
++    shape: Shape,
++}
++
++enum SlotValue {
++    Image(ImageTensor),
++    Constant(Tensor),
++    Shape(Vec<i64>),
++}
++
++struct Memory {
++    buffer: wgpu::Buffer,
++    available: bool,
++}
++
++enum Step {
++    Compute {
++        binding: wgpu::BindGroup,
++        groups: [u32; 3],
++        tiled: bool,
++    },
++    Copy {
++        from: wgpu::Buffer,
++        to: wgpu::Buffer,
++        position: u64,
++        len: u64,
++    },
++}
++
++pub(crate) struct PortableCatalog {
++    device: wgpu::Device,
++    elementwise: wgpu::ComputePipeline,
++    convolution: wgpu::ComputePipeline,
++    steps: Vec<Step>,
++    input: wgpu::Buffer,
++    output: wgpu::Buffer,
++    input_bytes: u64,
++    output_bytes: u64,
++    scratch_bytes: u64,
++    dispatches: u64,
++}
++
++struct Compile<'a> {
++    device: &'a wgpu::Device,
++    layout: wgpu::BindGroupLayout,
++    weights: wgpu::Buffer,
++    weight_bytes: &'a [u8],
++    memory: Vec<Memory>,
++    values: HashMap<String, SlotValue>,
++    uses: HashMap<String, usize>,
++    steps: Vec<Step>,
++}
++
++impl PortableCatalog {
++    pub(crate) fn prepare(device: &wgpu::Device, model: &CatalogModel) -> Result<Self, GpuError> {
++        if model.model_id != "u2netp" || model.plan.source_sha256 != WEIGHT_SHA256 {
++            return Err(GpuError::UnsupportedModel(model.model_id.clone()));
++        }
++        let desc: Descriptor = serde_json::from_slice(&model.graph_json)
++            .map_err(|error| invalid(error.to_string()))?;
++        let mut needed = HashSet::from([model.output_name.as_str()]);
++        let nodes: Vec<_> = desc
++            .nodes
++            .iter()
++            .rev()
++            .filter(|node| {
++                let include = node
++                    .outputs
++                    .iter()
++                    .any(|output| needed.contains(output.as_str()));
++                if include {
++                    needed.extend(
++                        node.inputs
++                            .iter()
++                            .map(String::as_str)
++                            .filter(|name| !name.is_empty()),
++                    );
++                }
++                include
++            })
++            .collect();
++        let mut uses = HashMap::from([(model.output_name.clone(), 1)]);
++        for node in &nodes {
++            for name in node.inputs.iter().filter(|name| !name.is_empty()) {
++                *uses.entry(name.clone()).or_insert(0) += 1;
++            }
++        }
++        let mut entries: Vec<_> = (0..4)
++            .map(|binding| wgpu::BindGroupLayoutEntry {
++                binding,
++                visibility: wgpu::ShaderStages::COMPUTE,
++                ty: wgpu::BindingType::Buffer {
++                    ty: wgpu::BufferBindingType::Storage {
++                        read_only: binding != 3,
++                    },
++                    has_dynamic_offset: false,
++                    min_binding_size: None,
++                },
++                count: None,
++            })
++            .collect();
++        entries.push(wgpu::BindGroupLayoutEntry {
++            binding: 4,
++            visibility: wgpu::ShaderStages::COMPUTE,
++            ty: wgpu::BindingType::Buffer {
++                ty: wgpu::BufferBindingType::Uniform,
++                has_dynamic_offset: false,
++                min_binding_size: None,
++            },
++            count: None,
++        });
++        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
++            label: Some("portable catalog tensor buffers"),
++            entries: &entries,
++        });
++        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++            label: Some("portable catalog layout"),
++            bind_group_layouts: &[Some(&layout)],
++            immediate_size: 0,
++        });
++        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
++            label: Some("portable FP32 catalog inference"),
++            source: wgpu::ShaderSource::Wgsl(include_str!("portable_catalog.wgsl").into()),
++        });
++        let make_pipeline = |label, entry_point| {
++            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
++                label: Some(label),
++                layout: Some(&pipeline_layout),
++                module: &shader,
++                entry_point: Some(entry_point),
++                compilation_options: Default::default(),
++                cache: None,
++            })
++        };
++        let elementwise = make_pipeline("portable catalog elementwise kernels", "main");
++        let convolution = make_pipeline("portable catalog tiled convolution", "tiled_convolution");
++        let weights = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
++            label: Some("immutable Person Matte weights"),
++            contents: &model.tensor_blob,
++            usage: wgpu::BufferUsages::STORAGE,
++        });
++        let mut state = Compile {
++            device,
++            layout,
++            weights,
++            weight_bytes: &model.tensor_blob,
++            memory: Vec::new(),
++            values: desc
++                .initializers
++                .iter()
++                .map(|entry| {
++                    (
++                        entry.name.clone(),
++                        SlotValue::Constant(entry.tensor.clone()),
++                    )
++                })
++                .collect(),
++            uses,
++            steps: Vec::new(),
++        };
++        let shape = |dims: &[usize]| {
++            let dims = dims
++                .iter()
++                .map(|&dim| u32::try_from(dim).map_err(|_| invalid("unbounded tensor dimension")))
++                .collect::<Result<Vec<_>, _>>()?;
++            Shape::from_dimensions(&dims)
++        };
++        let input = state.allocate(shape(&model.input_shape)?)?;
++        state
++            .values
++            .insert(model.plan.input_name.clone(), SlotValue::Image(input));
++        // Keep the ingress tensor reserved for the copy at the start of each evaluation.
++        *state.uses.entry(model.plan.input_name.clone()).or_insert(0) += 1;
++        let mut ordered = nodes.into_iter().rev().peekable();
++        while let Some(node) = ordered.next() {
++            let fused = node.op == "Conv"
++                && ordered.peek().is_some_and(|next| {
++                    next.op == "Relu"
++                        && next.inputs == node.outputs
++                        && state.uses.get(&node.outputs[0]) == Some(&1)
++                });
++            let relu = if fused { ordered.next() } else { None };
++            if let Err(error) = state.node(node, relu) {
++                return Err(invalid(format!(
++                    "portable {} at {:?}: {error}",
++                    node.op, node.outputs
++                )));
++            }
++        }
++        let output = state.image(&model.output_name)?;
++        if output.shape != shape(&model.output_shape)? {
++            return Err(invalid("Person Matte output shape mismatch"));
++        }
++        Ok(Self {
++            device: device.clone(),
++            elementwise,
++            convolution,
++            input: state.memory[input.slot].buffer.clone(),
++            input_bytes: input.shape.bytes(),
++            output: state.memory[output.slot].buffer.clone(),
++            output_bytes: output.shape.bytes(),
++            scratch_bytes: state.memory.iter().map(|memory| memory.buffer.size()).sum(),
++            dispatches: state
++                .steps
++                .iter()
++                .filter(|step| matches!(step, Step::Compute { .. }))
++                .count() as u64,
++            steps: state.steps,
++        })
++    }
++
++    pub(crate) fn scratch_bytes(&self) -> u64 {
++        self.scratch_bytes
++    }
++
++    pub(crate) fn dispatches(&self) -> u64 {
++        self.dispatches
++    }
++
++    pub(crate) fn encode(
++        &self,
++        queue: &wgpu::Queue,
++        ingress: &wgpu::Buffer,
++        result: &wgpu::Buffer,
++    ) {
++        let mut encoder = self
++            .device
++            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
++                label: Some("device-resident Person Matte graph"),
++            });
++        encoder.copy_buffer_to_buffer(ingress, 0, &self.input, 0, self.input_bytes);
++        let mut steps = self.steps.iter().peekable();
++        while let Some(step) = steps.peek() {
++            match step {
++                Step::Compute { .. } => {
++                    let mut pass =
++                        encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
++                    let mut active = None;
++                    while let Some(Step::Compute {
++                        binding,
++                        groups,
++                        tiled,
++                    }) = steps.peek()
++                    {
++                        if active != Some(*tiled) {
++                            pass.set_pipeline(if *tiled {
++                                &self.convolution
++                            } else {
++                                &self.elementwise
++                            });
++                            active = Some(*tiled);
++                        }
++                        pass.set_bind_group(0, binding, &[]);
++                        pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
++                        steps.next();
++                    }
++                }
++                Step::Copy {
++                    from,
++                    to,
++                    position,
++                    len,
++                } => {
++                    encoder.copy_buffer_to_buffer(from, 0, to, *position, *len);
++                    steps.next();
++                }
++            }
++        }
++        encoder.copy_buffer_to_buffer(&self.output, 0, result, 0, self.output_bytes);
++        queue.submit([encoder.finish()]);
++    }
++}
++
++impl Compile<'_> {
++    fn allocate(&mut self, shape: Shape) -> Result<ImageTensor, GpuError> {
++        let bytes = shape.bytes();
++        if let Some((slot, memory)) = self
++            .memory
++            .iter_mut()
++            .enumerate()
++            .filter(|(_, memory)| memory.available && memory.buffer.size() >= bytes)
++            .min_by_key(|(_, memory)| memory.buffer.size())
++        {
++            memory.available = false;
++            return Ok(ImageTensor { slot, shape });
++        }
++        let reserved = self
++            .memory
++            .iter()
++            .map(|memory| memory.buffer.size())
++            .sum::<u64>();
++        if bytes > u64::from(self.device.limits().max_storage_buffer_binding_size)
++            || reserved + bytes > SCRATCH_LIMIT
++        {
++            return Err(GpuError::DeviceLimit(
++                "Person Matte exceeds the mobile inference tensor budget".into(),
++            ));
++        }
++        let slot = self.memory.len();
++        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("reusable Person Matte tensor"),
++            size: bytes,
++            usage: wgpu::BufferUsages::STORAGE
++                | wgpu::BufferUsages::COPY_SRC
++                | wgpu::BufferUsages::COPY_DST,
++            mapped_at_creation: false,
++        });
++        self.memory.push(Memory {
++            buffer,
++            available: false,
++        });
++        Ok(ImageTensor { slot, shape })
++    }
++
++    fn value(&self, name: &str) -> Result<&SlotValue, GpuError> {
++        self.values
++            .get(name)
++            .ok_or_else(|| invalid(format!("missing tensor {name}")))
++    }
++
++    fn image(&self, name: &str) -> Result<ImageTensor, GpuError> {
++        match self.value(name)? {
++            SlotValue::Image(value) => Ok(*value),
++            _ => Err(invalid(format!("expected image tensor {name}"))),
++        }
++    }
++
++    fn constant(&self, name: &str) -> Result<&Tensor, GpuError> {
++        match self.value(name)? {
++            SlotValue::Constant(value) => Ok(value),
++            _ => Err(invalid(format!("expected fixed tensor {name}"))),
++        }
++    }
++
++    fn integers(&self, name: &str) -> Result<Vec<i64>, GpuError> {
++        match self.value(name)? {
++            SlotValue::Shape(values) => Ok(values.clone()),
++            SlotValue::Constant(entry) => {
++                let bytes = self
++                    .weight_bytes
++                    .get(entry.offset..entry.offset + entry.length)
++                    .ok_or_else(|| invalid("constant tensor exceeds its model allocation"))?;
++                match entry.dtype {
++                    7 => Ok(bytes
++                        .chunks_exact(8)
++                        .map(|item| i64::from_le_bytes(item.try_into().unwrap()))
++                        .collect()),
++                    6 => Ok(bytes
++                        .chunks_exact(4)
++                        .map(|item| i32::from_le_bytes(item.try_into().unwrap()) as i64)
++                        .collect()),
++                    _ => Err(invalid(format!("expected integer shape tensor {name}"))),
++                }
++            }
++            _ => Err(invalid(format!("expected fixed shape for {name}"))),
++        }
++    }
++
++    fn kernel(
++        &mut self,
++        source: ImageTensor,
++        rhs: ImageTensor,
++        output: Shape,
++        params: [u32; 4],
++        extra: [u32; 4],
++    ) -> Result<ImageTensor, GpuError> {
++        let target = self.allocate(output)?;
++        let bytes: Vec<u8> = [source.shape.words(), output.words(), params, extra]
++            .into_iter()
++            .flatten()
++            .flat_map(u32::to_le_bytes)
++            .collect();
++        let uniforms = self
++            .device
++            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
++                label: Some("frozen catalog kernel dimensions"),
++                contents: &bytes,
++                usage: wgpu::BufferUsages::UNIFORM,
++            });
++        let entries: Vec<_> = [
++            &self.memory[source.slot].buffer,
++            &self.memory[rhs.slot].buffer,
++            &self.weights,
++            &self.memory[target.slot].buffer,
++            &uniforms,
++        ]
++        .into_iter()
++        .enumerate()
++        .map(|(binding, buffer)| wgpu::BindGroupEntry {
++            binding: binding as u32,
++            resource: buffer.as_entire_binding(),
++        })
++        .collect();
++        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("fixed catalog tensor dispatch"),
++            layout: &self.layout,
++            entries: &entries,
++        });
++        let tiled = params[0] == 0 && output.channels >= 4;
++        let groups = if tiled {
++            [
++                output.width.div_ceil(8),
++                output.height.div_ceil(4),
++                output.channels.div_ceil(4),
++            ]
++        } else {
++            let groups = (output.bytes() / 4).div_ceil(64) as u32;
++            [groups.min(1024), groups.div_ceil(1024), 1]
++        };
++        self.steps.push(Step::Compute {
++            binding: bind,
++            groups,
++            tiled,
++        });
++        Ok(target)
++    }
++
++    fn node(&mut self, node: &Node, fused_relu: Option<&Node>) -> Result<(), GpuError> {
++        let [output] = fused_relu.unwrap_or(node).outputs.as_slice() else {
++            return Err(invalid("expected one tensor output"));
++        };
++        let name = |index| {
++            node.inputs
++                .get(index)
++                .map(String::as_str)
++                .ok_or_else(|| invalid("missing tensor operand"))
++        };
++        let image = |state: &Self, index| state.image(name(index)?);
++        let integers = |state: &Self, index| state.integers(name(index)?);
++        let op = node.op.as_str();
++        let result = match op {
++            "Constant" => SlotValue::Constant(
++                serde_json::from_value(node.attributes["value"].clone())
++                    .map_err(|error| invalid(error.to_string()))?,
++            ),
++            "Shape" => {
++                let shape = image(self, 0)?.shape;
++                SlotValue::Shape(shape.dimensions().map(i64::from).to_vec())
++            }
++            "Gather" => {
++                let source = integers(self, 0)?;
++                let mut result = Vec::new();
++                for index in integers(self, 1)? {
++                    let offset = if index < 0 {
++                        source.len() as i64 + index
++                    } else {
++                        index
++                    };
++                    result.push(
++                        *source
++                            .get(offset as usize)
++                            .ok_or_else(|| invalid("shape gather outside bounds"))?,
++                    );
++                }
++                SlotValue::Shape(result)
++            }
++            "Unsqueeze" | "Cast" => SlotValue::Shape(integers(self, 0)?),
++            "Slice" => {
++                let source = integers(self, 0)?;
++                let start = *integers(self, 1)?
++                    .first()
++                    .ok_or_else(|| invalid("missing shape slice start"))?;
++                let end = *integers(self, 2)?
++                    .first()
++                    .ok_or_else(|| invalid("missing shape slice end"))?;
++                let clamp = |index: i64| {
++                    (if index < 0 {
++                        source.len() as i64 + index
++                    } else {
++                        index
++                    })
++                    .clamp(0, source.len() as i64) as usize
++                };
++                SlotValue::Shape(
++                    source
++                        .get(clamp(start)..clamp(end))
++                        .ok_or_else(|| invalid("shape slice endpoints are reversed"))?
++                        .to_vec(),
++                )
++            }
++            "Concat" if node.attributes["axis"].as_u64() == Some(0) => {
++                let mut result = Vec::new();
++                for input in &node.inputs {
++                    result.extend(self.integers(input)?);
++                }
++                SlotValue::Shape(result)
++            }
++            "Concat" => SlotValue::Image(self.concatenate(&node.inputs)?),
++            "Conv" => {
++                let src = image(self, 0)?;
++                let weights = self.constant(name(1)?)?;
++                let biases = self.constant(name(2)?)?;
++                let [channels, input_channels, kernel, kernel_y] = weights.shape[..] else {
++                    return Err(invalid("expected 2D convolution weights"));
++                };
++                if input_channels != src.shape.channels
++                    || kernel_y != kernel
++                    || biases.shape != [channels]
++                    || weights.dtype != 1
++                    || biases.dtype != 1
++                    || weights.offset % 4 != 0
++                    || biases.offset % 4 != 0
++                {
++                    return Err(invalid("unsupported convolution tensor layout"));
++                }
++                let padding = node.attributes["pads"][0]
++                    .as_u64()
++                    .ok_or_else(|| invalid("missing convolution padding"))?
++                    as u32;
++                let dilation = node.attributes["dilations"][0]
++                    .as_u64()
++                    .ok_or_else(|| invalid("missing convolution dilation"))?
++                    as u32;
++                if kernel > 3 || dilation > 8 {
++                    return Err(invalid("convolution exceeds the catalog tile halo"));
++                }
++                let extra = [
++                    weights.offset as u32 / 4,
++                    biases.offset as u32 / 4,
++                    u32::from(fused_relu.is_some()),
++                    0,
++                ];
++                let output = Shape {
++                    channels,
++                    ..src.shape
++                };
++                SlotValue::Image(self.kernel(
++                    src,
++                    src,
++                    output,
++                    [0, kernel, padding, dilation],
++                    extra,
++                )?)
++            }
++            "MaxPool" => {
++                let src = image(self, 0)?;
++                let shape = Shape {
++                    width: src.shape.width.div_ceil(2),
++                    height: src.shape.height.div_ceil(2),
++                    ..src.shape
++                };
++                SlotValue::Image(self.kernel(src, src, shape, [1, 0, 0, 0], [0; 4])?)
++            }
++            "Resize" => {
++                let src = image(self, 0)?;
++                let dimensions = integers(self, 3)?
++                    .into_iter()
++                    .map(|value| {
++                        u32::try_from(value).map_err(|_| invalid("invalid resize dimension"))
++                    })
++                    .collect::<Result<Vec<_>, _>>()?;
++                let shape = Shape::from_dimensions(&dimensions)?;
++                if shape.channels != src.shape.channels {
++                    return Err(invalid("resize changes the channel count"));
++                }
++                SlotValue::Image(self.kernel(src, src, shape, [2, 0, 0, 0], [0; 4])?)
++            }
++            "Add" | "Relu" | "Sigmoid" => {
++                let src = image(self, 0)?;
++                let (rhs, mode) = match op {
++                    "Add" => (image(self, 1)?, 3),
++                    "Relu" => (src, 4),
++                    _ => (src, 5),
++                };
++                if rhs.shape != src.shape {
++                    return Err(invalid("image tensor sizes do not match"));
++                }
++                SlotValue::Image(self.kernel(src, rhs, src.shape, [mode, 0, 0, 0], [0; 4])?)
++            }
++            _ => return Err(invalid(format!("unsupported Person Matte operation {op}"))),
++        };
++        self.values.insert(output.clone(), result);
++        for input in node.inputs.iter().filter(|name| !name.is_empty()) {
++            let use_count = self
++                .uses
++                .get_mut(input)
++                .ok_or_else(|| invalid("missing tensor liveness"))?;
++            *use_count -= 1;
++            if *use_count == 0 {
++                if let Some(SlotValue::Image(value)) = self.values.remove(input) {
++                    self.memory[value.slot].available = true;
++                }
++            }
++        }
++        Ok(())
++    }
++
++    fn concatenate(&mut self, operands: &[String]) -> Result<ImageTensor, GpuError> {
++        let tensors = operands
++            .iter()
++            .map(|name| self.image(name))
++            .collect::<Result<Vec<_>, _>>()?;
++        let head = tensors
++            .first()
++            .ok_or_else(|| invalid("concat needs inputs"))?;
++        if tensors.iter().any(|tensor| {
++            tensor.shape.width != head.shape.width || tensor.shape.height != head.shape.height
++        }) {
++            return Err(invalid("concat has incompatible spatial dimensions"));
++        }
++        let channels = tensors.iter().map(|tensor| tensor.shape.channels).sum();
++        let target = self.allocate(Shape {
++            channels,
++            ..head.shape
++        })?;
++        let mut position = 0;
++        for tensor in tensors {
++            self.steps.push(Step::Copy {
++                from: self.memory[tensor.slot].buffer.clone(),
++                to: self.memory[target.slot].buffer.clone(),
++                position,
++                len: tensor.shape.bytes(),
++            });
++            position += tensor.shape.bytes();
++        }
++        Ok(target)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    #[ignore = "requires a hardware GPU and the pinned U2Net-P ONNX model"]
++    fn u2netp_gpu_matches_independent_onnx_reference() {
++        let path =
++            std::env::var_os("OPEN_QUARTZ_TEST_U2NETP").expect("set OPEN_QUARTZ_TEST_U2NETP");
++        let model =
++            CatalogModel::from_onnx(&std::fs::read(path).unwrap(), "u2netp", 320, 320).unwrap();
++        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
++        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
++        assert_ne!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
++        let (device, queue) =
++            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
++        let graph = PortableCatalog::prepare(&device, &model).unwrap();
++        let pixels: Vec<u8> = (0..3)
++            .flat_map(|channel| {
++                (0..320).flat_map(move |y| {
++                    (0..320).map(move |x| {
++                        let sample = if (100..245).contains(&x) && (70..270).contains(&y) {
++                            [0.68f32, 0.27, 0.19][channel]
++                        } else {
++                            [0.08 + x as f32 * 0.001, 0.12 + y as f32 * 0.0015, 0.31][channel]
++                        };
++                        sample.to_le_bytes()
++                    })
++                })
++            })
++            .flatten()
++            .collect();
++        let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
++            label: None,
++            contents: &pixels,
++            usage: wgpu::BufferUsages::COPY_SRC,
++        });
++        let size = 320 * 320 * 4;
++        let output = device.create_buffer(&wgpu::BufferDescriptor {
++            label: None,
++            size,
++            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
++            mapped_at_creation: false,
++        });
++        let readback = device.create_buffer(&wgpu::BufferDescriptor {
++            label: None,
++            size,
++            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
++            mapped_at_creation: false,
++        });
++        graph.encode(&queue, &input, &output);
++        let mut encoder = device.create_command_encoder(&Default::default());
++        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
++        queue.submit([encoder.finish()]);
++        let slice = readback.slice(..);
++        let (send, recv) = std::sync::mpsc::channel();
++        slice.map_async(wgpu::MapMode::Read, move |result| {
++            let _ = send.send(result);
++        });
++        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
++        recv.recv().unwrap().unwrap();
++        let data = slice.get_mapped_range().unwrap();
++        // Independently evaluated with ONNX Runtime 1.19 using this input chart.
++        for (x, y, reference) in [
++            (5, 5, 0.000005f32),
++            (100, 70, 0.301346),
++            (160, 160, 0.999990),
++            (244, 200, 0.815118),
++            (254, 202, 0.000043),
++            (144, 69, 0.244917),
++            (145, 270, 0.344839),
++        ] {
++            let offset = (y * 320 + x) * 4;
++            let actual = f32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
++            assert!(
++                (actual - reference).abs() < 0.012,
++                "GPU matte at {x},{y}: {actual}, CPU reference {reference}"
++            );
++        }
++    }
++}
+diff --git a/crates/oq-inference/src/portable_catalog.wgsl b/crates/oq-inference/src/portable_catalog.wgsl
+new file mode 100644
+index 0000000..9d73e53
+--- /dev/null
++++ b/crates/oq-inference/src/portable_catalog.wgsl
+@@ -0,0 +1,139 @@
++struct Dispatch {
++    input: vec4u,
++    output: vec4u,
++    params: vec4u,
++    extra: vec4u,
++}
++
++@group(0) @binding(0) var<storage, read> source: array<f32>;
++@group(0) @binding(1) var<storage, read> rhs: array<f32>;
++@group(0) @binding(2) var<storage, read> weights: array<f32>;
++@group(0) @binding(3) var<storage, read_write> destination: array<f32>;
++@group(0) @binding(4) var<uniform> work: Dispatch;
++
++fn offset(x: u32, y: u32, channel: u32) -> u32 {
++    return (channel * work.input.y + y) * work.input.x + x;
++}
++
++@compute @workgroup_size(64)
++fn main(@builtin(global_invocation_id) global: vec3u) {
++    let index = global.x + 65536u * global.y;
++    let size = work.output.x * work.output.y * work.output.z;
++    if index >= size { return; }
++    let x = index % work.output.x;
++    let y = (index / work.output.x) % work.output.y;
++    let channel = index / (work.output.x * work.output.y);
++    var value = 0.0;
++    switch work.params.x {
++        case 0u: {
++            // Convolution in contiguous NCHW order. Catalog convolutions use
++            // symmetric padding, stride 1, matching spatial dimensions.
++            let width = i32(work.input.x);
++            let height = i32(work.input.y);
++            let kernel = work.params.y;
++            let padding = i32(work.params.z);
++            let dilation = i32(work.params.w);
++            value = weights[work.extra.y + channel];
++            let weight_base = work.extra.x + channel * work.input.z * kernel * kernel;
++            for (var ky = 0u; ky < kernel; ky++) {
++                let sy = i32(y) + i32(ky) * dilation - padding;
++                if sy < 0 || sy >= height { continue; }
++                for (var kx = 0u; kx < kernel; kx++) {
++                    let sx = i32(x) + i32(kx) * dilation - padding;
++                    if sx < 0 || sx >= width { continue; }
++                    var input_index = u32(sy) * work.input.x + u32(sx);
++                    var weight_index = weight_base + ky * kernel + kx;
++                    for (var input_channel = 0u; input_channel < work.input.z; input_channel++) {
++                        value = fma(source[input_index], weights[weight_index], value);
++                        input_index += work.input.x * work.input.y;
++                        weight_index += kernel * kernel;
++                    }
++                }
++            }
++            if work.extra.z != 0u { value = max(value, 0.0); }
++        }
++        case 1u: {
++            let x0 = x * 2u;
++            let y0 = y * 2u;
++            let x1 = min(x0 + 1u, work.input.x - 1u);
++            let y1 = min(y0 + 1u, work.input.y - 1u);
++            value = max(max(source[offset(x0, y0, channel)], source[offset(x1, y0, channel)]),
++                        max(source[offset(x0, y1, channel)], source[offset(x1, y1, channel)]));
++        }
++        case 2u: {
++            let x_src = select(0.0, max(0.0, (f32(x) + 0.5) * f32(work.input.x) / f32(work.output.x) - 0.5),
++                work.output.x > 1u);
++            let y_src = select(0.0, max(0.0, (f32(y) + 0.5) * f32(work.input.y) / f32(work.output.y) - 0.5),
++                work.output.y > 1u);
++            let x0 = min(u32(x_src), work.input.x - 1u);
++            let y0 = min(u32(y_src), work.input.y - 1u);
++            let x1 = min(x0 + 1u, work.input.x - 1u);
++            let y1 = min(y0 + 1u, work.input.y - 1u);
++            value = mix(mix(source[offset(x0, y0, channel)], source[offset(x1, y0, channel)], fract(x_src)),
++                        mix(source[offset(x0, y1, channel)], source[offset(x1, y1, channel)], fract(x_src)),
++                        fract(y_src));
++        }
++        case 3u: { value = source[index] + rhs[index]; }
++        case 4u: { value = max(source[index], 0.0); }
++        case 5u: { value = 1.0 / (1.0 + exp(-source[index])); }
++        default: {}
++    }
++    destination[index] = value;
++}
++
++
++// An 8 x 4 output tile shares a four-channel block of input and its halo.
++// The widest catalog kernel has a 16-pixel halo across each axis.
++var<workgroup> input_tile: array<f32, 4 * 24 * 20>;
++
++@compute @workgroup_size(8, 4, 1)
++fn tiled_convolution(
++    @builtin(workgroup_id) group: vec3u,
++    @builtin(local_invocation_id) local: vec3u,
++    @builtin(local_invocation_index) lane: u32,
++) {
++    let kernel = work.params.y;
++    let dilation = work.params.w;
++    let tile_width = 8u + (kernel - 1u) * dilation;
++    let tile_height = 4u + (kernel - 1u) * dilation;
++    let plane = tile_width * tile_height;
++    let group_origin = vec2i(group.xy * vec2u(8u, 4u)) - vec2i(i32(work.params.z));
++    let first_channel = group.z * 4u;
++    let output_channels = min(vec4u(first_channel) + vec4u(0u, 1u, 2u, 3u), vec4u(work.output.z - 1u));
++    let weight_origin = vec4u(work.extra.x) + output_channels * work.input.z * kernel * kernel;
++    let bias = vec4u(work.extra.y) + output_channels;
++    var sum = vec4f(weights[bias.x], weights[bias.y], weights[bias.z], weights[bias.w]);
++    for (var first_input = 0u; first_input < work.input.z; first_input += 4u) {
++        let input_channels = min(4u, work.input.z - first_input);
++        for (var item = lane; item < input_channels * plane; item += 32u) {
++            let p = group_origin + vec2i(i32(item % tile_width), i32((item / tile_width) % tile_height));
++            var sample = 0.0;
++            if all(p >= vec2i(0)) && all(p < vec2i(work.input.xy)) {
++                sample = source[offset(u32(p.x), u32(p.y), first_input + item / plane)];
++            }
++            input_tile[item] = sample;
++        }
++        workgroupBarrier();
++        for (var channel = 0u; channel < input_channels; channel++) {
++            let weight_plane = weight_origin + (first_input + channel) * kernel * kernel;
++            for (var ky = 0u; ky < kernel; ky++) {
++                let row = channel * plane + (local.y + ky * dilation) * tile_width + local.x;
++                for (var kx = 0u; kx < kernel; kx++) {
++                    let index = weight_plane + ky * kernel + kx;
++                    let weight = vec4f(weights[index.x], weights[index.y], weights[index.z], weights[index.w]);
++                    sum = fma(vec4f(input_tile[row + kx * dilation]), weight, sum);
++                }
++            }
++        }
++        workgroupBarrier();
++    }
++    if work.extra.z != 0u { sum = max(sum, vec4f(0.0)); }
++    let position = group.xy * vec2u(8u, 4u) + local.xy;
++    if all(position < work.output.xy) {
++        let area = work.output.x * work.output.y;
++        let pixel = position.y * work.output.x + position.x;
++        for (var lane_channel = 0u; lane_channel < 4u && first_channel + lane_channel < work.output.z; lane_channel++) {
++            destination[(first_channel + lane_channel) * area + pixel] = sum[lane_channel];
++        }
++    }
++}
+diff --git a/crates/oq-inference/src/runtime.rs b/crates/oq-inference/src/runtime.rs
+index a6c60b1..64e8492 100644
+--- a/crates/oq-inference/src/runtime.rs
++++ b/crates/oq-inference/src/runtime.rs
+@@ -203 +203 @@ impl InferenceSession {
+-            BackendPreference::MetalGpu | BackendPreference::Dx12Gpu => return Err(InferenceError::InvalidModelInterface("resident execution cannot use ORT host tensors".into())),
++            BackendPreference::MetalGpu | BackendPreference::Dx12Gpu | BackendPreference::VulkanGpu => return Err(InferenceError::InvalidModelInterface("resident execution cannot use ORT host tensors".into())),
+@@ -945 +945 @@ fn build_session(
+-        BackendPreference::MetalGpu | BackendPreference::Dx12Gpu => {
++        BackendPreference::MetalGpu | BackendPreference::Dx12Gpu | BackendPreference::VulkanGpu => {

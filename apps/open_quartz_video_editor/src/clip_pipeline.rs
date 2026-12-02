@@ -152,8 +152,15 @@ impl ClipPipeline {
                 if port.direction != PortDirection::Input || !input_labels.insert(port.label.as_str()) {
                     return Err(format!("Node {} has invalid input ports", node.id));
                 }
+                let is_connected = self.graph.edges.iter().any(|edge| edge.target == node.id && edge.target_handle == port.id);
+                if crate::color_lut::is_embedded(node) && port.label == crate::color_lut::DATA_PORT {
+                    if is_connected {
+                        return Err("The embedded LUT data port cannot be connected manually".into());
+                    }
+                    continue;
+                }
                 if matches!(port.data_type, DataType::Sampler2d | DataType::SamplerCube)
-                    && !self.graph.edges.iter().any(|edge| edge.target == node.id && edge.target_handle == port.id)
+                    && !is_connected
                 {
                     return Err(format!("Node {} has an unbound texture input {}", node.id, port.label));
                 }
@@ -199,7 +206,9 @@ impl ClipPipeline {
                 }
             }
         }
-        let plan = build_execution_plan_with_options(&self.graph.nodes, &self.graph.edges, false);
+        let mut executable = self.graph.clone();
+        crate::color_lut::add_texture_inputs(&mut executable)?;
+        let plan = build_execution_plan_with_options(&executable.nodes, &executable.edges, false);
         if plan.cycle {
             return Err("Clip pipeline contains a cycle".into());
         }
@@ -271,6 +280,7 @@ impl ClipPipeline {
     fn bypass_input(node: &ProjectNode, port: &open_quartz::project::Port) -> bool {
         port.data_type == DataType::Sampler2d
             && (BranchComposite::from_node(node).is_none() || port.label == "base")
+            && (!crate::color_lut::is_embedded(node) || port.label != crate::color_lut::DATA_PORT)
     }
 
     pub fn toggle_bypass(&mut self, node_id: &str) -> Result<(), String> {
@@ -322,29 +332,31 @@ impl ClipPipeline {
 
     /// Insert a factory shader into the selected serial connection, preserving downstream fan-out.
     pub fn add_serial(&mut self, after: &str, code: &str, label: &str) -> Result<String, String> {
-        self.add_serial_factory(after, None, |position| NodeFactoryRequest::Shader {
+        self.add_serial_factory(after, None, None, |position| NodeFactoryRequest::Shader {
             position: Some(position), code: code.to_owned(), label: label.to_owned(),
             template_name: Some(label.to_owned()), shader_template_id: None,
         })
     }
 
     pub fn add_corrector_serial(&mut self, after: &str) -> Result<String, String> {
-        self.add_serial_factory(after, None, |position| NodeFactoryRequest::ColorCorrector {
+        self.add_serial_factory(after, None, None, |position| NodeFactoryRequest::ColorCorrector {
             position: Some(position),
         })
     }
 
     pub fn add_person_matte(&mut self, after: &str) -> Result<String, String> {
-        self.add_serial_factory(after, None, crate::person_matte::factory)
+        self.add_serial_factory(after, None, None, crate::person_matte::factory)
     }
 
     pub(crate) fn is_lut(node: &ProjectNode) -> bool {
-        node.data.shader_template_id.as_deref() == Some(crate::color_lut::TEMPLATE)
+        matches!(node.data.shader_template_id.as_deref(),
+            Some(crate::color_lut::TEMPLATE | crate::color_lut::LEGACY_TEMPLATE))
             && node.data.shader_code.starts_with("\n// OpenQuartz embedded ACEScg CUBE\n")
     }
 
-    pub fn add_lut(&mut self, after: &str, code: String, label: String) -> Result<String, String> {
-        self.add_serial_factory(after, None, |position| NodeFactoryRequest::Shader {
+    pub fn add_lut(&mut self, after: &str, cube: crate::color_lut::Cube, label: String) -> Result<String, String> {
+        let (code, data) = cube.embedded();
+        self.add_serial_factory(after, None, Some(data), |position| NodeFactoryRequest::Shader {
             position: Some(position), code, label, template_name: None,
             shader_template_id: Some(crate::color_lut::TEMPLATE.to_owned()),
         })
@@ -352,7 +364,7 @@ impl ClipPipeline {
 
     pub fn add_branch_composite(&mut self, after: &str, operation: BranchComposite) -> Result<String, String> {
         let (label, template, code, auxiliary) = operation.definition();
-        let id = self.add_serial_factory(after, Some(auxiliary), |position| NodeFactoryRequest::Shader {
+        let id = self.add_serial_factory(after, Some(auxiliary), None, |position| NodeFactoryRequest::Shader {
             position: Some(position), code: code.to_owned(), label: label.to_owned(),
             template_name: None, shader_template_id: Some(template.to_owned()),
         })?;
@@ -363,7 +375,7 @@ impl ClipPipeline {
         Ok(id)
     }
 
-    fn add_serial_factory(&mut self, after: &str, auxiliary: Option<&str>, factory: impl FnOnce(Position) -> NodeFactoryRequest) -> Result<String, String> {
+    fn add_serial_factory(&mut self, after: &str, auxiliary: Option<&str>, lut: Option<String>, factory: impl FnOnce(Position) -> NodeFactoryRequest) -> Result<String, String> {
         let before_output = after == OUTPUT_ID;
         let after = if after == OUTPUT_ID {
             self.graph.edges.iter().find(|edge| edge.target == OUTPUT_ID)
@@ -386,7 +398,8 @@ impl ClipPipeline {
         let (node, _) = aggregate.create_graph_node(factory(Position {
             x: source.position.x + 240.0, y: source.position.y,
         }), 0).map_err(|error| error.to_string())?;
-        let samplers = node.data.inputs.iter().filter(|port| port.data_type == DataType::Sampler2d).collect::<Vec<_>>();
+        let samplers = node.data.inputs.iter().filter(|port| port.data_type == DataType::Sampler2d
+            && !(lut.is_some() && port.label == crate::color_lut::DATA_PORT)).collect::<Vec<_>>();
         if samplers.len() != 1 + usize::from(auxiliary.is_some()) || node.data.outputs.len() != 1 {
             return Err("Serial insertion requires exactly one image input and one fragment output".into());
         }
@@ -396,6 +409,11 @@ impl ClipPipeline {
         let primary = samplers.iter().find(|port| auxiliary.is_none_or(|aux| aux.id != port.id))
             .ok_or("Missing primary image input")?;
         let mut graph = aggregate.to_file().graph;
+        if let Some(samples) = lut {
+            let staged = graph.nodes.iter_mut().find(|candidate| candidate.id == node.id)
+                .expect("factory node is in the graph");
+            staged.data.extra.insert(crate::color_lut::DATA_KEY.into(), samples.into());
+        }
         if node.node_type == NodeType::Inference {
             let staged = graph.nodes.iter_mut().find(|candidate| candidate.id == node.id)
                 .expect("factory node is in the graph");

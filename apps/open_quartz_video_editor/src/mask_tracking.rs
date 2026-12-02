@@ -1,13 +1,13 @@
 use super::*;
 use open_quartz::rendering::GpuPreviewImage;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 use open_quartz::rendering::GpuPreviewReader;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 const TRACK_EDGE: u32 = 128;
 const SEARCH: i32 = 10;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 pub(crate) fn track_mask(
     render: RenderDevice,
     asset: MediaAsset,
@@ -37,10 +37,14 @@ pub(crate) fn track_mask(
     configure(&mut pipeline, &mut None, &request)?;
     let mut trail = Vec::with_capacity(source_times.len());
     let mut tracker = None;
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let mut mobile_sources = crate::mobile_video::PreviewSources::default();
     for (index, &time) in source_times.iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             return Err("Mask tracking cancelled".into());
         }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        mobile_sources.upload(&mut pipeline, request.sources().map(|(id, asset, _)| (id, asset, time)))?;
         let frame = tracking_frame(&mut pipeline, width, height, index as u64 + 1, time, cancel)?;
         let pixels = pollster::block_on(reader.read(frame.output(), TRACK_EDGE))?;
         let mut gray = Vec::with_capacity(pixels.rgba.len() / 4);
@@ -72,7 +76,7 @@ pub(crate) fn track_mask(
     Ok(trail)
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 fn tracking_frame(
     pipeline: &mut FramePipeline,
     width: u32,
@@ -81,7 +85,10 @@ fn tracking_frame(
     time: u64,
     cancel: &AtomicBool,
 ) -> Result<StableFrame, String> {
+    #[cfg(any(target_os = "macos", windows))]
     let times = BTreeMap::from([(SOURCE_ID.to_owned(), time)]);
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let times = BTreeMap::new();
     let demand = FrameDemand {
         request_id: request,
         graph_revision: pipeline.revision(),

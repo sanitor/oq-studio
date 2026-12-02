@@ -145,7 +145,16 @@ export class SlintUiClient {
   async querySnapshot({ id, type, label, role, root, visible = true, enabled } = {}) {
     if (!this.rootHandle) await this.useWindow();
     let elements;
-    if (id || type || (role && !this.bulkTreeQueries)) {
+    if (!id && !type && (!role || this.bulkTreeQueries)) {
+      const tree = await this.tree({ root: root ?? this.rootHandle });
+      if (!tree.truncated) {
+        elements = (tree.elements ?? []).filter(element => !role || element.accessibleRole === role);
+      } else if (!role) {
+        throw new SlintMcpError('UI tree truncated; use an ID/type/role or narrower root query', { tree });
+      }
+      // Large timelines exceed the server's tree limit. Query their roles directly.
+    }
+    if (!elements) {
       let handles;
       if (id && !type && !role && !root) {
         handles = (await this.value('find_elements_by_id', { windowHandle: this.windowId, elementsId: id })).elementHandles ?? [];
@@ -159,11 +168,13 @@ export class SlintUiClient {
         })).elementHandles ?? [];
       }
       handles = [...new Map(handles.map((handle) => [handleKey(handle), handle])).values()];
-      elements = await Promise.all(handles.map(async (handle) => ({ ...await this.properties(handle), handle })));
-    } else {
-      const tree = await this.tree({ root: root ?? this.rootHandle });
-      if (tree.truncated) throw new SlintMcpError('UI tree truncated; use an ID/type/role or narrower root query', { tree });
-      elements = (tree.elements ?? []).filter(element => !role || element.accessibleRole === role);
+      const concurrency = this.bulkTreeQueries ? 8 : Math.max(1, handles.length);
+      elements = [];
+      for (let start = 0; start < handles.length; start += concurrency) {
+        const group = await Promise.all(handles.slice(start, start + concurrency)
+          .map(async (handle) => ({ ...await this.properties(handle), handle })));
+        elements.push(...group);
+      }
     }
     elements = [...new Map(elements.map((element) => [handleKey(element.handle), element])).values()];
     return elements.filter((element) => {

@@ -14,7 +14,15 @@ void oq_ios_ui_automation_keep_awake(bool keep_awake) {
 typedef struct {
     uint32_t width, height;
     int64_t duration_ns;
+    int32_t hdr_transfer;
 } VideoInfo;
+
+static int32_t HdrTransfer(CMFormatDescriptionRef format) {
+    CFTypeRef transfer = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_TransferFunction);
+    if (transfer && CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) return 1;
+    if (transfer && CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG)) return 2;
+    return 0;
+}
 
 static int64_t TimeToNanoseconds(CMTime time) {
     return CMTimeConvertScale(time, 1000000000, kCMTimeRoundingMethod_RoundTowardZero).value;
@@ -43,6 +51,7 @@ static void Decoded(void *context, void *frameContext, OSStatus status, VTDecode
     AVAssetTrack *track;
     AVSampleBufferGenerator *generator;
     AVSampleCursor *last;
+    AVSampleCursor *iterator;
     CMTime origin;
     VTDecompressionSessionRef session;
     CMFormatDescriptionRef activeFormat;
@@ -74,14 +83,18 @@ static void Decoded(void *context, void *frameContext, OSStatus status, VTDecode
         Error(buffer, length, @"No hardware VideoToolbox decoder supports this video");
         return NO;
     }
-    CFTypeRef transfer = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_TransferFunction);
-    if (transfer && (CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) ||
-                     CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG))) {
-        Error(buffer, length, @"The iOS hardware preview currently accepts SDR video");
+    int32_t hdr = HdrTransfer(format);
+    if (info.width && hdr != info.hdr_transfer) {
+        Error(buffer, length, @"Video transfer function changed during decoding");
         return NO;
     }
+    CFTypeRef fullRange = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo);
+    OSType target = !hdr ? kCVPixelFormatType_32BGRA :
+        fullRange && CFEqual(fullRange, kCFBooleanTrue)
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
     NSDictionary *specification = @{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES};
-    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)};
+    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(target)};
     VTDecompressionOutputCallbackRecord callback = { .decompressionOutputCallback = Decoded };
     OSStatus status = VTDecompressionSessionCreate(kCFAllocatorDefault, format,
         (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, &callback, &session);
@@ -131,18 +144,41 @@ void *oq_ios_video_open(const char *path, VideoInfo *info, char *buffer, size_t 
                 Error(buffer, length, @"The video must have a supported extent and known timestamps");
                 return NULL;
             }
+            video->info = (VideoInfo){ dimensions.width, dimensions.height, TimeToNanoseconds(range.duration), HdrTransfer(format) };
             BOOL configured = [video configure:format error:buffer size:length];
             CFRelease(format);
             if (!configured) return NULL;
             video->origin = earliest.presentationTimeStamp;
             video->generator = [[AVSampleBufferGenerator alloc] initWithAsset:asset timebase:NULL];
-            video->info = (VideoInfo){ dimensions.width, dimensions.height, TimeToNanoseconds(range.duration) };
             *info = video->info;
             return (__bridge_retained void *)video;
         }
         Error(buffer, length, @"Verified hardware decoding requires iOS 17");
         return NULL;
     }
+}
+
+static bool copy10Bit(CVPixelBufferRef image, uint8_t *rgba, size_t width, size_t height) {
+    OSType format = CVPixelBufferGetPixelFormatType(image);
+    bool full = format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+    if (!full && format != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) return false;
+    if (CVPixelBufferGetPlaneCount(image) != 2) return false;
+    const uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(image, 0);
+    const uint8_t *chroma = CVPixelBufferGetBaseAddressOfPlane(image, 1);
+    size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
+    size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
+    if (!luma || !chroma || yStride < width * 2 || uvStride < ((width + 1) / 2) * 4) return false;
+    for (size_t y = 0; y < height; y++) {
+        const uint16_t *ys = (const uint16_t *)(luma + y * yStride);
+        const uint16_t *uv = (const uint16_t *)(chroma + (y / 2) * uvStride);
+        for (size_t x = 0; x < width; x++, rgba += 4) {
+            size_t pair = (x / 2) * 2;
+            uint32_t packed = (ys[x] >> 6) | ((uint32_t)(uv[pair] >> 6) << 10) |
+                ((uint32_t)(uv[pair + 1] >> 6) << 20) | (full ? 1u << 30 : 0);
+            rgba[0] = packed; rgba[1] = packed >> 8; rgba[2] = packed >> 16; rgba[3] = packed >> 24;
+        }
+    }
+    return true;
 }
 
 bool oq_ios_video_frame(void *handle, int64_t target_ns, uint8_t *rgba, size_t capacity,
@@ -227,15 +263,28 @@ bool oq_ios_video_frame(void *handle, int64_t target_ns, uint8_t *rgba, size_t c
             }
             CVPixelBufferRef pixel = video->cached;
             size_t width = CVPixelBufferGetWidth(pixel), height = CVPixelBufferGetHeight(pixel);
+            if (!rgba && width == video->info.width && height == video->info.height) {
+                *pts_ns = TimeToNanoseconds(CMTimeSubtract(target.presentationTimeStamp, video->origin));
+                return true;
+            }
             if (width != video->info.width || height != video->info.height ||
-                CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_32BGRA ||
                 capacity < width * height * 4 || CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
                 Error(buffer, length, @"Unexpected hardware video output format");
                 return false;
             }
+            if (video->info.hdr_transfer) {
+                bool copied = copy10Bit(pixel, rgba, width, height);
+                CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
+                if (!copied) {
+                    Error(buffer, length, @"VideoToolbox did not return 10-bit YCbCr");
+                    return false;
+                }
+                *pts_ns = TimeToNanoseconds(CMTimeSubtract(target.presentationTimeStamp, video->origin));
+                return true;
+            }
             const uint8_t *base = CVPixelBufferGetBaseAddress(pixel);
             size_t stride = CVPixelBufferGetBytesPerRow(pixel);
-            if (!base || stride < width * 4) {
+            if (CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_32BGRA || !base || stride < width * 4) {
                 CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
                 Error(buffer, length, @"Invalid hardware video buffer");
                 return false;
@@ -252,6 +301,28 @@ bool oq_ios_video_frame(void *handle, int64_t target_ns, uint8_t *rgba, size_t c
         }
         Error(buffer, length, @"Verified hardware decoding requires iOS 17");
         return false;
+    }
+}
+
+int32_t oq_ios_video_next_frame(void *handle, uint8_t *rgba, size_t capacity,
+                               int64_t *pts_ns, char *error, size_t size) {
+    @autoreleasepool {
+        OQHardwareVideo *video = (__bridge OQHardwareVideo *)handle;
+        if (@available(iOS 17.0, *)) {
+            if (!video->iterator) {
+                video->iterator = [video->track makeSampleCursorWithPresentationTimeStamp:video->origin];
+                if (!video->iterator) {
+                    Error(error, size, @"Video frame is not seekable");
+                    return -1;
+                }
+            } else if ([video->iterator stepInPresentationOrderByCount:1] == 0) {
+                return 0;
+            }
+            int64_t target = TimeToNanoseconds(CMTimeSubtract(video->iterator.presentationTimeStamp, video->origin));
+            return oq_ios_video_frame(handle, target, rgba, capacity, pts_ns, error, size) ? 1 : -1;
+        }
+        Error(error, size, @"Verified hardware decoding requires iOS 17");
+        return -1;
     }
 }
 

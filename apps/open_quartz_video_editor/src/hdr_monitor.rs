@@ -20,15 +20,16 @@ use winit::{
     window::{Window, WindowId},
 };
 
-#[cfg(not(target_os = "android"))]
 const SDR_FALLBACK: &str = "HDR monitor · SDR fallback";
-#[cfg(not(target_os = "android"))]
 const NATIVE_HDR: &str = "HDR monitor · native HDR";
-#[cfg(not(target_os = "android"))]
 const WAITING: &str = "HDR monitor waiting for managed sequence frame";
 const CLOSED: &str = "HDR monitor closed";
 #[cfg(not(target_os = "android"))]
 const OPENING: &str = "Opening HDR monitor";
+
+#[cfg(target_os = "android")]
+#[path = "hdr_monitor_android.rs"]
+mod android;
 
 #[derive(Clone)]
 pub struct Monitor(Arc<Mutex<State>>);
@@ -37,15 +38,15 @@ struct State {
     gpu: Option<Gpu>,
     #[cfg(not(target_os = "android"))]
     monitor: Option<NativeWindow>,
+    #[cfg(target_os = "android")]
+    monitor: Option<android::Review>,
     sdr: Option<Blit>,
     status: &'static str,
 }
 
 #[derive(Clone)]
 struct Gpu {
-    #[cfg(not(target_os = "android"))]
     instance: wgpu::Instance,
-    #[cfg(not(target_os = "android"))]
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -81,17 +82,13 @@ impl Monitor {
         use slint::wgpu_30::WGPUConfiguration;
         let gpu = match configuration {
             WGPUConfiguration::Manual {
-                #[cfg(not(target_os = "android"))]
                 instance,
-                #[cfg(not(target_os = "android"))]
                 adapter,
                 device,
                 queue,
                 ..
             } => Some(Gpu {
-                #[cfg(not(target_os = "android"))]
                 instance: instance.clone(),
-                #[cfg(not(target_os = "android"))]
                 adapter: adapter.clone(),
                 device: device.clone(),
                 queue: queue.clone(),
@@ -100,7 +97,6 @@ impl Monitor {
         };
         Self(Arc::new(Mutex::new(State {
             gpu,
-            #[cfg(not(target_os = "android"))]
             monitor: None,
             sdr: None,
             status: CLOSED,
@@ -111,7 +107,6 @@ impl Monitor {
     pub fn disabled() -> Self {
         Self(Arc::new(Mutex::new(State {
             gpu: None,
-            #[cfg(not(target_os = "android"))]
             monitor: None,
             sdr: None,
             status: CLOSED,
@@ -120,10 +115,7 @@ impl Monitor {
 
     pub fn status(&self) -> (&'static str, bool) {
         let state = self.0.lock().unwrap();
-        #[cfg(not(target_os = "android"))]
         let open = state.monitor.is_some();
-        #[cfg(target_os = "android")]
-        let open = false;
         (state.status, open)
     }
 
@@ -161,19 +153,44 @@ impl Monitor {
 
     #[cfg(target_os = "android")]
     pub fn toggle(&self) {
-        self.0.lock().unwrap().status = "HDR monitor unavailable";
+        let mut state = self.0.lock().unwrap();
+        if state.monitor.take().is_some() {
+            let _ = android::set_visible(false);
+            state.status = CLOSED;
+        } else if state.gpu.is_some() && android::set_visible(true).is_ok() {
+            state.monitor = Some(android::Review::new());
+            state.status = WAITING;
+        } else {
+            state.status = "HDR monitor unavailable";
+        }
     }
 
     pub fn close(&self) {
         let mut state = self.0.lock().unwrap();
-        #[cfg(not(target_os = "android"))]
-        {
-            state.monitor = None;
+        if state.monitor.take().is_some() {
+            #[cfg(target_os = "android")]
+            let _ = android::set_visible(false);
         }
         state.status = CLOSED;
     }
 
     pub fn refresh_display(&self) {
+        #[cfg(target_os = "android")]
+        {
+            let mut state = self.0.lock().unwrap();
+            let State { gpu, monitor, status, .. } = &mut *state;
+            if let (Some(gpu), Some(review)) = (gpu.as_ref(), monitor.as_mut()) {
+                match review.tick(gpu) {
+                    Ok(current) => *status = current,
+                    Err(error) => {
+                        eprintln!("Android HDR monitor: {error}");
+                        *monitor = None;
+                        *status = "HDR monitor surface unavailable";
+                        let _ = android::set_visible(false);
+                    }
+                }
+            }
+        }
         #[cfg(not(target_os = "android"))]
         {
             let mut state = self.0.lock().unwrap();
@@ -195,7 +212,6 @@ impl Monitor {
         let mut state = self.0.lock().unwrap();
         let State {
             gpu,
-            #[cfg(not(target_os = "android"))]
             monitor,
             sdr,
             ..
@@ -206,6 +222,10 @@ impl Monitor {
         if let Some(monitor) = monitor {
             monitor.frame = scene_linear.then(|| frame.clone());
             monitor.window.request_redraw();
+        }
+        #[cfg(target_os = "android")]
+        if let Some(monitor) = monitor {
+            monitor.set_frame(scene_linear.then(|| frame.clone()));
         }
         if !scene_linear {
             return Ok(DisplayFrame {
@@ -468,7 +488,6 @@ fn windows_display_headroom(window: &Window, white: f32) -> Option<f32> {
     None
 }
 
-#[cfg(any(test, not(target_os = "android")))]
 fn display_parameters(extended: bool, headroom: Option<f32>, white: f32, srgb: bool) -> [f32; 4] {
     let headroom = headroom.filter(|value| extended && value.is_finite() && *value > 1.01);
     [

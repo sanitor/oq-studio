@@ -1,15 +1,15 @@
 mod animation_key;
 mod batch_media;
 mod controller;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 mod audio_mix;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 mod audio_delivery;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 mod audio_rate;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 mod audio_waveform;
-#[cfg(any(test, target_os = "macos", windows))]
+#[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 mod audio_output;
 mod delivery;
 mod document;
@@ -20,10 +20,12 @@ mod media;
 mod mobile_dialog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile_video;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod mobile_audio;
 mod preview;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 mod proxy;
-#[cfg(any(test, target_os = "macos", windows))]
+#[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 mod proxy_cache;
 mod title_raster;
 mod clip_pipeline;
@@ -122,6 +124,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    #[cfg(target_os = "android")]
+    {
+        let weak = window.as_weak();
+        let previous = std::cell::Cell::new(None);
+        window.on_review_fullscreen(move |active| {
+            if let Some(window) = weak.upgrade() {
+                let landscape = window.get_project_data_width() > window.get_project_data_height();
+                if let Err(error) = mobile_video::review_orientation(active, landscape, &previous) {
+                    eprintln!("Changing Studio review orientation failed: {error}");
+                }
+            }
+        });
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let weak = window.as_weak();
+        window.on_review_fullscreen(move |active| {
+            let Some(window) = weak.upgrade() else { return; };
+            let landscape = active && window.get_project_data_width() > window.get_project_data_height();
+            apply_ios_orientation(window.window(), landscape);
+        });
+    }
     window.set_window_controls_on_left(controls_on_left);
     window.set_mac_style_controls(cfg!(target_os = "macos"));
     #[cfg(not(target_os = "android"))]
@@ -178,6 +202,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         drop(platform);
     }
     result.map_err(Into::into)
+}
+
+#[cfg(target_os = "ios")]
+fn apply_ios_orientation(window: &slint::Window, landscape: bool) {
+    use slint::winit_030::{
+        winit::{
+            platform::ios::{ValidOrientations, WindowExtIOS},
+            raw_window_handle::{HasWindowHandle, RawWindowHandle},
+        },
+        WinitWindowAccessor,
+    };
+    extern "C" {
+        fn oq_ios_supports_review_orientation(view: *mut std::ffi::c_void, landscape: bool) -> bool;
+        fn oq_ios_request_review_orientation(view: *mut std::ffi::c_void, landscape: bool);
+    }
+    let _ = window.with_winit_window(|native| {
+        if let Ok(handle) = native.window_handle() {
+            if let RawWindowHandle::UiKit(handle) = handle.as_raw() {
+                // The borrowed winit window keeps its UIKit view alive through the native request.
+                let view = handle.ui_view.as_ptr();
+                if unsafe { oq_ios_supports_review_orientation(view, landscape) } {
+                    let valid = if landscape { ValidOrientations::Landscape } else { ValidOrientations::Portrait };
+                    native.set_valid_orientations(valid);
+                    unsafe { oq_ios_request_review_orientation(view, landscape) };
+                }
+            }
+        }
+    });
 }
 
 #[cfg(all(target_os = "ios", feature = "ui-automation"))]

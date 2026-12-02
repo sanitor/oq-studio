@@ -18,6 +18,25 @@ pub enum ExportColor {
     Hlg,
 }
 
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
+pub(crate) fn validate_hdr_range(project: &ProjectData, frames: &Range<u64>) -> Result<(), String> {
+    use crate::clip_pipeline::{BranchComposite, ClipPipeline, OUTPUT_ID, SOURCE_ID};
+    for input in project.tracks.iter().filter(|track| track.visible).flat_map(|track| &track.clips) {
+        if input.timeline_start >= frames.end || input.timeline_end()? <= frames.start { continue; }
+        if project.assets.iter().find(|asset| asset.id == input.asset_id).is_some_and(|asset| asset.sequence_source().is_some()) {
+            return Err("Nested sequences are not available in HDR export".into());
+        }
+        if input.pipeline.effective()?.graph().nodes.iter().any(|node| node.id != SOURCE_ID && node.id != OUTPUT_ID
+            && node.node_type != open_quartz::project::NodeType::ColorCorrector
+            && BranchComposite::from_node(node).is_none()
+            && !ClipPipeline::is_lut(node))
+        {
+            return Err("HDR export supports Color Corrector and built-in clip composition. Remove legacy shader effects from the export range.".into());
+        }
+    }
+    Ok(())
+}
+
 impl ExportColor {
     pub fn from_index(index: i32) -> Self {
         match index {

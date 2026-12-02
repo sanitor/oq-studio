@@ -1,5 +1,8 @@
 use crate::{audio_rate::RateReader, document::ProjectData};
+#[cfg(any(target_os = "macos", windows))]
 use oq_media::{MediaError, StereoSample, MAX_AUDIO_BLOCK};
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use crate::mobile_audio::{MediaError, StereoSample, MAX_AUDIO_BLOCK};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::PathBuf;

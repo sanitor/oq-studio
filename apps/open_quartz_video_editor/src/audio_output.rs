@@ -1,28 +1,33 @@
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 use crate::audio_mix::AudioMix;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 use crate::document::ProjectData;
 use crate::document::SAMPLE_RATE;
 #[cfg(any(target_os = "macos", windows))]
 use oq_media::StereoSample;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "ios")]
+use crate::mobile_audio::StereoSample;
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 use std::sync::{Arc, Mutex};
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 use std::thread::{self, JoinHandle};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[path = "audio_output_macos.rs"]
+mod platform;
+#[cfg(target_os = "android")]
+#[path = "audio_output_android.rs"]
 mod platform;
 #[cfg(windows)]
 #[path = "audio_output_windows.rs"]
 mod platform;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 const BLOCK: usize = 1024;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios"))]
 const BYTES: usize = std::mem::size_of::<StereoSample>();
 
 #[derive(Debug, Default)]
@@ -30,11 +35,11 @@ pub struct AudioClock {
     video_ready: AtomicBool,
     finished: AtomicBool,
     played: AtomicU64,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     peak: AtomicU32,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     clipping: AtomicBool,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     track_peaks: Vec<AtomicU32>,
 }
 impl AudioClock {
@@ -51,15 +56,15 @@ impl AudioClock {
         u64::try_from(u128::from(samples) * 1_000_000_000 / u128::from(SAMPLE_RATE))
             .unwrap_or(u64::MAX)
     }
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     pub fn peak(&self) -> f32 {
         f32::from_bits(self.peak.load(Ordering::Relaxed))
     }
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     pub fn clipping(&self) -> bool {
         self.clipping.load(Ordering::Relaxed)
     }
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     pub fn track_peaks(&self) -> impl Iterator<Item = f32> + '_ {
         self.track_peaks
             .iter()
@@ -68,7 +73,7 @@ impl AudioClock {
     pub fn finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
     }
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     fn update_meters(&self, mix: &AudioMix) {
         self.peak
             .store(mix.output_peak.min(1.0).to_bits(), Ordering::Relaxed);
@@ -81,7 +86,7 @@ impl AudioClock {
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 pub struct AudioPlayback {
     pub clock: Arc<AudioClock>,
     cancel: Arc<AtomicBool>,
@@ -89,7 +94,7 @@ pub struct AudioPlayback {
     worker: Option<JoinHandle<()>>,
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 impl AudioPlayback {
     pub fn start(project: &ProjectData, start_frame: u64) -> Result<Option<Self>, String> {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -134,7 +139,7 @@ impl AudioPlayback {
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 impl Drop for AudioPlayback {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);

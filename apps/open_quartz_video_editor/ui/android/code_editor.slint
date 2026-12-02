@@ -1,5 +1,7 @@
-// Android hides the shader source editor. These declarations let the shared
-// inspector compile without pulling in the code editor or its clipboard backend.
+import { TextEdit } from "std-widgets.slint";
+
+// The Android developer build uses a plain multiline input for shader source.
+// The production Android inspector keeps this control hidden.
 export global CodeEditorBridge {}
 
 export component CodeEditor inherits Rectangle {
@@ -9,4 +11,13 @@ export component CodeEditor inherits Rectangle {
     in property <string> label;
     in property <bool> enabled;
     callback edited(string);
+
+    TextEdit {
+        width: parent.width;
+        height: parent.height;
+        accessible-label: root.label;
+        enabled: root.enabled;
+        text <=> root.text;
+        edited => { root.edited(self.text); }
+    }
 }

@@ -21,6 +21,7 @@ pub(crate) fn pick_file(
         "open" => ("Open project", &["json"]),
         "import-otio" => ("Open timeline", &["otio"]),
         "srt" => ("Import subtitles", &["srt"]),
+        "whisper-model" => ("Choose a Whisper model", &["bin"]),
         "lut" => ("Import LUT", &["cube"]),
         "relink" => ("Relink original", &[]),
         "copy-out" => ("Choose a file to export", &[]),

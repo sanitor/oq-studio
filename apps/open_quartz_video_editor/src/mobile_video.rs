@@ -1,13 +1,25 @@
-use crate::document::MediaAsset;
+use crate::document::{HdrTransfer, MediaAsset, Rational};
 use open_quartz::execution::FramePipeline;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy)]
 pub(crate) struct VideoInfo {
     pub width: u32,
     pub height: u32,
     pub duration_ns: i64,
+    pub hdr_transfer: Option<HdrTransfer>,
+}
+
+impl VideoInfo {
+    fn hdr_from_code(code: i32) -> Option<HdrTransfer> {
+        match code {
+            1 => Some(HdrTransfer::Pq),
+            2 => Some(HdrTransfer::Hlg),
+            _ => None,
+        }
+    }
 }
 
 struct VideoFrame {
@@ -24,11 +36,114 @@ mod platform;
 
 #[cfg(all(target_os = "android", feature = "android-app"))]
 pub(crate) use platform::initialize_android;
+pub(crate) use platform::Encoder;
+#[cfg(target_os = "android")]
+pub(crate) use platform::{load_class, review_orientation, with_jni};
+#[cfg(all(target_os = "android", feature = "android-app", feature = "ui-automation"))]
+pub(crate) use platform::apply_android_test_orientation;
 
 pub(crate) fn probe(path: &Path) -> Result<VideoInfo, String> {
     let mut session = platform::Decoder::open(path)?;
     session.frame_at(0)?;
     Ok(session.info)
+}
+
+pub(crate) fn transcode_proxy(
+    asset: &MediaAsset,
+    path: &Path,
+    (width, height): (u32, u32),
+    byte_limit: u64,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut decoder = platform::Decoder::open(Path::new(&asset.path))?;
+    let info = decoder.info;
+    let rate = asset.fps.unwrap_or(Rational::new(30, 1)?);
+    let mut writer = Encoder::open(path, width, height, rate, 1_400_000)?;
+    let mut last = None;
+    let mut count = 0;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Proxy cancelled".into());
+        }
+        let Some(frame) = decoder.next_frame(true)? else { break; };
+        let timestamp = u64::try_from(frame.pts_ns).map_err(|_| "Negative proxy frame timestamp")?;
+        if last.is_some_and(|previous| timestamp <= previous) || last.is_none() && timestamp != 0 {
+            return Err("Original media has unordered presentation timestamps".into());
+        }
+        let mut rgba = if (width, height) == (info.width, info.height) {
+            frame.rgba
+        } else {
+            resize_rgba(&frame.rgba, (info.width, info.height), (width, height))?
+        };
+        writer.frame_time(&mut rgba, timestamp)?;
+        last = Some(timestamp);
+        count += 1;
+        if count % 32 == 0 && path.metadata().is_ok_and(|file| file.len() > byte_limit) {
+            return Err("Proxy exceeds the maximum cache size".into());
+        }
+    }
+    let last = last.ok_or("Video has no presentation frames")?;
+    let duration = u64::try_from(info.duration_ns).map_err(|_| "Invalid proxy source duration")?;
+    if duration <= last {
+        return Err("Original media has no final frame duration".into());
+    }
+    writer.finish_time(duration)
+}
+
+fn resize_rgba(input: &[u8], (in_w, in_h): (u32, u32), (out_w, out_h): (u32, u32)) -> Result<Vec<u8>, String> {
+    if input.len() != in_w as usize * in_h as usize * 4 {
+        return Err("Invalid decoded proxy frame extent".into());
+    }
+    let coordinate = |index: u32, input: u32, output: u32| {
+        let center = ((2 * index + 1) * input * 128 / output).saturating_sub(128).min((input - 1) * 256);
+        let first = center / 256;
+        (first as usize, (first + 1).min(input - 1) as usize, center % 256)
+    };
+    let mix = |left: u32, right: u32, fraction: u32| (left * (256 - fraction) + right * fraction + 128) / 256;
+    let xs: Vec<_> = (0..out_w).map(|x| coordinate(x, in_w, out_w)).collect();
+    let stride = in_w as usize * 4;
+    let mut output = vec![0; out_w as usize * out_h as usize * 4];
+    for (y, row) in output.chunks_exact_mut(out_w as usize * 4).enumerate() {
+        let (y0, y1, fy) = coordinate(y as u32, in_h, out_h);
+        let top = &input[y0 * stride..][..stride];
+        let bottom = &input[y1 * stride..][..stride];
+        for (&(x0, x1, fx), pixel) in xs.iter().zip(row.chunks_exact_mut(4)) {
+            for channel in 0..4 {
+                let (from, to) = (x0 * 4 + channel, x1 * 4 + channel);
+                let a = mix(u32::from(top[from]), u32::from(top[to]), fx);
+                let b = mix(u32::from(bottom[from]), u32::from(bottom[to]), fx);
+                pixel[channel] = mix(a, b, fy) as u8;
+            }
+        }
+    }
+    Ok(output)
+}
+
+pub(crate) fn verify_proxy(path: &Path, proxy: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    // Android's MP4 video timescale may round a microsecond timestamp to the
+    // nearest 90 kHz tick. Verify every timestamp within that quantization.
+    const TIMESTAMP_TOLERANCE_NS: u64 = 20_000;
+    let mut source = platform::Decoder::open(path)?;
+    let mut derived = platform::Decoder::open(proxy)?;
+    if source.info.duration_ns.abs_diff(derived.info.duration_ns) > TIMESTAMP_TOLERANCE_NS {
+        return Err(format!(
+            "Proxy has different end coverage · original {} ns · proxy {} ns",
+            source.info.duration_ns, derived.info.duration_ns
+        ));
+    }
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Proxy cancelled".into());
+        }
+        match (source.next_frame(false)?, derived.next_frame(false)?) {
+            (None, None) => return Ok(()),
+            (Some(a), Some(b)) if a.pts_ns.abs_diff(b.pts_ns) <= TIMESTAMP_TOLERANCE_NS => {}
+            (Some(a), Some(b)) => return Err(format!(
+                "Proxy presentation timestamps differ · original {} ns · proxy {} ns", a.pts_ns, b.pts_ns
+            )),
+            _ => return Err("Proxy frame count differs from the original".into()),
+        }
+    }
 }
 
 struct Source {
@@ -59,6 +174,9 @@ impl PreviewSources {
                 source.path == asset.path && source.fingerprint == asset.fingerprint
             }) {
                 let decoder = platform::Decoder::open(Path::new(&asset.path))?;
+                if decoder.info.hdr_transfer != asset.hdr_transfer {
+                    return Err(format!("{} color transfer changed since import", asset.name));
+                }
                 if (decoder.info.width, decoder.info.height) != (asset.width, asset.height) {
                     return Err(format!(
                         "{} video dimensions changed since import",

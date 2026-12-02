@@ -1,5 +1,8 @@
 use crate::document::normal_speed;
+#[cfg(any(target_os = "macos", windows))]
 use oq_media::{AudioReader, MediaError, StereoSample, MAX_AUDIO_BLOCK};
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use crate::mobile_audio::{AudioReader, MediaError, StereoSample, MAX_AUDIO_BLOCK};
 use std::path::Path;
 use std::sync::{atomic::AtomicBool, Arc};
 

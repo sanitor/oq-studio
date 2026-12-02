@@ -46,7 +46,7 @@ function androidToolchain() {
   const clang = join(bin, 'aarch64-linux-android26-clang');
   const studioJava = '/Applications/Android Studio.app/Contents/jbr/Contents/Home';
   return {
-    adb: join(sdk, 'platform-tools/adb'),
+    adb: process.env.VIDEO_EDITOR_ADB || join(sdk, 'platform-tools/adb'),
     env: {
       ...(existsSync(studioJava) ? { JAVA_HOME: studioJava } : {}),
       ...process.env,
@@ -126,7 +126,8 @@ function runAndroid(binary, adb) {
 
 const android = platform === 'android' ? androidToolchain() : undefined;
 const target = android ? 'aarch64-linux-android' : 'aarch64-apple-ios-sim';
-const result = android ? runAndroid(buildHarness(target, android.env), android.adb) : runIos(buildHarness(target, process.env));
+const iosBuild = { WHISPER_DONT_GENERATE_BINDINGS: '1', IPHONEOS_DEPLOYMENT_TARGET: '17.0', ...process.env };
+const result = android ? runAndroid(buildHarness(target, android.env), android.adb) : runIos(buildHarness(target, iosBuild));
 writeFileSync(join(output, 'unit.log'), result.stdout + result.stderr);
 const desktopLog = process.env.VIDEO_EDITOR_DESKTOP_UNIT_LOG;
 let missingTests = [];

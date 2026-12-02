@@ -112,6 +112,23 @@ pub fn probe(path: &Path) -> Result<MediaAsset, String> {
     }
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
+        let tracks = crate::mobile_audio::probe(&canonical)?;
+        if !tracks.video {
+            let audio = tracks.audio.ok_or("Media file has no supported AAC or PCM stream")?;
+            if audio.duration_pts.is_none() {
+                return Err("Audio-only files require a known duration".into());
+            }
+            return Ok(MediaAsset {
+                id: new_id("asset", 0),
+                name: canonical.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                path: canonical.to_string_lossy().into_owned(),
+                fingerprint: fingerprint(&canonical)?,
+                size_bytes: metadata.len(), still: false, width: 0, height: 0,
+                duration_pts: audio.duration_pts, start_pts: Some(audio.start_pts),
+                time_base: audio.time_base, fps: None, camera_log: None, hdr_transfer: None,
+                has_audio: true, audio: Some(audio), online: true,
+            });
+        }
         let video = crate::mobile_video::probe(&canonical)?;
         Ok(MediaAsset {
             id: new_id("asset", 0),
@@ -127,9 +144,9 @@ pub fn probe(path: &Path) -> Result<MediaAsset, String> {
             time_base: Rational::new(1, 1_000_000_000)?,
             fps: None,
             camera_log: None,
-            hdr_transfer: None,
-            has_audio: false,
-            audio: None,
+            hdr_transfer: video.hdr_transfer,
+            has_audio: tracks.audio.is_some(),
+            audio: tracks.audio,
             online: true,
         })
     }

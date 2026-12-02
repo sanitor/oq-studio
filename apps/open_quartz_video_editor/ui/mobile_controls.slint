@@ -49,7 +49,7 @@ export component MobileSheet inherits Rectangle {
 export component MobileCommands inherits MobileSheet {
     in property <[MobileCommand]> entries;
     callback chosen(string);
-    ScrollView {
+    commands_scroll := ScrollView {
         vertical-stretch: 1;
         horizontal-scrollbar-policy: always-off;
         VerticalLayout {

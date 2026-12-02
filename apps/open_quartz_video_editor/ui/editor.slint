@@ -82,10 +82,12 @@ component AssetCard inherits Rectangle {
     callback clicked();
     callback add_clicked(string);
     callback dropped(string, length, length);
+    callback dragging(bool);
     height: 76px; background: root.asset.selected ? #352b46 : #202427; border-radius: 6px;
     accessible-role: button;
     accessible-label: root.asset.name;
     accessible-description: root.asset.details + (root.asset.online ? "; online" : "; offline");
+    accessible-action-default => { root.clicked(); }
     Rectangle {
         x: 7px; y: 8px; width: 88px; height: 60px; background: #101214; border-radius: 4px; clip: true;
         if root.asset.has_thumbnail: Image { width: parent.width; height: parent.height; source: root.asset.thumbnail; image-fit: cover; }
@@ -105,8 +107,14 @@ component AssetCard inherits Rectangle {
         private property <length> start_x;
         private property <length> start_y;
         private property <bool> armed;
+        function moved_from_start() -> bool {
+            return abs(self.mouse-x - self.start_x) > 5px || abs(self.mouse-y - self.start_y) > 5px;
+        }
         pointer-event(event) => {
-            if event.kind == PointerEventKind.cancel { self.armed = false; }
+            if event.kind == PointerEventKind.cancel {
+                self.armed = false;
+                root.dragging(false);
+            }
             if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
                 self.start_x = self.mouse-x;
                 self.start_y = self.mouse-y;
@@ -114,11 +122,13 @@ component AssetCard inherits Rectangle {
             }
             if event.button == PointerEventButton.left && event.kind == PointerEventKind.up && self.armed {
                 self.armed = false;
-                if abs(self.mouse-x - self.start_x) > 5px || abs(self.mouse-y - self.start_y) > 5px {
+                root.dragging(false);
+                if self.moved_from_start() {
                     root.dropped(root.asset.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                 } else { root.clicked(); }
             }
         }
+        moved => { if self.armed && self.moved_from_start() { root.dragging(true); } }
     }
     ToolButton {
         x: parent.width - 31px; y: (parent.height - self.height) / 2;
@@ -414,11 +424,24 @@ component TimingField inherits VerticalLayout {
     in property <string> label;
     in property <string> value;
     in property <bool> enabled: true;
+    in property <bool> touch_apply: false;
     callback committed(string);
     spacing: 4px;
     Text { text: root.label; color: #939ba2; font-size: 12px; }
     changed value => { field.text = root.value; }
-    field := LineEdit { accessible-label: root.label; enabled: root.enabled; text: root.value; placeholder-text: "Enter value"; accepted(value) => { root.committed(value); } }
+    HorizontalLayout {
+        spacing: 4px;
+        field := LineEdit {
+            accessible-label: root.label; enabled: root.enabled; text: root.value;
+            horizontal-stretch: 1; placeholder-text: "Enter value";
+            accepted(value) => { root.committed(value); }
+        }
+        if root.touch_apply: MobileButton {
+            label: "Apply " + root.label; symbol: ActionSymbol.check;
+            active: root.enabled && field.text != root.value;
+            clicked => { root.committed(field.text); }
+        }
+    }
 }
 
 component TrackButton inherits ToolButton {
@@ -450,6 +473,7 @@ export component EditorWindow inherits Window {
         root.discard_answer(discard);
     }
     private property <bool> mobile_review;
+    private property <bool> mobile_asset_dragging;
     private property <bool> mobile_review_controls: true;
     private property <length> mobile_review_width;
     private property <length> mobile_review_height;
@@ -461,11 +485,12 @@ export component EditorWindow inherits Window {
     private property <string> mobile_pane;
     private property <string> mobile_track_id;
     private property <bool> mobile_multi_select;
+    private property <bool> mobile_keyframe_multi_select;
     private property <bool> mobile_inspector_expanded;
     private property <string> mobile_inspector_tab: "time";
     private property <length> lane_height: root.mobile_ui ? 48px : 84px;
     private property <length> mobile_panel_budget: root.mobile_pane == "media" || root.mobile_pane == "catalog" ? 320px : 176px;
-    private property <length> motion_panel_height: 104px
+    private property <length> motion_panel_height: (root.mobile_ui ? 152px : 104px)
         + (root.motion_has_curve && root.motion_curve_index == 3 ? 65px : 0px)
         + (root.motion_effect_visible ? 36px : 0px);
     private property <length> mobile_preview_height: min(
@@ -582,6 +607,7 @@ export component EditorWindow inherits Window {
     in property <bool> can_redo: false;
     in property <bool> camera_log_available;
     in-out property <int> camera_log_index;
+    private property <[string]> camera_log_options: ["Auto (metadata)", "Sony S-Log3 / S-Gamut3.Cine", "Sony S-Log3 / S-Gamut3", "Sony S-Log2 / S-Gamut"];
     callback camera_log_changed(int);
     in property <bool> has_selected_asset;
     in property <string> selected_asset_name: "No media selected";
@@ -1651,6 +1677,7 @@ export component EditorWindow inherits Window {
                                 TouchArea {
                                     accessible-role: button; accessible-label: "Go to " + marker.name;
                                     accessible-description: "Timeline marker at frame " + marker.frame;
+                                    accessible-action-default => { editor_focus.focus(); root.seek_frame(marker.frame); }
                                     clicked => { editor_focus.focus(); root.seek_frame(marker.frame); }
                                 }
                             }
@@ -1681,8 +1708,11 @@ export component EditorWindow inherits Window {
                                         symbol: ActionSymbol.grip;
                                         stroke: track.locked ? root.secondary : Theme.accent-text;
                                     }
-                                if !root.mobile_ui: grip := TouchArea {
-                                    x: 2px; y: 7px; width: 22px; height: 26px;
+                                grip := TouchArea {
+                                    x: root.mobile_ui ? 0px : 2px;
+                                    y: root.mobile_ui ? 0px : 7px;
+                                    width: root.mobile_ui ? parent.width : 22px;
+                                    height: root.mobile_ui ? parent.height : 26px;
                                     enabled: !track.locked; mouse-cursor: grab;
                                     accessible-role: button; accessible-label: "Reorder " + track.name;
                                     private property <bool> armed: false;
@@ -1705,7 +1735,11 @@ export component EditorWindow inherits Window {
                                             let y = self.absolute-position.y + self.mouse-y;
                                             let to = self.target(y);
                                             root.reorder_marker = -1;
-                                            if abs(y - self.start_y) <= 5px { root.timeline_capture(""); root.track_action(track.id, "select", ""); }
+                                            if abs(y - self.start_y) <= 5px {
+                                                root.timeline_capture("");
+                                                root.track_action(track.id, "select", "");
+                                                if root.mobile_ui { root.mobile_track_id = track.id; root.mobile_pane = "video-track"; }
+                                            }
                                             else if to != index && to != index + 1 {
                                                 let last = to == root.tracks.length;
                                                 root.reorder_track(track.id, root.tracks[last ? to - 1 : to].id, last);
@@ -1891,6 +1925,21 @@ export component EditorWindow inherits Window {
                     }
                     if root.motion_open: VerticalLayout {
                         height: root.motion_panel_height; spacing: 4px; padding: 6px;
+                        if root.mobile_ui: HorizontalLayout {
+                            MobileButton {
+                                label: "Select multiple keyframes"; visible-label: "Multi-select";
+                                show-label: true; selected: root.mobile_keyframe_multi_select;
+                                clicked => { root.mobile_keyframe_multi_select = !root.mobile_keyframe_multi_select; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            MobileButton {
+                                label: "Hide keyframes"; visible-label: "Close"; show-label: true;
+                                clicked => {
+                                    root.mobile_keyframe_multi_select = false;
+                                    root.motion_action("toggle", 0, 0, false);
+                                }
+                            }
+                        }
                         HorizontalLayout {
                             spacing: 5px;
                             ComboBox {
@@ -2014,7 +2063,7 @@ export component EditorWindow inherits Window {
                                     finished(delta, x, y) => {
                                         parent.offset = 0;
                                         if delta != 0 && root.motion_writable { root.motion_action("move", key.index, delta, false); }
-                                        else { root.motion_action("select", key.index, 0, self.additive); }
+                                        else { root.motion_action("select", key.index, 0, self.additive || root.mobile_keyframe_multi_select); }
                                     }
                                     cancelled => { parent.offset = 0; }
                                 }
@@ -2034,6 +2083,7 @@ export component EditorWindow inherits Window {
             }
                 Rectangle {
                     visible: !root.mobile_ui || root.mobile_pane == "media" || root.mobile_pane == "catalog";
+                    opacity: root.mobile_asset_dragging ? 0.10 : 1;
                     x: 0px;
                     width: root.mobile_ui ? parent.width : 250px;
                     y: root.mobile_ui ? parent.height - self.height : 0px;
@@ -2056,7 +2106,7 @@ export component EditorWindow inherits Window {
                             height: 48px; spacing: 4px;
                             MobileButton { label: "Media actions"; show-label: true; clicked => { root.mobile_pane = "media-actions"; } }
                             MobileButton { label: "Add selected media"; visible-label: "Add"; show-label: true; active: root.has_selected_asset; clicked => { root.add_to_timeline(); root.mobile_workspace("edit"); } }
-                            MobileButton { label: "Close media"; visible-label: "Close"; show-label: true; clicked => { root.mobile_workspace("edit"); } }
+                            MobileButton { label: "Close media"; visible-label: "Close"; show-label: true; clicked => { root.close_mobile_pane(); } }
                         }
                         if root.mobile_ui && root.library_tab == "nodes": MobileButton {
                             label: "Close node catalog"; show-label: true;
@@ -2100,6 +2150,7 @@ export component EditorWindow inherits Window {
                                     padding: 10px; spacing: 8px;
                                     if root.assets.length == 0: Rectangle { height: 160px; background: #151719; border-radius: 8px; VerticalLayout { alignment: LayoutAlignment.center; padding: 12px; spacing: 8px; Text { text: root.search_query == "" ? "Your media library" : "No matching media"; color: root.text; font-size: 12px; font-weight: 650; horizontal-alignment: center; } Text { text: root.search_query == "" ? "Import video, audio, PNG or JPEG" : "Try another search"; color: root.secondary; font-size: 11px; horizontal-alignment: center; } ToolButton { label: "Import media"; symbol: ActionSymbol.import-file; show-label: true; primary: true; clicked => { root.project_action("import"); } } } }
                                     for asset in root.assets: AssetCard { asset: asset; clicked => { editor_focus.focus(); root.asset_select(asset.id); } dropped(id, x, y) => { root.asset_drop(id, x, y); }
+                                    dragging(active) => { root.mobile_asset_dragging = root.mobile_ui && active; }
                                     add_clicked(id) => { editor_focus.focus(); root.add_asset_to_timeline(id); if root.mobile_ui { root.mobile_workspace("edit"); } } }
                                     Rectangle { vertical-stretch: 1; }
                                 }
@@ -2117,7 +2168,7 @@ export component EditorWindow inherits Window {
                                     }
                                     if root.camera_log_available: ComboBox {
                                         accessible-label: "Input color"; current-index <=> root.camera_log_index;
-                                        model: ["Auto (metadata)", "Sony S-Log3 / S-Gamut3.Cine", "Sony S-Log3 / S-Gamut3", "Sony S-Log2 / S-Gamut"];
+                                        model: root.camera_log_options;
                                         selected => { root.camera_log_changed(self.current-index); }
                                     }
                                 }
@@ -2226,15 +2277,15 @@ export component EditorWindow inherits Window {
                                 Text { text: root.audio_clip_name; color: root.text; wrap: word-wrap; }
                                 if root.audio_clip_speed != "100": Text { text: root.audio_clip_speed + "% speed"; color: root.secondary; font-size: 11px; }
                                 Text { text: "Audio timing uses 48 kHz samples. End is exclusive."; color: root.secondary; font-size: 11px; wrap: word-wrap; }
-                                TimingField { label: "Audio start"; value: root.audio_clip_start; enabled: !root.audio_clip_linked && !root.audio_clip_locked; committed(value) => { root.audio_clip_action(root.audio_clip_id, "start", value); } }
-                                TimingField { label: "Audio end"; value: root.audio_clip_end; enabled: !root.audio_clip_linked && !root.audio_clip_locked; committed(value) => { root.audio_clip_action(root.audio_clip_id, "end", value); } }
-                                TimingField { label: "Audio source in"; value: root.audio_clip_source; enabled: !root.audio_clip_linked && !root.audio_clip_locked; committed(value) => { root.audio_clip_action(root.audio_clip_id, "source", value); } }
-                                TimingField { label: "Audio clip gain (%)"; value: root.audio_clip_gain; enabled: !root.audio_clip_locked; committed(value) => { root.audio_clip_action(root.audio_clip_id, "gain", value); } }
-                                if !root.audio_clip_linked: TimingField { label: "Audio fade in (samples)"; value: root.audio_fade_in; enabled: !root.audio_clip_locked; committed(value) => { root.audio_clip_action(root.audio_clip_id, "fade-in", value); } }
-                                if !root.audio_clip_linked: TimingField { label: "Audio fade out (samples)"; value: root.audio_fade_out; enabled: !root.audio_clip_locked; committed(value) => { root.audio_clip_action(root.audio_clip_id, "fade-out", value); } }
+                                TimingField { touch_apply: root.mobile_ui; label: "Audio start"; value: root.audio_clip_start; enabled: !root.audio_clip_linked && !root.audio_clip_locked; committed(value) => { root.audio_clip_action(root.audio_clip_id, "start", value); } }
+                                TimingField { touch_apply: root.mobile_ui; label: "Audio end"; value: root.audio_clip_end; enabled: !root.audio_clip_linked && !root.audio_clip_locked; committed(value) => { root.audio_clip_action(root.audio_clip_id, "end", value); } }
+                                TimingField { touch_apply: root.mobile_ui; label: "Audio source in"; value: root.audio_clip_source; enabled: !root.audio_clip_linked && !root.audio_clip_locked; committed(value) => { root.audio_clip_action(root.audio_clip_id, "source", value); } }
+                                TimingField { touch_apply: root.mobile_ui; label: "Audio clip gain (%)"; value: root.audio_clip_gain; enabled: !root.audio_clip_locked; committed(value) => { root.audio_clip_action(root.audio_clip_id, "gain", value); } }
+                                if !root.audio_clip_linked: TimingField { touch_apply: root.mobile_ui; label: "Audio fade in (samples)"; value: root.audio_fade_in; enabled: !root.audio_clip_locked; committed(value) => { root.audio_clip_action(root.audio_clip_id, "fade-in", value); } }
+                                if !root.audio_clip_linked: TimingField { touch_apply: root.mobile_ui; label: "Audio fade out (samples)"; value: root.audio_fade_out; enabled: !root.audio_clip_locked; committed(value) => { root.audio_clip_action(root.audio_clip_id, "fade-out", value); } }
                                 if root.audio_clip_linked: ToolButton { label: "Unlink audio"; symbol: ActionSymbol.unlink; show-label: true; active: !root.audio_clip_locked; clicked => { root.audio_clip_action(root.audio_clip_id, "unlink", ""); } }
                                 if !root.audio_clip_linked: ToolButton { label: "Delete audio clip"; symbol: ActionSymbol.delete; show-label: true; active: !root.audio_clip_locked; clicked => { root.audio_clip_action(root.audio_clip_id, "delete", ""); } }
-                                TimingField {
+                                TimingField { touch_apply: root.mobile_ui;
                                     label: "Audio crossfade (samples)"; value: root.audio_crossfade_length;
                                     enabled: !root.audio_clip_locked;
                                     committed(value) => { root.audio_clip_action(root.audio_clip_id, "crossfade", value); }
@@ -2264,10 +2315,10 @@ export component EditorWindow inherits Window {
                                 if !root.mobile_ui || root.mobile_inspector_tab == "time": VerticalLayout {
                                     spacing: 12px;
                                     Text { text: root.selected_clip_uses_sequence_timing ? "Timeline values are frames. The end is exclusive." : "Timeline values are frames; source values are original stream ticks. End/out are exclusive."; color: root.secondary; font-size: 11px; wrap: word-wrap; }
-                                    TimingField { label: "Timeline start"; value: root.selected_clip_start; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("start", value); } }
-                                    TimingField { label: "Timeline end"; value: root.selected_clip_end; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("end", value); } }
-                                    if root.selected_clip_is_title && !root.selected_clip_is_subtitle: TimingField { label: "Title text"; value: root.selected_title_text; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("title-text", value); } }
-                                    if root.selected_clip_is_title && !root.selected_clip_is_subtitle: TimingField { label: "Title size (%)"; value: root.selected_title_size; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("title-size", value); } }
+                                    TimingField { touch_apply: root.mobile_ui; label: "Timeline start"; value: root.selected_clip_start; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("start", value); } }
+                                    TimingField { touch_apply: root.mobile_ui; label: "Timeline end"; value: root.selected_clip_end; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("end", value); } }
+                                    if root.selected_clip_is_title && !root.selected_clip_is_subtitle: TimingField { touch_apply: root.mobile_ui; label: "Title text"; value: root.selected_title_text; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("title-text", value); } }
+                                    if root.selected_clip_is_title && !root.selected_clip_is_subtitle: TimingField { touch_apply: root.mobile_ui; label: "Title size (%)"; value: root.selected_title_size; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("title-size", value); } }
                                     if root.selected_clip_is_subtitle: VerticalLayout {
                                         in property <string> cue_id: root.selected_clip_id;
                                         in property <string> cue_text: root.selected_title_text;
@@ -2287,11 +2338,11 @@ export component EditorWindow inherits Window {
                                             clicked => { root.clip_timing_changed("subtitle-text", subtitle_text.text); }
                                         }
                                     }
-                                    if !root.selected_clip_uses_sequence_timing: TimingField { label: "Source in"; value: root.selected_clip_source_in; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("source_in", value); } }
-                                    if !root.selected_clip_uses_sequence_timing: TimingField { label: "Source out"; value: root.selected_clip_source_out; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("source_out", value); } }
-                                    if root.selected_clip_id != "" && !root.selected_clip_uses_sequence_timing: TimingField { label: "Speed (%)"; value: root.selected_clip_speed; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("speed", value); } }
-                                    if root.can_roll_end: TimingField { label: "Roll cut (frame)"; value: root.selected_clip_end; committed(value) => { root.clip_timing_changed("roll", value); } }
-                                    if root.can_dissolve_end: TimingField { label: "Dissolve (frames)"; value: root.selected_dissolve_duration; committed(value) => { root.clip_timing_changed("dissolve", value); } }
+                                    if !root.selected_clip_uses_sequence_timing: TimingField { touch_apply: root.mobile_ui; label: "Source in"; value: root.selected_clip_source_in; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("source_in", value); } }
+                                    if !root.selected_clip_uses_sequence_timing: TimingField { touch_apply: root.mobile_ui; label: "Source out"; value: root.selected_clip_source_out; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("source_out", value); } }
+                                    if root.selected_clip_id != "" && !root.selected_clip_uses_sequence_timing: TimingField { touch_apply: root.mobile_ui; label: "Speed (%)"; value: root.selected_clip_speed; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("speed", value); } }
+                                    if root.can_roll_end: TimingField { touch_apply: root.mobile_ui; label: "Roll cut (frame)"; value: root.selected_clip_end; committed(value) => { root.clip_timing_changed("roll", value); } }
+                                    if root.can_dissolve_end: TimingField { touch_apply: root.mobile_ui; label: "Dissolve (frames)"; value: root.selected_dissolve_duration; committed(value) => { root.clip_timing_changed("dissolve", value); } }
                                     Text { text: "Duration  " + root.selected_clip_duration + " frames"; color: root.secondary; font-size: 12px; }
                                 }
                                 if root.selected_clip_id != "" && (!root.mobile_ui || root.mobile_inspector_tab == "transform"): VerticalLayout {
@@ -2301,10 +2352,10 @@ export component EditorWindow inherits Window {
                                         Text { text: "Transform"; color: root.text; vertical-alignment: center; }
                                         ToolButton { label: "Reset"; symbol: ActionSymbol.history; show-label: true; active: root.selected_clip_writable; clicked => { root.transform_field("reset", ""); } }
                                     }
-                                    TimingField { label: "Position X (px)"; value: root.selected_clip_x; enabled: root.spatial_editable; committed(value) => { root.transform_field("x", value); } }
-                                    TimingField { label: "Position Y (px)"; value: root.selected_clip_y; enabled: root.spatial_editable; committed(value) => { root.transform_field("y", value); } }
-                                    TimingField { label: "Scale"; value: root.selected_clip_scale; enabled: root.spatial_editable; committed(value) => { root.transform_field("scale", value); } }
-                                    TimingField { label: "Rotation (°)"; value: root.selected_clip_rotation; enabled: root.spatial_editable; committed(value) => { root.transform_field("rotation", value); } }
+                                    TimingField { touch_apply: root.mobile_ui; label: "Position X (px)"; value: root.selected_clip_x; enabled: root.spatial_editable; committed(value) => { root.transform_field("x", value); } }
+                                    TimingField { touch_apply: root.mobile_ui; label: "Position Y (px)"; value: root.selected_clip_y; enabled: root.spatial_editable; committed(value) => { root.transform_field("y", value); } }
+                                    TimingField { touch_apply: root.mobile_ui; label: "Scale"; value: root.selected_clip_scale; enabled: root.spatial_editable; committed(value) => { root.transform_field("scale", value); } }
+                                    TimingField { touch_apply: root.mobile_ui; label: "Rotation (°)"; value: root.selected_clip_rotation; enabled: root.spatial_editable; committed(value) => { root.transform_field("rotation", value); } }
                                     ToolButton {
                                         label: root.on_spatial_key ? "Remove transform keyframe" : "Add transform keyframe"; symbol: root.on_spatial_key ? ActionSymbol.keyframe-remove : ActionSymbol.keyframe-add; show-label: true;
                                         active: root.spatial_key_enabled;
@@ -2315,14 +2366,14 @@ export component EditorWindow inherits Window {
                                         active: root.spatial_key_enabled;
                                         clicked => { root.project_action("ease-transform-key"); }
                                     }
-                                    TimingField { label: "Opacity (%)"; value: root.selected_clip_opacity; enabled: root.opacity_editable; committed(value) => { root.transform_field("opacity", value); } }
+                                    TimingField { touch_apply: root.mobile_ui; label: "Opacity (%)"; value: root.selected_clip_opacity; enabled: root.opacity_editable; committed(value) => { root.transform_field("opacity", value); } }
                                     if !root.selected_clip_uses_sequence_timing: ToolButton { label: root.on_opacity_key ? "Remove opacity keyframe" : "Add opacity keyframe"; symbol: root.on_opacity_key ? ActionSymbol.keyframe-remove : ActionSymbol.keyframe-add; show-label: true; active: root.opacity_key_enabled; clicked => { root.project_action(root.on_opacity_key ? "remove-opacity-key" : "add-opacity-key"); } }
-                                    TimingField { label: "Exposure (EV)"; value: root.selected_clip_exposure; enabled: root.selected_clip_writable; committed(value) => { root.transform_field("exposure", value); } }
+                                    TimingField { touch_apply: root.mobile_ui; label: "Exposure (EV)"; value: root.selected_clip_exposure; enabled: root.selected_clip_writable; committed(value) => { root.transform_field("exposure", value); } }
                                     Text { text: "Crop"; color: root.text; }
-                                    TimingField { label: "Crop left (%)"; value: root.crop_left; enabled: root.crop_editable; committed(value) => { root.transform_field("crop-left", value); } }
-                                    TimingField { label: "Crop top (%)"; value: root.crop_top; enabled: root.crop_editable; committed(value) => { root.transform_field("crop-top", value); } }
-                                    TimingField { label: "Crop right (%)"; value: root.crop_right; enabled: root.crop_editable; committed(value) => { root.transform_field("crop-right", value); } }
-                                    TimingField { label: "Crop bottom (%)"; value: root.crop_bottom; enabled: root.crop_editable; committed(value) => { root.transform_field("crop-bottom", value); } }
+                                    TimingField { touch_apply: root.mobile_ui; label: "Crop left (%)"; value: root.crop_left; enabled: root.crop_editable; committed(value) => { root.transform_field("crop-left", value); } }
+                                    TimingField { touch_apply: root.mobile_ui; label: "Crop top (%)"; value: root.crop_top; enabled: root.crop_editable; committed(value) => { root.transform_field("crop-top", value); } }
+                                    TimingField { touch_apply: root.mobile_ui; label: "Crop right (%)"; value: root.crop_right; enabled: root.crop_editable; committed(value) => { root.transform_field("crop-right", value); } }
+                                    TimingField { touch_apply: root.mobile_ui; label: "Crop bottom (%)"; value: root.crop_bottom; enabled: root.crop_editable; committed(value) => { root.transform_field("crop-bottom", value); } }
                                     ToolButton {
                                         label: root.on_crop_key ? "Remove crop keyframe" : "Add crop keyframe"; symbol: root.on_crop_key ? ActionSymbol.keyframe-remove : ActionSymbol.keyframe-add; show-label: true;
                                         active: root.spatial_key_enabled;
@@ -2339,12 +2390,12 @@ export component EditorWindow inherits Window {
                                     }
                                     if root.mask_shape != 0: VerticalLayout {
                                         spacing: 8px;
-                                        TimingField { label: "Mask center X (%)"; value: root.mask_x; enabled: root.selected_clip_writable; committed(value) => { root.mask_field("x", value); } }
-                                        TimingField { label: "Mask center Y (%)"; value: root.mask_y; enabled: root.selected_clip_writable; committed(value) => { root.mask_field("y", value); } }
-                                        TimingField { label: "Mask width (%)"; value: root.mask_width; enabled: root.selected_clip_writable; committed(value) => { root.mask_field("width", value); } }
-                                        TimingField { label: "Mask height (%)"; value: root.mask_height; enabled: root.selected_clip_writable; committed(value) => { root.mask_field("height", value); } }
-                                        TimingField { label: "Mask feather (%)"; value: root.mask_feather; enabled: root.selected_clip_writable; committed(value) => { root.mask_field("feather", value); } }
-                                        if root.mask_shape == 3: TimingField {
+                                        TimingField { touch_apply: root.mobile_ui; label: "Mask center X (%)"; value: root.mask_x; enabled: root.selected_clip_writable; committed(value) => { root.mask_field("x", value); } }
+                                        TimingField { touch_apply: root.mobile_ui; label: "Mask center Y (%)"; value: root.mask_y; enabled: root.selected_clip_writable; committed(value) => { root.mask_field("y", value); } }
+                                        TimingField { touch_apply: root.mobile_ui; label: "Mask width (%)"; value: root.mask_width; enabled: root.selected_clip_writable; committed(value) => { root.mask_field("width", value); } }
+                                        TimingField { touch_apply: root.mobile_ui; label: "Mask height (%)"; value: root.mask_height; enabled: root.selected_clip_writable; committed(value) => { root.mask_field("height", value); } }
+                                        TimingField { touch_apply: root.mobile_ui; label: "Mask feather (%)"; value: root.mask_feather; enabled: root.selected_clip_writable; committed(value) => { root.mask_field("feather", value); } }
+                                        if root.mask_shape == 3: TimingField { touch_apply: root.mobile_ui;
                                             label: "Polygon vertices (x,y %)"; value: root.mask_polygon; enabled: root.selected_clip_writable;
                                             committed(value) => { root.mask_field("polygon", value); }
                                         }
@@ -2396,6 +2447,8 @@ export component EditorWindow inherits Window {
             width: parent.width; height: parent.height;
             background: #090c11;
             if root.has_monitor_image: Image {
+                accessible-role: image;
+                accessible-label: "Fullscreen video preview";
                 x: root.safe-area-insets.left; y: root.safe-area-insets.top;
                 width: max(0px, parent.width - root.safe-area-insets.left - root.safe-area-insets.right);
                 height: max(0px, parent.height - root.safe-area-insets.top - root.safe-area-insets.bottom);
@@ -2442,7 +2495,8 @@ export component EditorWindow inherits Window {
 
         if root.mobile_ui && root.mobile_pane != "" && root.mobile_pane != "media"
                 && root.mobile_pane != "catalog" && root.mobile_pane != "inspector": Rectangle {
-            width: parent.width; height: parent.height; background: #00000085;
+            width: parent.width; height: parent.height;
+            background: root.mobile_pane == "cameras" ? transparent : #00000085;
             TouchArea { clicked => { root.close_mobile_pane(); } }
             if root.mobile_menu().length > 0: MobileCommands {
                 y: parent.height - self.height; width: parent.width; height: min(parent.height - 48px, 540px);
@@ -2460,7 +2514,15 @@ export component EditorWindow inherits Window {
                     vertical-stretch: 1;
                     VerticalLayout {
                         spacing: 4px;
-                        Text { text: root.audio_level; color: root.text; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: root.audio_level; color: root.text; wrap: word-wrap; horizontal-stretch: 1; }
+                            MobileButton {
+                                label: root.playing ? "Pause" : "Play"; symbol: root.playing ? ActionSymbol.pause : ActionSymbol.play;
+                                active: root.sequence_duration > 0;
+                                clicked => { root.playback(root.playing ? "pause" : "play"); }
+                            }
+                        }
                         if root.audio_tracks.length == 0: Text { text: "Add audio media to the sequence"; color: root.secondary; }
                         for track[index] in root.audio_tracks: VerticalLayout {
                             spacing: 4px;
@@ -2468,13 +2530,16 @@ export component EditorWindow inherits Window {
                             Rectangle {
                                 height: 5px; background: #302738;
                                 property <int> peak: index < root.audio_track_peaks.length ? root.audio_track_peaks[index] : 0;
+                                accessible-role: AccessibleRole.text;
+                                accessible-label: track.name + " level";
+                                accessible-description: self.peak + "%";
                                 Rectangle { width: parent.width * min(100, parent.peak) / 100; height: parent.height; background: parent.peak > 100 ? #ff796d : root.accent; }
                             }
                             HorizontalLayout {
                                 spacing: 4px;
                                 MobileButton { label: track.muted ? "Unmute " + track.name : "Mute " + track.name; symbol: track.muted ? ActionSymbol.audio-off : ActionSymbol.audio; selected: track.muted; clicked => { root.audio_track_action(track.id, "mute", ""); } }
-                                MobileButton { label: "Solo " + track.name; symbol: ActionSymbol.solo; selected: track.solo; clicked => { root.audio_track_action(track.id, "solo", ""); } }
-                                MobileButton { label: "Lock " + track.name; symbol: track.locked ? ActionSymbol.lock : ActionSymbol.unlock; selected: track.locked; clicked => { root.audio_track_action(track.id, "lock", ""); } }
+                                MobileButton { label: "Solo " + track.name; accessible-description: track.solo ? "Solo enabled" : "Solo disabled"; symbol: ActionSymbol.solo; selected: track.solo; clicked => { root.audio_track_action(track.id, "solo", ""); } }
+                                MobileButton { label: (track.locked ? "Unlock " : "Lock ") + track.name; symbol: track.locked ? ActionSymbol.lock : ActionSymbol.unlock; selected: track.locked; clicked => { root.audio_track_action(track.id, "lock", ""); } }
                                 MobileButton { label: "Ripple sync " + track.name; symbol: ActionSymbol.sync; selected: track.sync_ripple; clicked => { root.audio_track_action(track.id, "sync-ripple", ""); } }
                                 LineEdit { text: track.gain; accessible-label: track.name + " gain (%)"; accepted(value) => { root.audio_track_action(track.id, "gain", value); } }
                             }
@@ -2531,22 +2596,53 @@ export component EditorWindow inherits Window {
                     }
                 }
             }
-            if root.mobile_pane == "source": MobileSheet {
+            if root.mobile_pane == "source": source_options := MobileSheet {
                 y: parent.height - self.height; width: parent.width; height: min(420px, parent.height - 48px);
                 title: "Source options"; close => { root.close_mobile_pane(); }
+                property <bool> show-audio-destinations: false;
                 ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
                         spacing: 4px;
-                        if root.source_has_audio: ComboBox {
-                            accessible-label: "Source audio destination"; model: root.source_audio_tracks;
-                            current-index <=> root.source_audio_index;
-                            selected => { root.source_audio_changed(self.current-index); }
+                        if root.source_has_audio: MobileButton {
+                            label: "Source audio destination";
+                            visible-label: "Audio · " + root.source_audio_tracks[root.source_audio_index];
+                            show-label: true; selected: source_options.show-audio-destinations;
+                            clicked => { source_options.show-audio-destinations = !source_options.show-audio-destinations; }
+                        }
+                        for destination[index] in root.source_audio_tracks: MobileButton {
+                            visible: source_options.show-audio-destinations;
+                            height: self.visible ? 48px : 0px;
+                            label: destination; show-label: true; selected: index == root.source_audio_index;
+                            clicked => {
+                                root.source_audio_index = index;
+                                root.source_audio_changed(index);
+                                source_options.show-audio-destinations = false;
+                            }
                         }
                         MobileButton { label: "Clear marks"; show-label: true; active: root.source_marks_set; clicked => { root.source_action("clear", ""); } }
                         MobileButton { label: "Set camera sync point"; show-label: true; clicked => { root.project_action("register-camera"); } }
                         MobileButton { label: "Insert"; show-label: true; active: root.can_place_visual; clicked => { root.mobile_command("insert"); } }
                         MobileButton { label: "Overwrite"; show-label: true; active: root.can_place_visual; clicked => { root.mobile_command("overwrite"); } }
+                        if root.camera_log_available: MobileButton {
+                            label: "Input color";
+                            visible-label: "Input color · " + root.camera_log_options[root.camera_log_index];
+                            show-label: true; clicked => { root.mobile_pane = "source-color"; }
+                        }
+                    }
+                }
+            }
+            if root.mobile_pane == "source-color": MobileSheet {
+                y: parent.height - self.height; width: parent.width; height: min(310px, parent.height - 48px);
+                title: "Input color"; close => { root.mobile_pane = "source"; }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 4px;
+                        for profile[index] in root.camera_log_options: MobileButton {
+                            label: profile; show-label: true; selected: index == root.camera_log_index;
+                            clicked => { root.camera_log_changed(index); root.mobile_pane = "source"; }
+                        }
                     }
                 }
             }
@@ -2581,7 +2677,7 @@ export component EditorWindow inherits Window {
             if root.mobile_pane == "scope" || root.mobile_pane == "nodes-monitor": MobileSheet {
                 y: parent.height - self.height; width: parent.width; height: min(parent.height - 48px, root.mobile_pane == "scope" ? 180px : 420px);
                 title: "Monitor"; close => { root.close_mobile_pane(); }
-                ScrollView {
+                mobile_monitor_scroll := ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
                         spacing: 4px;
@@ -2867,9 +2963,10 @@ export component EditorWindow inherits Window {
                 TouchArea { }
                 VerticalLayout {
                     padding: 24px; spacing: 12px;
-                    Text { text: root.file_dialog_kind == "copy-out" ? "Save a file copy" : root.file_dialog_kind == "deliver-audio" ? "Deliver audio" : root.file_dialog_kind == "import-otio" ? "Import timeline" : root.file_dialog_kind == "export-otio" ? "Export timeline" : root.file_dialog_kind == "export-master" ? "Export ProRes 422 HQ" : root.file_dialog_kind == "import-files" ? "Import multiple files" : root.file_dialog_kind == "relink-folder" ? "Find offline originals" : root.file_dialog_kind == "lut" ? "Load CUBE LUT" : root.file_dialog_kind == "srt" ? "Import subtitles" : root.file_dialog_kind == "export-srt" ? "Export subtitles" : root.file_dialog_kind == "import" ? "Import media" : root.file_dialog_kind == "open" ? "Open project" : root.file_dialog_kind == "save-as" ? "Save project as" : root.file_dialog_kind == "export" ? "Export sequence" : "Relink missing media"; color: root.text; font-size: 18px; font-weight: 700; }
+                    Text { text: root.file_dialog_kind == "whisper-model" ? "Choose a Whisper model" : root.file_dialog_kind == "copy-out" ? "Save a file copy" : root.file_dialog_kind == "deliver-audio" ? "Deliver audio" : root.file_dialog_kind == "import-otio" ? "Import timeline" : root.file_dialog_kind == "export-otio" ? "Export timeline" : root.file_dialog_kind == "export-master" ? "Export ProRes 422 HQ" : root.file_dialog_kind == "import-files" ? "Import multiple files" : root.file_dialog_kind == "relink-folder" ? "Find offline originals" : root.file_dialog_kind == "lut" ? "Load CUBE LUT" : root.file_dialog_kind == "srt" ? "Import subtitles" : root.file_dialog_kind == "export-srt" ? "Export subtitles" : root.file_dialog_kind == "import" ? "Import media" : root.file_dialog_kind == "open" ? "Open project" : root.file_dialog_kind == "save-as" ? "Save project as" : root.file_dialog_kind == "export" ? "Export sequence" : "Relink missing media"; color: root.text; font-size: 18px; font-weight: 700; }
                     Text {
-                        text: root.file_dialog_kind == "copy-out" ? "Choose an existing file to export a copy."
+                        text: root.file_dialog_kind == "whisper-model" ? "Choose a local Whisper GGML model to transcribe on this device."
+                            : root.file_dialog_kind == "copy-out" ? "Choose an existing file to export a copy."
                             : root.mobile_file_dialogs ? (root.file_dialog_kind == "import-files" ? "Paste one app-local path per line."
                                 : root.file_dialog_kind == "relink-folder" ? "Enter a folder path in app storage."
                                 : root.file_dialog_kind == "save-as" || root.file_dialog_kind == "export" || root.file_dialog_kind == "export-master"
@@ -2952,7 +3049,7 @@ export component EditorWindow inherits Window {
                         }
                         if !root.mobile_file_dialogs || root.file_dialog_kind == "import" || root.file_dialog_kind == "open"
                                 || root.file_dialog_kind == "import-otio" || root.file_dialog_kind == "srt" || root.file_dialog_kind == "lut"
-                                || root.file_dialog_kind == "relink" || root.file_dialog_kind == "copy-out": ToolButton { label: "Browse…"; symbol: ActionSymbol.folder; show-label: true; clicked => { root.project_action("browse-" + root.file_dialog_kind); } }
+                                || root.file_dialog_kind == "whisper-model" || root.file_dialog_kind == "relink" || root.file_dialog_kind == "copy-out": ToolButton { label: "Browse…"; symbol: ActionSymbol.folder; show-label: true; clicked => { root.project_action("browse-" + root.file_dialog_kind); } }
                     }
                     Text { text: root.io_status; color: root.secondary; font-size: 11px; wrap: word-wrap; }
                     Rectangle { vertical-stretch: 1; }
@@ -2964,7 +3061,7 @@ export component EditorWindow inherits Window {
                             label: "Add to queue"; symbol: ActionSymbol.queue; show-label: true;
                             clicked => { root.file_dialog_open = false; editor_focus.focus(); root.file_submit("queue-export", root.file_path); }
                         }
-                        ToolButton { label: root.file_dialog_kind == "copy-out" ? "Save a copy" : root.file_dialog_kind == "deliver-audio" ? "Save audio delivery" : root.file_dialog_kind == "export-master" ? "Save ProRes master" : root.file_dialog_kind == "import-otio" ? "Open OTIO timeline" : root.file_dialog_kind == "export-otio" ? "Save OTIO timeline" : root.file_dialog_kind == "import-files" ? "Import selected files" : root.file_dialog_kind == "relink-folder" ? "Search folder" : root.file_dialog_kind == "save-as" ? "Save project" : root.file_dialog_kind == "open" ? "Open project" : root.file_dialog_kind == "relink" ? "Relink media" : root.file_dialog_kind == "export" ? "Export MP4" : root.file_dialog_kind == "export-srt" ? "Save SRT" : root.file_dialog_kind == "lut" ? "Load CUBE LUT" : root.file_dialog_kind == "srt" ? "Import subtitles" : "Import media"; symbol: root.file_dialog_kind == "export" || root.file_dialog_kind == "export-srt" || root.file_dialog_kind == "export-otio" ? ActionSymbol.export-file : root.file_dialog_kind == "save-as" || root.file_dialog_kind == "deliver-audio" || root.file_dialog_kind == "export-master" ? ActionSymbol.save : root.file_dialog_kind == "open" || root.file_dialog_kind == "relink-folder" ? ActionSymbol.folder : ActionSymbol.import-file; show-label: true; primary: true; clicked => { root.submit_file(); } }
+                        ToolButton { label: root.file_dialog_kind == "whisper-model" ? "Use model" : root.file_dialog_kind == "copy-out" ? "Save a copy" : root.file_dialog_kind == "deliver-audio" ? "Save audio delivery" : root.file_dialog_kind == "export-master" ? "Save ProRes master" : root.file_dialog_kind == "import-otio" ? "Open OTIO timeline" : root.file_dialog_kind == "export-otio" ? "Save OTIO timeline" : root.file_dialog_kind == "import-files" ? "Import selected files" : root.file_dialog_kind == "relink-folder" ? "Search folder" : root.file_dialog_kind == "save-as" ? "Save project" : root.file_dialog_kind == "open" ? "Open project" : root.file_dialog_kind == "relink" ? "Relink media" : root.file_dialog_kind == "export" ? "Export MP4" : root.file_dialog_kind == "export-srt" ? "Save SRT" : root.file_dialog_kind == "lut" ? "Load CUBE LUT" : root.file_dialog_kind == "srt" ? "Import subtitles" : "Import media"; symbol: root.file_dialog_kind == "export" || root.file_dialog_kind == "export-srt" || root.file_dialog_kind == "export-otio" ? ActionSymbol.export-file : root.file_dialog_kind == "save-as" || root.file_dialog_kind == "deliver-audio" || root.file_dialog_kind == "export-master" ? ActionSymbol.save : root.file_dialog_kind == "open" || root.file_dialog_kind == "relink-folder" ? ActionSymbol.folder : ActionSymbol.import-file; show-label: true; primary: true; clicked => { root.submit_file(); } }
                     }
                 }
             }

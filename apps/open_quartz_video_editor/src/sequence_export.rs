@@ -13,85 +13,11 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
 #[path = "master_export.rs"]
-mod master;
-
-pub struct ExportTask {
-    cancel: Arc<AtomicBool>,
-    progress: Arc<Mutex<(String, Option<Phase>)>>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl ExportTask {
-    pub fn start(
-        render: RenderDevice,
-        project: ProjectData,
-        revision: u64,
-        path: PathBuf,
-        frames: Range<u64>,
-        options: ExportOptions,
-    ) -> Result<Self, String> {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Mutex::new(("Preparing MP4 export…".into(), None)));
-        let worker_cancel = cancel.clone();
-        let worker_progress = progress.clone();
-        let worker = thread::Builder::new()
-            .name("oq-editor-export".into())
-            .spawn(move || {
-                let runner = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mov")) {
-                    master::run
-                } else {
-                    run
-                };
-                let result = runner(
-                    render,
-                    project,
-                    revision,
-                    &path,
-                    frames,
-                    options,
-                    &worker_cancel,
-                    &worker_progress,
-                );
-                let (text, phase) = match result {
-                    Ok(true) => (format!("Export complete · {}", path.display()), Phase::Complete),
-                    Ok(false) => ("Export cancelled".into(), Phase::Cancelled),
-                    Err(error) => (format!("Export failed · {error}"), Phase::Failed),
-                };
-                *worker_progress.lock().unwrap() = (text, Some(phase));
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(Self {
-            cancel,
-            progress,
-            worker: Some(worker),
-        })
-    }
-
-    pub fn progress(&self) -> (String, Option<Phase>) {
-        self.progress.lock().unwrap().clone()
-    }
-
-    pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
-        if let Some(worker) = &self.worker {
-            worker.thread().unpark();
-        }
-    }
-}
-
-impl Drop for ExportTask {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            self.cancel.store(true, Ordering::Release);
-            worker.thread().unpark();
-            let _ = worker.join();
-        }
-    }
-}
+pub(super) mod master;
 
 struct Sequence {
     project: ProjectData,
@@ -154,7 +80,7 @@ fn collect_stills(request: &super::PreviewRequest, assets: &mut BTreeSet<String>
     }
 }
 
-fn run(
+pub(super) fn run(
     render: RenderDevice,
     mut project: ProjectData,
     revision: u64,
@@ -165,19 +91,7 @@ fn run(
     progress: &Mutex<(String, Option<Phase>)>,
 ) -> Result<bool, String> {
     if options.color != ExportColor::Sdr {
-        for input in project.tracks.iter().filter(|track| track.visible).flat_map(|track| &track.clips) {
-            if input.timeline_start >= frames.end || input.timeline_end()? <= frames.start { continue; }
-            if project.assets.iter().find(|asset| asset.id == input.asset_id).is_some_and(|asset| asset.sequence_source().is_some()) {
-                return Err("Nested sequences are not available in HDR export".into());
-            }
-            if input.pipeline.effective()?.graph().nodes.iter().any(|node| node.id != super::SOURCE_ID && node.id != OUTPUT_ID
-                && node.node_type != open_quartz::project::NodeType::ColorCorrector
-                && crate::clip_pipeline::BranchComposite::from_node(node).is_none()
-                && !crate::clip_pipeline::ClipPipeline::is_lut(node))
-            {
-                return Err("HDR export supports Color Corrector and built-in clip composition. Remove legacy shader effects from the export range.".into());
-            }
-        }
+        crate::delivery::validate_hdr_range(&project, &frames)?;
     }
     let output_fps = options.fps(project.fps);
     let cadence = Cadence::new(frames.start, project.fps, output_fps);

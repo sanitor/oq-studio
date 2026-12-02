@@ -168,7 +168,7 @@ impl Controller {
         let mut groups = Vec::new();
         for category in ["CUSTOM", "COMPOSITE", "COLOR", "FILTER", "DISTORTION", "BLEND"] {
             let mut effects = match category {
-                "CUSTOM" if !cfg!(target_os = "android") => vec![effect("Custom Shader", -1)],
+                "CUSTOM" if cfg!(any(not(target_os = "android"), feature = "ui-automation")) => vec![effect("Custom Shader", -1)],
                 "COMPOSITE" => vec![
                     effect("Blend", -4),
                     effect("Luma Mask", -5),
@@ -193,7 +193,7 @@ impl Controller {
     }
 
     fn can_edit_shader(node: &ProjectNode) -> bool {
-        !cfg!(target_os = "android")
+        cfg!(any(not(target_os = "android"), feature = "ui-automation"))
             && node.node_type == NodeType::Shader
             && !ClipPipeline::is_protected(&node.id)
             && node.data.shader_template_id.is_none()
@@ -479,7 +479,7 @@ impl Controller {
         let label = path.file_stem().and_then(|name| name.to_str()).unwrap_or("CUBE LUT");
         let mut pipeline = clip.pipeline.clone();
         match crate::color_lut::Cube::open(path)
-            .and_then(|cube| pipeline.add_lut(after, cube.shader(), label.to_owned())) {
+            .and_then(|cube| pipeline.add_lut(after, cube, label.to_owned())) {
             Ok(id) => self.prepare_pipeline(pipeline, BTreeSet::from([id])),
             Err(error) => self.pipeline_error(error),
         }
@@ -536,7 +536,12 @@ impl Controller {
         window.set_pipeline_split(self.pipeline_editor.comparison.unwrap_or(0.5));
         window.set_pipeline_monitor_label(monitor_label.unwrap_or_default().into());
         self.pipeline_editor.selected.retain(|id|graph.nodes.iter().any(|n|&n.id==id));
-        for node in &mut graph.nodes { node.data.extra.insert("expanded".into(),serde_json::json!(false)); }
+        for node in &mut graph.nodes {
+            node.data.extra.insert("expanded".into(), serde_json::json!(false));
+            if crate::color_lut::is_embedded(node) {
+                node.data.inputs.retain(|port| port.label != crate::color_lut::DATA_PORT);
+            }
+        }
         let projection=GraphViewModel::from_graph(&graph,&self.pipeline_editor.selected);
         window.set_pipeline_nodes(projection.nodes);window.set_pipeline_edges(projection.edges);
         window.set_pipeline_content_width(projection.content_width);window.set_pipeline_content_height(projection.content_height);

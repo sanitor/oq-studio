@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 #[path = "tracking_controller.rs"]
 mod tracking_controller;
 #[path = "reference_stills.rs"]
@@ -102,7 +102,7 @@ pub struct Controller {
     pub document: EditorDocument,
     preview: PreviewBridge,
     backend: Arc<GpuBackend>,
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", all(target_os = "ios", target_abi = "sim")))]
     monitor_readback: open_quartz::rendering::GpuPreviewReader,
     io_send: mpsc::Sender<IoResult>,
     io_receive: mpsc::Receiver<IoResult>,
@@ -134,7 +134,7 @@ pub struct Controller {
     hdr_monitor_open: bool,
     color_scope: crate::color_scope::ColorScope,
     references: reference_stills::ReferenceGallery,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     mask_tracking: Option<tracking_controller::MaskTask>,
     displayed_frame: Option<u64>,
     thumbnail_order: VecDeque<String>,
@@ -149,13 +149,13 @@ pub struct Controller {
     busy: bool,
     #[cfg(any(target_os = "ios", target_os = "android"))]
     pending_discard: Option<DiscardAction>,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     export: Option<crate::preview::export::ExportTask>,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     audio: Option<crate::audio_output::AudioPlayback>,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     waveforms: crate::audio_waveform::Waveforms,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     proxies: crate::proxy::Proxies,
     pipeline_editor: PipelineEditor,
     transcript: transcript_controller::TranscriptPanel,
@@ -194,7 +194,7 @@ impl Controller {
             delivery_queue: OutputQueue::open(),
             delivery_model,
             preview,
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", all(target_os = "ios", target_abi = "sim")))]
             monitor_readback: open_quartz::rendering::GpuPreviewReader::new(backend.clone()),
             backend,
             io_send,
@@ -224,7 +224,7 @@ impl Controller {
             hdr_monitor,
             hdr_monitor_open: false,
             color_scope: Default::default(), references: Default::default(),
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             mask_tracking: None,
             displayed_frame: None,
             thumbnail_order: VecDeque::new(),
@@ -239,13 +239,13 @@ impl Controller {
             busy: false,
             #[cfg(any(target_os = "ios", target_os = "android"))]
             pending_discard: None,
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             export: None,
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             audio: None,
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             waveforms: Default::default(),
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             proxies: Default::default(),
             pipeline_editor: PipelineEditor::default(),
             transcript: Default::default(),
@@ -919,24 +919,24 @@ impl Controller {
             "transcribe" => self.open_transcript(),
             "import" | "media" => self.import_dialog(),
             "import-files" | "relink-folder" => self.path_dialog(action),
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             "prepare-proxy" => {
                 let asset = self.selected_asset.as_deref().and_then(|id| self.document.asset(id)).cloned();
                 let result = asset.as_ref().ok_or_else(|| "Select a video asset".to_owned())
                     .and_then(|asset| self.proxies.start(asset));
                 self.set_proxy_status(result.map_or_else(|error| error, |_| "Preparing proxy…".into()));
             }
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             "prepare-proxy-batch" => {
                 let result = self.proxies.start_batch(&self.document.data.assets);
                 self.set_proxy_status(result.unwrap_or_else(|error| error));
             }
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             "cancel-proxy" => {
                 self.proxies.cancel();
                 self.set_proxy_status("Cancelling proxy…".into());
             }
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             "toggle-proxies" => {
                 self.pause();
                 self.proxies.enabled = !self.proxies.enabled;
@@ -953,9 +953,9 @@ impl Controller {
                 Err(error) => self.status(error),
             },
             "import-srt" => self.path_dialog("srt"),
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             "track-mask" | "track-mask-similarity" => self.start_mask_tracking(action == "track-mask-similarity"),
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             "cancel-mask-tracking" => self.cancel_mask_tracking(),
             "clear-mask-tracking" => {
                 if let Some(id) = self.selected_clip.clone() {
@@ -1034,7 +1034,7 @@ impl Controller {
                     self.path_dialog(action);
                 }
             }
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             "cancel-export" => {
                 if let Some(export) = &self.export {
                     export.cancel();
@@ -1315,10 +1315,10 @@ impl Controller {
             return;
         }
         if kind == "deliver-audio" {
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             self.submit_audio_delivery(path);
-            #[cfg(not(any(target_os = "macos", windows)))]
-            self.status("Audio delivery requires the desktop media runtime");
+            #[cfg(not(any(target_os = "macos", windows, target_os = "ios", target_os = "android")))]
+            self.status("Audio delivery is unavailable on this platform");
             return;
         }
         if matches!(kind, "export" | "export-srt" | "export-master" | "queue-export") {
@@ -1353,6 +1353,8 @@ impl Controller {
             }
             #[cfg(any(target_os = "ios", target_os = "android"))]
             "copy-out" => self.export_mobile_file(path),
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            "whisper-model" => self.select_transcript_model(&path),
             "import" => self.import_path(path),
             "lut" => self.import_clip_lut(&path),
             "import-files" => {
@@ -1664,7 +1666,7 @@ impl Controller {
     fn pause(&mut self) {
         let was_playing = self.playing;
         self.playing = false;
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         self.audio.take();
         if was_playing {
             let progress = self.preview.progress();
@@ -1691,7 +1693,7 @@ impl Controller {
             return;
         }
         self.asset_preview = false;
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         match crate::audio_output::AudioPlayback::start(&self.document.data, self.playhead) {
             Ok(playback) => self.audio = playback,
             Err(error) => { self.status(error); return; }
@@ -1851,7 +1853,7 @@ impl Controller {
         window.set_active_sequence_name(self.document.data.sequence_name.clone().into());
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     fn set_proxy_status(&self, text: String) {
         if let Some(window) = self.window.upgrade() {
             window.set_proxy_status(text.into());
@@ -1859,7 +1861,7 @@ impl Controller {
         self.refresh_proxy_controls();
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     fn refresh_proxy_controls(&self) {
         if let Some(window) = self.window.upgrade() {
             window.set_proxy_mode(self.proxies.enabled);
@@ -1977,13 +1979,13 @@ impl Controller {
             let request = PlaybackRequest { ticket: self.ticket, revision: self.document.revision,
                 start_frame: self.playhead,
                 scene_linear_monitor: self.hdr_monitor_open,
-                #[cfg(any(target_os = "macos", windows))]
+                #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
                 project: self.proxies.project(visual_project),
-                #[cfg(not(any(target_os = "macos", windows)))]
+                #[cfg(not(any(target_os = "macos", windows, target_os = "ios", target_os = "android")))]
                 project: visual_project.clone(),
-                #[cfg(any(target_os = "macos", windows))]
+                #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
                 audio_clock: self.audio.as_ref().map(|audio| audio.clock.clone()),
-                #[cfg(all(test, not(any(target_os = "macos", windows))))]
+                #[cfg(all(test, not(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))))]
                 audio_clock: None,
             };
             match self.preview.play(request) {
@@ -2014,7 +2016,7 @@ impl Controller {
             if self.hdr_monitor_open {
                 request.managed_view = false;
             }
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             request.map_video_assets(|asset| self.proxies.apply(asset));
             self.preview.request(request)
         }) {
@@ -2022,7 +2024,7 @@ impl Controller {
             Err(error) => self.status(error),
         }
     }
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     fn submit_audio_delivery(&mut self, path: PathBuf) {
         let Some(window) = self.window.upgrade() else { return; };
         let options = (|| {
@@ -2149,7 +2151,7 @@ impl Controller {
     }
 
     fn start_export(&mut self, spec: ExportSpec) -> Result<(), String> {
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         {
             if self.export.is_some() { return Err("A delivery is already rendering".into()); }
             let render = self.preview.offscreen_device()?;
@@ -2163,7 +2165,7 @@ impl Controller {
             self.export = Some(task);
             Ok(())
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "macos", windows, target_os = "ios", target_os = "android")))]
         {
             if spec.path.exists() {
                 return Err("Export target already exists".into());
@@ -2177,7 +2179,7 @@ impl Controller {
             "start" => self.delivery_queue.running = true,
             "cancel" => {
                 if self.delivery_queue.active == Some(index) {
-                    #[cfg(any(target_os = "macos", windows))]
+                    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
                     if let Some(export) = &self.export { export.cancel(); }
                 } else {
                     if let Err(error) = self.delivery_queue.cancel_pending(index) { self.status(error); }
@@ -2230,7 +2232,7 @@ impl Controller {
         }
         self.hdr_monitor.refresh_display();
         self.poll_references();
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         self.poll_mask_tracking();
         if let Some(result) = self.color_scope.update(&self.backend, self.displayed.as_ref()) {
             if let Some(window) = self.window.upgrade() {
@@ -2243,7 +2245,7 @@ impl Controller {
                 }
             }
         }
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         if let Some(status) = self.proxies.poll() {
             self.set_proxy_status(status);
             if self.proxies.enabled && !self.playing {
@@ -2261,18 +2263,18 @@ impl Controller {
                 }
             }
         }
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         if self.waveforms.poll(&self.document.data) {
             if let Some(window) = self.window.upgrade() {
                 self.refresh_audio(&window);
             }
         }
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         if let Some(error) = self.audio.as_ref().and_then(|audio| audio.error()) {
             self.pause();
             self.status(error);
         }
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         if let Some(window) = self.window.upgrade() {
             let (status, peaks) = self.audio.as_ref().map_or_else(
                 || (String::new(), Vec::new()),
@@ -2288,7 +2290,7 @@ impl Controller {
                 window.set_audio_track_peaks(ModelRc::new(VecModel::from(peaks)));
             }
         }
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         {
             if let Some(export) = &self.export {
                 let (status, outcome) = export.progress();
@@ -2509,7 +2511,7 @@ impl Controller {
                             Ok(())
                         })
                     });
-                    #[cfg(any(target_os = "macos", windows))]
+                    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
                     if result.is_ok() { self.waveforms.invalidate(&id); }
                     self.finish_edit(result);
                 }
@@ -2521,7 +2523,7 @@ impl Controller {
             if self.playing {
                 self.playhead = progress.frame;
                 self.playing = progress.playing;
-                #[cfg(any(target_os = "macos", windows))]
+                #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
                 if !self.playing { self.audio.take(); }
                 self.refresh_time();
                 if let Some(window) = self.window.upgrade() { window.set_playing(self.playing); }
@@ -2555,17 +2557,17 @@ impl Controller {
                             Err(error) => { self.pause(); self.status(error); return; }
                         };
                         let cpu_copy_bytes = update.cpu_copy_bytes;
-                        #[cfg(target_os = "android")]
+                        #[cfg(any(target_os = "android", all(target_os = "ios", target_abi = "sim")))]
                         let mut cpu_copy_bytes = cpu_copy_bytes;
                         if let Some(window) = self.window.upgrade() {
-                            #[cfg(not(target_os = "android"))]
+                            #[cfg(not(any(target_os = "android", all(target_os = "ios", target_abi = "sim"))))]
                             let image = slint::Image::try_from((*frame.output().texture).clone())
                                 .map_err(|error| format!("{error:?}"));
-                            #[cfg(target_os = "android")]
+                            #[cfg(any(target_os = "android", all(target_os = "ios", target_abi = "sim")))]
                             let image = pollster::block_on(self.monitor_readback.read(frame.output(), 1024))
                                 .map(|preview| {
-                                    // Skia's Vulkan texture import can show a black
-                                    // frame when the preview pool reuses its image.
+                                    // Native preview texture imports can show black on
+                                    // these backends when the pool reuses an image.
                                     cpu_copy_bytes += preview.rgba.len() as u64;
                                     slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
                                         &preview.rgba, preview.width, preview.height,
@@ -2738,9 +2740,9 @@ impl Controller {
                     .map_or("Missing media", |asset| asset.name.as_str());
                 let selected = self.selected_audio.as_ref() == Some(&clip.id);
                 let linked = matches!(clip.placement, document::AudioPlacement::Linked { .. });
-                #[cfg(any(target_os = "macos", windows))]
+                #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
                 let waveform = self.waveforms.path(&clip.asset_id, interval).unwrap_or_default();
-                #[cfg(not(any(target_os = "macos", windows)))]
+                #[cfg(not(any(target_os = "macos", windows, target_os = "ios", target_os = "android")))]
                 let waveform = String::new();
                 rows.push(AudioClipRow {
                     id: clip.id.clone().into(), lane: lane as i32, name: asset_name.into(),
@@ -2777,7 +2779,7 @@ impl Controller {
         }
     }
     fn refresh(&mut self) {
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         self.waveforms.request_scan();
         let Some(window) = self.window.upgrade() else {
             return;
@@ -2802,7 +2804,7 @@ impl Controller {
         }
         self.refresh_source();
         self.refresh_motion();
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         self.refresh_proxy_controls();
         if !self.document.is_dirty() {
             window.set_recovery_status("".into());
@@ -2951,7 +2953,8 @@ impl Controller {
             .and_then(|id| self.document.asset(id));
         window.set_has_selected_asset(selected_asset.is_some());
         if let Some(asset) = selected_asset {
-            window.set_camera_log_available(asset.has_video());
+            window.set_camera_log_available(asset.has_video()
+                && (!cfg!(any(target_os = "ios", target_os = "android")) || asset.hdr_transfer.is_none()));
             window.set_camera_log_index(asset.camera_log.map_or(0, |profile| profile.index() as i32));
             window.set_selected_asset_name(asset.name.clone().into());
             window.set_selected_asset_details(asset_details(asset).into());
@@ -2984,7 +2987,7 @@ impl Controller {
             );
             let mask = clip.mask.unwrap_or_default();
             window.set_has_mask_tracking(!clip.mask_tracking.is_empty());
-            window.set_can_track_mask(cfg!(any(target_os = "macos", windows)) && clip.mask.is_some()
+            window.set_can_track_mask(cfg!(any(target_os = "macos", windows, target_os = "ios", target_os = "android")) && clip.mask.is_some()
                 && self.document.asset(&clip.asset_id).is_some_and(|asset| asset.online && asset.has_video() && asset.sequence_source().is_none()));
             window.set_mask_shape(match clip.mask.map(|mask| mask.shape) {
                 None => 0,
@@ -3031,17 +3034,17 @@ impl Controller {
         self.motion = MotionEditor::default();
         self.color_scope.clear();
         self.references = Default::default();
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         self.reset_mask_tracking();
         self.hide_reference();
         self.source_marks.clear();
         self.audio_destination = AudioDestination::Automatic;
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         {
             self.proxies = Default::default();
             self.set_proxy_status(String::new());
         }
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         { self.waveforms = Default::default(); }
         self.monitor_gesture = None;
         self.timeline_capture = None;
@@ -3069,11 +3072,11 @@ impl Controller {
         self.hdr_monitor.close();
         self.timer.stop();
         self.recovery.reset_current();
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         self.audio.take();
         self.clear_images();
         self.preview.shutdown();
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         self.export.take();
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -3088,6 +3091,10 @@ impl Controller {
 
     #[cfg(any(target_os = "ios", target_os = "android"))]
     pub fn may_close(&mut self) -> bool {
+        if self.export.is_some() {
+            self.status("Wait for the export to finish or cancel it before closing");
+            return false;
+        }
         if self.busy {
             return false;
         }
@@ -3265,7 +3272,7 @@ mod native_dialog_tests {
         let (ui_send, ui_receive) = mpsc::channel();
         let mut controller = Controller {
             window: slint::Weak::default(), document, preview,
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", all(target_os = "ios", target_abi = "sim")))]
             monitor_readback: open_quartz::rendering::GpuPreviewReader::new(backend.clone()),
             backend, delivery_queue: Default::default(),
             delivery_model: Rc::new(VecModel::default()),
@@ -3279,7 +3286,7 @@ mod native_dialog_tests {
             hdr_monitor: crate::hdr_monitor::Monitor::disabled(),
             hdr_monitor_open: false,
             color_scope: Default::default(), references: Default::default(),
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             mask_tracking: None, displayed_frame: None, thumbnail_order: VecDeque::new(), thumbnails: HashMap::new(),
             asset_model: Rc::new(VecModel::default()), clip_model: Rc::new(VecModel::default()),
             audio_track_model: Rc::new(VecModel::default()), audio_clip_model: Rc::new(VecModel::default()),
@@ -3287,13 +3294,13 @@ mod native_dialog_tests {
             #[cfg(any(target_os = "ios", target_os = "android"))]
             pending_discard: None,
             recovery: crate::document_recovery::Recovery::from_directory(None),
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             export: None,
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             audio: None,
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             waveforms: Default::default(),
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             proxies: Default::default(),
             pipeline_editor: PipelineEditor::default(),
             transcript: Default::default(),

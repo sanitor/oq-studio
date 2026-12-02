@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { prepareAndroidHevc } from './prepare-video-editor-android-hevc.mjs';
+import { prepareAndroidSpeech } from './prepare-video-editor-android-speech.mjs';
+import { prepareAndroidMaster } from './prepare-video-editor-android-master.mjs';
 
 const [library, output] = process.argv.slice(2).map(path => resolve(path));
 if (!library || !output) {
@@ -22,6 +25,7 @@ const studio = '/Applications/Android Studio.app/Contents/jbr/Contents/Home';
 const javaHome = process.env.JAVA_HOME || (existsSync(studio) ? studio : undefined);
 const env = { ...process.env, ...(javaHome ? { JAVA_HOME: javaHome } : {}) };
 const work = mkdtempSync(join(tmpdir(), 'oq-mobile-apk-'));
+const pending = `${output}.${process.pid}.tmp`;
 const run = (command, args) => execFileSync(command, args, { cwd: work, env, stdio: 'inherit' });
 try {
   const manifest = join(work, 'AndroidManifest.xml');
@@ -43,12 +47,27 @@ try {
 </manifest>
 `);
   const native = 'lib/arm64-v8a/libopen_quartz_video_editor_android.so';
+  const main10 = 'lib/arm64-v8a/liboq_mobile_hevc.so';
+  const master = 'lib/arm64-v8a/liboq_mobile_master.so';
+  const speech = 'lib/arm64-v8a/liboq_mobile_speech.so';
+  const cxx = 'lib/arm64-v8a/libc++_shared.so';
+  const hevcNotice = 'licenses/kvazaar.txt';
+  const speechNotice = 'licenses/whisper.txt';
+  const masterNotice = 'licenses/ffmpeg.txt';
   mkdirSync(join(work, dirname(native)), { recursive: true });
   run(join(prebuilt, host, 'bin/llvm-strip'), ['--strip-debug', '-o', native, library]);
-  const hardwareSource = new URL('../apps/open_quartz_video_editor/platform/android/HardwareVideoDecoder.java', import.meta.url);
+  copyFileSync(join(prebuilt, host, 'sysroot/usr/lib/aarch64-linux-android/libc++_shared.so'), join(work, cxx));
+  mkdirSync(join(work, dirname(hevcNotice)), { recursive: true });
+  const nativeBuild = { cache: join(dirname(output), 'android-codecs'), ndk, bin: join(prebuilt, host, 'bin') };
+  prepareAndroidHevc({ ...nativeBuild, destination: join(work, main10), notice: join(work, hevcNotice) });
+  prepareAndroidSpeech({ ...nativeBuild, destination: join(work, speech), notice: join(work, speechNotice) });
+  prepareAndroidMaster({ ...nativeBuild, destination: join(work, master), notice: join(work, masterNotice) });
+  const sources = ['HardwareVideoDecoder.java', 'HardwareVideoEncoder.java', 'StudioHevcEncoder.java',
+    'StudioAudioOutput.java', 'StudioAudioDecoder.java', 'StudioAudioEncoder.java', 'StudioHdrWindow.java'].map(file =>
+    fileURLToPath(new URL(`../apps/open_quartz_video_editor/platform/android/${file}`, import.meta.url)));
   const javac = javaHome ? join(javaHome, 'bin/javac') : 'javac';
   mkdirSync(join(work, 'classes'));
-  run(javac, ['-source', '8', '-target', '8', '-classpath', platform, '-d', 'classes', decodeURIComponent(hardwareSource.pathname)]);
+  run(javac, ['-source', '8', '-target', '8', '-classpath', platform, '-d', 'classes', ...sources]);
   const classes = readdirSync(join(work, 'classes/org/openquartz/studio'))
     .filter(name => name.endsWith('.class'))
     .map(name => join('classes/org/openquartz/studio', name));
@@ -57,14 +76,18 @@ try {
   const aapt2 = join(tools, 'aapt2');
   run(aapt2, ['compile', '--dir', res, '-o', 'resources.zip']);
   run(aapt2, ['link', '--manifest', manifest, '-I', platform, '-o', 'unsigned.apk', 'resources.zip']);
-  run('zip', ['-q', '-0', 'unsigned.apk', native, 'classes.dex']);
+  run('zip', ['-q', '-6', 'unsigned.apk', native, main10, speech, master, cxx,
+    hevcNotice, speechNotice, masterNotice, `${masterNotice}.source.txt`, 'classes.dex']);
   run(join(tools, 'zipalign'), ['-f', '4', 'unsigned.apk', 'aligned.apk']);
   const keytool = javaHome ? join(javaHome, 'bin/keytool') : 'keytool';
   run(keytool, ['-genkeypair', '-keystore', 'e2e.keystore', '-storepass', 'android', '-keypass', 'android',
     '-alias', 'e2e', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '30', '-dname', 'CN=OpenQuartz E2E']);
   mkdirSync(dirname(output), { recursive: true });
-  run(join(tools, 'apksigner'), ['sign', '--ks', 'e2e.keystore', '--ks-pass', 'pass:android', '--out', output, 'aligned.apk']);
-  run(join(tools, 'apksigner'), ['verify', output]);
+  run(join(tools, 'apksigner'), ['sign', '--ks', 'e2e.keystore', '--ks-pass', 'pass:android',
+    '--v4-signing-enabled', 'false', '--out', pending, 'aligned.apk']);
+  run(join(tools, 'apksigner'), ['verify', pending]);
+  renameSync(pending, output);
 } finally {
+  rmSync(pending, { force: true });
   rmSync(work, { recursive: true, force: true });
 }

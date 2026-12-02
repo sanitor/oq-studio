@@ -53,14 +53,14 @@ struct WarmRegion { request: PreviewRequest, end: u64, key: PreviewConfiguration
 struct PlaybackSession {
     project: Option<ProjectData>, request: PreviewRequest, end: u64, duration: u64,
     start_frame: u64, next_frame: u64, clock: Option<Instant>, fps: Rational,
-    #[cfg(any(test, target_os = "macos", windows))]
+    #[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     audio_clock: Option<Arc<crate::audio_output::AudioClock>>,
     config: FrameWindowConfig, pending: VecDeque<FrameMetadata>, ready: VecDeque<ReadyFrame>,
     warm: Option<WarmRegion>, warm_error: Option<String>, refill: bool,
 }
 impl PlaybackSession {
     fn new(command: PreviewCommand) -> Result<Self, String> {
-        #[cfg(any(test, target_os = "macos", windows))]
+        #[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         let audio_clock = match &command {
             PreviewCommand::Exact(_) => None,
             PreviewCommand::Play(play) => play.audio_clock.clone(),
@@ -83,7 +83,7 @@ impl PlaybackSession {
         let (config, _) = request_limits(&request, fps)?;
         let start_frame = request.frame;
         Ok(Self { project, request, end, duration, start_frame, next_frame: start_frame, clock: None, fps, config,
-            #[cfg(any(test, target_os = "macos", windows))]
+            #[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             audio_clock,
             pending: VecDeque::with_capacity(config.high_water), ready: VecDeque::with_capacity(config.high_water), warm: None, warm_error: None, refill: true })
     }
@@ -91,7 +91,7 @@ impl PlaybackSession {
         self.start_frame.saturating_add(self.fps.ns_to_frames_floor(elapsed_ns).unwrap_or(0)).min(self.duration.saturating_sub(1))
     }
     fn elapsed_ns(&self) -> u64 {
-        #[cfg(any(test, target_os = "macos", windows))]
+        #[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         if let Some(clock) = &self.audio_clock { return clock.elapsed_ns(); }
         self.clock.map(|clock| clock.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64).unwrap_or(0)
     }
@@ -132,10 +132,6 @@ pub(super) fn configuration(request: &PreviewRequest) -> Result<PreviewConfigura
         let interpretation = asset.camera_log.map_or(0, |profile| profile.index());
         sources.insert(node, (asset.path.clone(), format!("{}:{interpretation}", asset.fingerprint)));
     }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    if !sources.is_empty() && request.managed_output {
-        return Err("Mobile hardware video currently supports the SDR sequence preview".into());
-    }
     let mut images = BTreeMap::new();
     collect_images(request, "", &mut images)?;
     Ok(PreviewConfiguration { sources, images, graph: graph(request)? })
@@ -172,6 +168,7 @@ pub(super) fn prepare_region(
 ) -> Result<(PreparedNativeGraph, u64), String> {
     validate_dimensions(pipeline, request.width, request.height)?;
     let mut prepared = pipeline.prepare_graph(&key.graph)?;
+    crate::color_lut::stage(&mut prepared, configured.as_ref().map(|previous| &previous.graph))?;
     crate::person_matte::stage(&mut prepared, configured.as_ref().map(|previous| &previous.graph), || Ok(()))?;
     let (limits, _) = request_limits(request, Rational::new(30, 1)?)?;
     prepared.configure_video_prefetch_limits(limits.max_surfaces, limits.max_bytes / 2)?;
@@ -321,7 +318,7 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
     stats.ready_peak = stats.ready_peak.max(session.ready.len());
     if session.clock.is_none() && session.prefilled() {
         session.clock = Some(Instant::now());
-        #[cfg(any(test, target_os = "macos", windows))]
+        #[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         if let Some(clock) = &session.audio_clock { clock.start(); }
     }
     let elapsed = session.elapsed_ns();
@@ -348,7 +345,7 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
     stats.ready = session.ready.len(); stats.ready_peak = stats.ready_peak.max(stats.ready);
     if session.next_frame == session.end && session.occupancy() == 0 {
         if session.end == session.duration {
-            #[cfg(any(test, target_os = "macos", windows))]
+            #[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             if session.audio_clock.as_ref().is_some_and(|clock| !clock.finished()) { return Ok(false); }
             stats.playing = false;
             return Ok(true);
@@ -384,7 +381,10 @@ pub(super) fn run(render: RenderDevice, validation_receiver: mpsc::Receiver<Pipe
         for validation in validation_receiver.try_iter() {
             let result = (|| {
                 validate_dimensions(&pipeline, validation.width, validation.height)?;
-                let mut prepared = pipeline.prepare_graph(&pipeline_graph(&validation.pipeline, validation.width, validation.height)?)?;
+                let mut graph = pipeline_graph(&validation.pipeline, validation.width, validation.height)?;
+                crate::color_lut::add_texture_inputs(&mut graph)?;
+                let mut prepared = pipeline.prepare_graph(&graph)?;
+                crate::color_lut::stage(&mut prepared, None)?;
                 crate::person_matte::stage(&mut prepared, None, || {
                     if closed.load(Ordering::Acquire) { Err("Person Matte preparation cancelled".into()) } else { Ok(()) }
                 })

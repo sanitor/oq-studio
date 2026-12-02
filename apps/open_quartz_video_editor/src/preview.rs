@@ -69,7 +69,7 @@ enum LayerSource {
     Nested { request: Box<PreviewRequest>, project: Arc<ProjectData>, clock: ClockStep },
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 impl PreviewRequest {
     pub fn map_video_assets(&mut self, mut update: impl FnMut(&mut MediaAsset)) {
         if let Some(asset) = &mut self.asset {
@@ -405,7 +405,7 @@ pub struct PlaybackRequest {
     pub start_frame: u64,
     pub project: ProjectData,
     pub scene_linear_monitor: bool,
-    #[cfg(any(test, target_os = "macos", windows))]
+    #[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     pub audio_clock: Option<Arc<crate::audio_output::AudioClock>>,
 }
 enum PreviewCommand {
@@ -471,6 +471,8 @@ pub struct PreviewBridge {
     worker: Option<JoinHandle<()>>,
     #[cfg(any(target_os = "macos", windows))]
     render_info: open_quartz::rendering::RenderDeviceInfo,
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    adapter: wgpu::Adapter,
     pub backend: Arc<open_quartz::rendering::GpuBackend>,
 }
 fn create_render_device() -> Result<(RenderDevice, WGPUConfiguration, open_quartz::rendering::RenderDeviceInfo), String> {
@@ -528,6 +530,10 @@ fn create_render_device() -> Result<(RenderDevice, WGPUConfiguration, open_quart
 impl PreviewBridge {
     pub fn new() -> Result<(Self, WGPUConfiguration, String), String> {
         let (render, config, info) = create_render_device()?;
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let WGPUConfiguration::Manual { adapter, .. } = &config else {
+            return Err("Missing Studio GPU adapter".into());
+        };
         let backend = render.backend();
         // One shared coordinator also charges native imports, stable outputs and
         // thumbnails. Extent-specific sublimits below never enlarge this cap.
@@ -562,6 +568,8 @@ impl PreviewBridge {
                 worker: Some(worker),
                 #[cfg(any(target_os = "macos", windows))]
                 render_info: info.clone(),
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                adapter: adapter.clone(),
                 backend,
             },
             config,
@@ -579,6 +587,14 @@ impl PreviewBridge {
     #[cfg(any(target_os = "macos", windows))]
     pub fn offscreen_device(&self) -> Result<RenderDevice, String> {
         RenderDevice::offscreen_session(&self.backend, self.render_info.clone())
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub fn offscreen_device(&self) -> Result<RenderDevice, String> {
+        let (render, _) = RenderDevice::from_shared_wgpu(
+            self.backend.device.as_ref().clone(), self.backend.queue.as_ref().clone(), &self.adapter,
+        )?;
+        render.backend().set_frame_budget(self.backend.frame_budget())?;
+        Ok(render)
     }
     pub fn request(&self, request: PreviewRequest) -> Result<(), String> {
         self.command(PreviewCommand::Exact(request))
@@ -654,7 +670,19 @@ fn pipeline_graph(
     Ok(graph)
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+#[path = "mobile_color.rs"]
+mod mobile_color;
+
 fn graph(request: &PreviewRequest) -> Result<open_quartz::Graph, String> {
+    let mut graph = build_graph(request)?;
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    mobile_color::convert_sources(&mut graph, request.sources(), request.managed_output)?;
+    crate::color_lut::add_texture_inputs(&mut graph)?;
+    Ok(graph)
+}
+
+fn build_graph(request: &PreviewRequest) -> Result<open_quartz::Graph, String> {
     if request.managed_output || !request.layers.is_empty() { return composition::graph(request); }
     let mut graph = pipeline_graph(&request.pipeline, request.width, request.height)?;
     if let Some(asset) = &request.asset {
@@ -726,6 +754,15 @@ fn configure(
     request: &PreviewRequest,
 ) -> Result<(bool, u64), String> {
     let key = playback::configuration(request)?;
+    configure_key(pipeline, configured, request, key)
+}
+
+fn configure_key(
+    pipeline: &mut FramePipeline,
+    configured: &mut Option<PreviewConfiguration>,
+    request: &PreviewRequest,
+    key: PreviewConfiguration,
+) -> Result<(bool, u64), String> {
     if configured.as_ref() == Some(&key) {
         return Ok((false, 0));
     }
@@ -743,9 +780,17 @@ use playback::run;
 
 #[cfg(any(target_os = "macos", windows))]
 #[path = "sequence_export.rs"]
+mod sequence_export;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+#[path = "mobile_sequence_export.rs"]
+mod mobile_sequence_export;
+
+#[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
+#[path = "export_task.rs"]
 pub(crate) mod export;
 
-#[cfg(any(test, target_os = "macos", windows))]
+#[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 #[path = "mask_tracking.rs"]
 pub(crate) mod mask_tracking;
 

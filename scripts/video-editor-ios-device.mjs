@@ -2,7 +2,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join, relative } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
@@ -28,7 +28,16 @@ export function openIosDevice(device, app) {
   const domain = ['--domain-type', 'appDataContainer', '--domain-identifier', id];
   const copy = (direction, source, destination) => ['copy', direction, ...domain,
     '--source', source, '--destination', destination, '--timeout', '7'];
-  let launched = false;
+  let launched = false, activeCase;
+  const proxyDirectory = () => join(directory, `proxies-${activeCase}`);
+  const launchResult = join(local, 'launch.json');
+  const relativeEntry = path => {
+    const entry = relative(directory, path);
+    if (entry === '..' || entry.startsWith('../') || isAbsolute(entry)) {
+      throw Error('iOS test output is outside the current run directory');
+    }
+    return entry;
+  };
 
   async function fetchResponse(url, { method, headers, body, signal }) {
     const request = randomUUID();
@@ -82,18 +91,23 @@ export function openIosDevice(device, app) {
   return {
     directory,
     fetchResponse,
+    get proxyDirectory() { return proxyDirectory(); },
+    beginCase(index) {
+      activeCase = index;
+    },
     async launch(project) {
       const environment = {
         SLINT_MCP_PORT: '49182',
         OPEN_QUARTZ_UI_DEVICE_RUN: run,
-        OPEN_QUARTZ_EDITOR_RECOVERY_DIR: join(directory, 'recovery'),
-        OPEN_QUARTZ_RENDER_QUEUE_DIR: join(directory, 'queue'),
-        OPEN_QUARTZ_PROXY_CACHE_DIR: join(directory, 'proxies'),
+        OPEN_QUARTZ_EDITOR_RECOVERY_DIR: join(directory, `recovery-${activeCase}`),
+        OPEN_QUARTZ_RENDER_QUEUE_DIR: join(directory, `queue-${activeCase}`),
+        OPEN_QUARTZ_PROXY_CACHE_DIR: proxyDirectory(),
       };
       for (let attempt = 0; ; attempt++) {
         try {
+          rmSync(launchResult, { force: true });
           dc('process', 'launch', '--timeout', '12', '--terminate-existing', '--environment-variables',
-            JSON.stringify(environment), id, ...(project ? ['--project', project] : []));
+            JSON.stringify(environment), '--json-output', launchResult, id, ...(project ? ['--project', project] : []));
           break;
         } catch (error) {
           if (attempt >= 2 || !error.stderr?.includes('process identifier of the launched application could not be determined')) {
@@ -104,21 +118,31 @@ export function openIosDevice(device, app) {
       }
       launched = true;
     },
+    terminate() {
+      const result = JSON.parse(readFileSync(launchResult, 'utf8')).result;
+      const pid = result.process?.processIdentifier ?? result.processIdentifier;
+      if (!Number.isSafeInteger(pid) || pid <= 0) throw Error('Studio launch did not return an iOS process ID');
+      dc('process', 'terminate', '--pid', String(pid), '--timeout', '7');
+    },
     stage(source, name) {
       dc(...copy('to', source, `${remote}/${name}`));
     },
-    read(path) {
-      const name = basename(path);
-      const destination = join(local, name);
+    download(path, destination) {
       rmSync(destination, { force: true });
-      dc(...copy('from', `${remote}/${name}`, destination));
+      const entry = relativeEntry(path);
+      if (!entry) throw Error('Expected an iOS test file path');
+      dc(...copy('from', `${remote}/${entry}`, destination));
+    },
+    read(path) {
+      const destination = join(local, basename(path));
+      this.download(path, destination);
       return readFileSync(destination, 'utf8');
     },
-    exists(path) {
+    files(path = directory) {
       const list = join(local, 'files.json');
-      dc('info', 'files', ...domain, '--subdirectory', remote, '--no-recurse',
+      dc('info', 'files', ...domain, '--subdirectory', join(remote, relativeEntry(path)), '--no-recurse',
         '--json-output', list, '--timeout', '7');
-      return JSON.parse(readFileSync(list, 'utf8')).result.files.some(file => file.name === basename(path));
+      return JSON.parse(readFileSync(list, 'utf8')).result.files.map(file => file.name);
     },
     close() {
       try {

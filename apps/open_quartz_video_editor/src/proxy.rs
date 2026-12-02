@@ -1,16 +1,21 @@
 use crate::document::{fingerprint_until, new_id, MediaAsset, ProjectData};
+use crate::file_lock::{try_lock, try_lock_shared, unlock};
 use crate::proxy_cache::{lock, make_room, CACHE_BYTES};
+#[cfg(any(target_os = "macos", windows))]
 use oq_media::Session;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", windows))]
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc,
 };
-use std::time::{Duration, SystemTime};
+#[cfg(any(target_os = "macos", windows))]
+use std::time::Duration;
+use std::time::SystemTime;
 
 #[derive(Default)]
 pub struct Proxies {
@@ -193,6 +198,10 @@ impl Proxies {
         if !asset.proxy_eligible() { return; }
         if let Some(entry) = self.entry(asset) {
             asset.path = entry.path.to_string_lossy().into_owned();
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                (asset.width, asset.height) = proxy_extent(asset);
+            }
         }
     }
 
@@ -224,6 +233,11 @@ fn default_proxy_directory() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("OpenQuartz Studio/Proxies"))
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn default_proxy_directory() -> Option<PathBuf> {
+    crate::mobile_dialog::storage_dir().ok().map(|root| root.join("Proxies"))
+}
+
 fn build(
     directory: &Path,
     asset: &MediaAsset,
@@ -231,24 +245,34 @@ fn build(
 ) -> Result<CacheEntry, String> {
     fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     let journal = lock(&directory.join(".proxy-cache.lock"))?;
-    journal.try_lock().map_err(|_| "The proxy cache is busy")?;
+    try_lock(&journal).map_err(|_| "The proxy cache is busy")?;
+    // Only this worker holds the journal. Remove staging files left behind if
+    // the operating system terminated an earlier app process.
+    for entry in fs::read_dir(directory).map_err(|error| error.to_string())?.filter_map(Result::ok) {
+        if entry.file_name().to_str().is_some_and(|name| name.starts_with(".building-") && name.ends_with(".mp4")) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
     let original = Path::new(&asset.path);
     let fingerprint = |path: &Path| fingerprint_until(path, || cancel.load(Ordering::Acquire));
     if fingerprint(original)? != asset.fingerprint {
         return Err("Original media changed since import".into());
     }
+    let cache_profile = if cfg!(any(target_os = "ios", target_os = "android")) {
+        "oq-mobile-preview-360p-v1"
+    } else {
+        "oq-preview-360p-v2"
+    };
     let key = format!(
         "{:x}",
-        Sha256::digest(format!("oq-preview-360p-v2:{}", asset.fingerprint).as_bytes())
+        Sha256::digest(format!("{cache_profile}:{}", asset.fingerprint).as_bytes())
     );
     let path = directory.join(format!("{key}.mp4"));
     let meta = path.with_extension("sha256");
     let lease = lock(&path.with_extension("lock"))?;
     if let Ok(hash) = fs::read_to_string(&meta) {
         if fingerprint(&path).is_ok_and(|current| current == hash) {
-            lease
-                .try_lock_shared()
-                .map_err(|_| "The cached proxy is busy")?;
+            try_lock_shared(&lease).map_err(|_| "The cached proxy is busy")?;
             if let Ok(file) = File::open(&path) {
                 let _ = file.set_modified(SystemTime::now());
             }
@@ -259,7 +283,7 @@ fn build(
             });
         }
     }
-    lease.try_lock().map_err(|_| "The cached proxy is in use")?;
+    try_lock(&lease).map_err(|_| "The cached proxy is in use")?;
     let temp = directory.join(format!(".{}.mp4", new_id("building", 0)));
     let result: Result<(), String> = (|| {
         transcode(asset, &temp, cancel)?;
@@ -281,10 +305,8 @@ fn build(
     })();
     let _ = fs::remove_file(&temp);
     result?;
-    lease.unlock().map_err(|error| error.to_string())?;
-    lease
-        .try_lock_shared()
-        .map_err(|_| "The new proxy is busy")?;
+    unlock(&lease).map_err(|error| error.to_string())?;
+    try_lock_shared(&lease).map_err(|_| "The new proxy is busy")?;
     Ok(CacheEntry {
         path,
         original: asset.fingerprint.clone(),
@@ -292,8 +314,7 @@ fn build(
     })
 }
 
-fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Result<(), String> {
-    let encoder = crate::media::proxy_encoder_path()?;
+fn proxy_extent(asset: &MediaAsset) -> (u32, u32) {
     let scale = (640.0 / f64::from(asset.width))
         .min(360.0 / f64::from(asset.height))
         .min(1.0);
@@ -302,7 +323,18 @@ fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Res
     // minimum input extent than the source provides.
     let scale = scale.max(128.0 / f64::from(asset.width.min(asset.height)));
     let even = |value: u32| (f64::from(value) * scale / 2.0).round().max(1.0) as u32 * 2;
-    let (width, height) = (even(asset.width), even(asset.height));
+    (even(asset.width), even(asset.height))
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    crate::mobile_video::transcode_proxy(asset, destination, proxy_extent(asset), CACHE_BYTES, cancel)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    let encoder = crate::media::proxy_encoder_path()?;
+    let (width, height) = proxy_extent(asset);
     #[cfg(windows)]
     if width > 640 || height > 360 {
         return Err("Source aspect ratio cannot fit the hardware proxy dimensions".into());
@@ -383,6 +415,12 @@ fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Res
     }
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn match_frames(original: &Path, proxy: &Path, cancel: &Arc<AtomicBool>) -> Result<(), String> {
+    crate::mobile_video::verify_proxy(original, proxy, cancel)
+}
+
+#[cfg(any(target_os = "macos", windows))]
 fn match_frames(original: &Path, proxy: &Path, cancel: &Arc<AtomicBool>) -> Result<(), String> {
     let mut original =
         Session::open_with_cancel(original, cancel.clone()).map_err(|error| error.to_string())?;

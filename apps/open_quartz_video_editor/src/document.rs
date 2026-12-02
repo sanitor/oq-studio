@@ -998,15 +998,7 @@ pub(crate) fn write_project_atomic(path: &Path, serialized: &[u8], revision: u64
     let installed = if replace {
         fs::rename(&temp, path)
     } else {
-        #[cfg(target_os = "android")]
-        {
-            use rustix::fs::{renameat_with, RenameFlags, CWD};
-            // Android's app sandbox rejects hard links. Publish the staged
-            // file atomically without replacing an existing destination.
-            renameat_with(CWD, &temp, CWD, path, RenameFlags::NOREPLACE).map_err(std::io::Error::from)
-        }
-        #[cfg(not(target_os = "android"))]
-        fs::hard_link(&temp, path)
+        publish_new_artifact(&temp, path)
     };
     if !replace || installed.is_err() {
         let _ = fs::remove_file(&temp);
@@ -1016,6 +1008,17 @@ pub(crate) fn write_project_atomic(path: &Path, serialized: &[u8], revision: u64
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+pub(crate) fn publish_new_artifact(temp: &Path, path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        // The Android app sandbox disallows hard links.
+        renameat_with(CWD, temp, CWD, path, RenameFlags::NOREPLACE).map_err(std::io::Error::from)
+    }
+    #[cfg(not(target_os = "android"))]
+    fs::hard_link(temp, path)
 }
 
 fn decode_project_file(bytes: &[u8]) -> Result<ProjectData, String> {

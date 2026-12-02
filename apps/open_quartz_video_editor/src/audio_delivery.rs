@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::path::Path;
+#[cfg(any(target_os = "macos", windows))]
 use std::process::{Command, Stdio};
 use std::sync::{atomic::AtomicBool, Arc};
 
@@ -41,6 +42,7 @@ struct Level {
     true_peak_dbtp: Option<f64>,
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn command() -> Result<Command, String> {
     let mut command = Command::new(open_quartz::media::native::find_ffmpeg()?);
     #[cfg(windows)]
@@ -52,12 +54,14 @@ fn command() -> Result<Command, String> {
     Ok(command)
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn input(command: &mut Command, path: &Path) {
     command
         .args(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i"])
         .arg(path);
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn run(command: &mut Command) -> Result<String, String> {
     let result = command
         .stdout(Stdio::null())
@@ -70,6 +74,7 @@ fn run(command: &mut Command) -> Result<String, String> {
     Ok(log.into_owned())
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn measure(path: &Path, raw: bool) -> Result<Level, String> {
     let mut command = command()?;
     if raw {
@@ -126,6 +131,7 @@ fn mix_raw(project: &ProjectData, range: &Range<u64>, path: &Path) -> Result<(),
     writer.flush().map_err(|error| error.to_string())
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn write_wav(raw: &Path, path: &Path, gain: f64) -> Result<(), String> {
     let mut command = command()?;
     input(&mut command, raw);
@@ -142,6 +148,12 @@ fn write_wav(raw: &Path, path: &Path, gain: f64) -> Result<(), String> {
         .arg(path))?;
     Ok(())
 }
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+#[path = "audio_delivery_mobile.rs"]
+mod mobile;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use mobile::{measure, write_wav};
 
 pub fn export(
     project: ProjectData,
@@ -212,7 +224,7 @@ pub fn export(
     let mut published = Vec::new();
     for file in files {
         let destination = path.join(&file);
-        if let Err(error) = fs::hard_link(staging.path().join(file), &destination) {
+        if let Err(error) = crate::document::publish_new_artifact(&staging.path().join(file), &destination) {
             for entry in published {
                 let _ = fs::remove_file(entry);
             }

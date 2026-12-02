@@ -2,7 +2,9 @@ package org.openquartz.studio;
 
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
+import android.hardware.HardwareBuffer;
 import android.media.Image;
+import android.media.ImageReader;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
@@ -17,15 +19,18 @@ import java.nio.ByteBuffer;
 /** A video-only, presentation-timestamped decoder owned by one Rust worker. */
 public final class HardwareVideoDecoder implements AutoCloseable {
     private static final long TIMEOUT_NS = 5_000_000_000L;
+    private static final int EXYNOS_SPLIT_10BIT = 0x125;
 
     public final int width;
     public final int height;
     public final long originUs;
     public final long durationUs;
     public final String codecName;
+    public final int hdrTransfer;
     private final MediaExtractor extractor;
     private final MediaCodec codec;
     private final MediaFormat format;
+    private final ImageReader surfaceReader;
     private final MediaCodec.BufferInfo output = new MediaCodec.BufferInfo();
     private boolean inputEnded;
     private boolean outputEnded;
@@ -39,6 +44,7 @@ public final class HardwareVideoDecoder implements AutoCloseable {
         }
         extractor = new MediaExtractor();
         MediaCodec candidate = null;
+        ImageReader reader = null;
         try {
             extractor.setDataSource(path);
             MediaFormat selected = null;
@@ -55,24 +61,36 @@ public final class HardwareVideoDecoder implements AutoCloseable {
             format = selected;
             width = format.getInteger(MediaFormat.KEY_WIDTH);
             height = format.getInteger(MediaFormat.KEY_HEIGHT);
-            durationUs = format.getLong(MediaFormat.KEY_DURATION);
+            long reportedDurationUs = format.getLong(MediaFormat.KEY_DURATION);
             originUs = extractor.getSampleTime();
-            if (width <= 0 || height <= 0 || width > 8192 || height > 8192 || originUs < 0 || durationUs <= 0) {
+            if (width <= 0 || height <= 0 || width > 8192 || height > 8192 || originUs < 0 || reportedDurationUs <= 0) {
                 throw new IOException("The video must have a supported extent and known timestamps");
             }
+            durationUs = sourceDuration(reportedDurationUs);
             int transfer = format.getInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
-            if (transfer == MediaFormat.COLOR_TRANSFER_ST2084 || transfer == MediaFormat.COLOR_TRANSFER_HLG) {
-                throw new IOException("The Android hardware preview currently accepts SDR video");
+            hdrTransfer = transfer == MediaFormat.COLOR_TRANSFER_ST2084 ? 1
+                : transfer == MediaFormat.COLOR_TRANSFER_HLG ? 2 : 0;
+            if (hdrTransfer != 0 && Build.VERSION.SDK_INT < 33) {
+                throw new IOException("10-bit hardware preview requires Android 13");
             }
-            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
+            if (hdrTransfer == 0) {
+                format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
+            } else {
+                // A hardware component may expose P010 only through its image surface.
+                reader = ImageReader.newInstance(width, height, ImageFormat.YCBCR_P010, 2,
+                    HardwareBuffer.USAGE_CPU_READ_OFTEN);
+            }
             String mime = format.getString(MediaFormat.KEY_MIME);
             String selectedName = null;
             for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
                 if (info.isEncoder() || !info.isHardwareAccelerated() || info.isSoftwareOnly()) continue;
                 try {
                     if (!info.getCapabilitiesForType(mime).isFormatSupported(format)) continue;
+                    if (reader != null) {
+                        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010);
+                    }
                     candidate = MediaCodec.createByCodecName(info.getName());
-                    candidate.configure(format, null, null, 0);
+                    candidate.configure(format, reader == null ? null : reader.getSurface(), null, 0);
                     candidate.start();
                     selectedName = info.getName();
                     break;
@@ -84,19 +102,36 @@ public final class HardwareVideoDecoder implements AutoCloseable {
             if (candidate == null) throw new IOException("No hardware MediaCodec accepted this video");
             codec = candidate;
             codecName = selectedName;
+            surfaceReader = reader;
             Log.i("OpenQuartzVideo", "Hardware decoder: " + codecName);
         } catch (RuntimeException | IOException failure) {
             try {
                 if (candidate != null) candidate.release();
             } finally {
                 extractor.release();
+                if (reader != null) reader.close();
             }
             throw failure;
         }
     }
 
+    private long sourceDuration(long reported) {
+        if (originUs == 0) return reported;
+        // MP4 edit lists can include a leading empty interval in the reported
+        // track duration. Other extractors report the span from the first frame.
+        extractor.seekTo(Math.addExact(reported, originUs), MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+        long last = originUs;
+        for (long pts = extractor.getSampleTime(); pts >= 0; pts = extractor.getSampleTime()) {
+            last = Math.max(last, pts);
+            if (!extractor.advance()) break;
+        }
+        extractor.seekTo(originUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+        return reported > last ? reported - originUs : reported;
+    }
+
     public Frame frameAt(long relativeUs) throws IOException {
-        long target = Math.addExact(originUs, Math.max(0, relativeUs));
+        relativeUs = Math.max(0, relativeUs);
+        long target = Math.addExact(originUs, relativeUs);
         if (lastTargetUs != Long.MIN_VALUE && (target < lastTargetUs || target - lastTargetUs > 1_000_000)) {
             extractor.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
             codec.flush();
@@ -108,32 +143,63 @@ public final class HardwareVideoDecoder implements AutoCloseable {
             extractor.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
         }
         lastTargetUs = target;
-        long deadline = System.nanoTime() + TIMEOUT_NS;
-        while (next == null || next.ptsUs <= target) {
+        while (next == null || next.ptsUs <= relativeUs) {
             if (next != null) {
                 previous = next;
-                next = null;
             }
-            if (outputEnded) break;
-            if (System.nanoTime() >= deadline) throw new IOException("Hardware decoder timed out");
-            feed();
-            int index = codec.dequeueOutputBuffer(output, 5_000);
-            if (index < 0) continue;
-            try {
-                outputEnded = (output.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
-                if (output.size > 0 && (output.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                    try (Image image = codec.getOutputImage(index)) {
-                        if (image == null) throw new IOException("Hardware codec provided no video image");
-                        next = convert(image, output.presentationTimeUs, codec.getOutputFormat(index));
-                    }
-                }
-            } finally {
-                codec.releaseOutputBuffer(index, false);
-            }
+            next = decodeNext(true);
+            if (next == null) break;
         }
         Frame frame = previous != null ? previous : next;
         if (frame == null) throw new IOException("Hardware codec produced no presentation frame");
         return frame;
+    }
+
+    public Frame nextFrame(boolean pixels) throws IOException {
+        return decodeNext(pixels);
+    }
+
+    private Frame decodeNext(boolean pixels) throws IOException {
+        long deadline = System.nanoTime() + TIMEOUT_NS;
+        while (!outputEnded) {
+            if (System.nanoTime() >= deadline) throw new IOException("Hardware decoder timed out");
+            feed();
+            int index = codec.dequeueOutputBuffer(output, 5_000);
+            if (index < 0) continue;
+            boolean released = false;
+            try {
+                outputEnded = (output.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                if (output.size > 0 && (output.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                    if (!pixels) return new Frame(output.presentationTimeUs - originUs, null);
+                    MediaFormat outputFormat = codec.getOutputFormat(index);
+                    if (surfaceReader != null) {
+                        codec.releaseOutputBuffer(index, true);
+                        released = true;
+                    }
+                    try (Image image = surfaceReader == null ? codec.getOutputImage(index) : surfaceImage(deadline)) {
+                        if (image == null) throw new IOException("Hardware codec provided no video image");
+                        return convert(image, output.presentationTimeUs, outputFormat);
+                    }
+                }
+            } finally {
+                if (!released) codec.releaseOutputBuffer(index, false);
+            }
+        }
+        return null;
+    }
+
+    private Image surfaceImage(long deadline) throws IOException {
+        while (System.nanoTime() < deadline) {
+            Image image = surfaceReader.acquireNextImage();
+            if (image != null) return image;
+            try {
+                Thread.sleep(2);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted waiting for the 10-bit video surface", interrupted);
+            }
+        }
+        throw new IOException("Hardware decoder did not provide a 10-bit surface image");
     }
 
     private void feed() throws IOException {
@@ -153,7 +219,8 @@ public final class HardwareVideoDecoder implements AutoCloseable {
     }
 
     private Frame convert(Image image, long ptsUs, MediaFormat outputFormat) throws IOException {
-        if (image.getFormat() != ImageFormat.YUV_420_888) {
+        int expected = hdrTransfer == 0 ? ImageFormat.YUV_420_888 : ImageFormat.YCBCR_P010;
+        if (image.getFormat() != expected) {
             throw new IOException("Unsupported hardware codec image format " + image.getFormat());
         }
         Rect crop = image.getCropRect();
@@ -171,11 +238,30 @@ public final class HardwareVideoDecoder implements AutoCloseable {
         }
         Image.Plane[] planes = image.getPlanes();
         Plane y = new Plane(planes[0]), u = new Plane(planes[1]), v = new Plane(planes[2]);
+        boolean split10 = hdrTransfer != 0 && y.stride < 2 * crop.right
+            && outputFormat.getInteger(MediaFormat.KEY_COLOR_FORMAT, 0) == EXYNOS_SPLIT_10BIT;
+        if (hdrTransfer != 0 && y.stride < 2 * crop.right && !split10) {
+            throw new IOException("Hardware decoder exposed an invalid 10-bit row stride");
+        }
         byte[] rgba = new byte[Math.multiplyExact(Math.multiplyExact(w, h), 4)];
         for (int row = 0, offset = 0; row < h; row++) {
             int py = crop.top + row;
             for (int col = 0; col < w; col++) {
                 int px = crop.left + col;
+                if (hdrTransfer != 0) {
+                    // Some Exynos gralloc versions expose only the high bytes
+                    // of their split 10-bit NV12 buffer through the public Image
+                    // planes. Decode the visible bytes at their actual stride.
+                    int y10 = split10 ? y.atByte(px, py) << 2 : y.at10(px, py);
+                    int cb10 = split10 ? u.atByte(px & ~1, py / 2) << 2 : u.at10(px / 2, py / 2);
+                    int cr10 = split10 ? u.atByte((px & ~1) + 1, py / 2) << 2 : v.at10(px / 2, py / 2);
+                    int packed = y10 | (cb10 << 10) | (cr10 << 20) | (full ? (1 << 30) : 0);
+                    rgba[offset++] = (byte) packed;
+                    rgba[offset++] = (byte) (packed >>> 8);
+                    rgba[offset++] = (byte) (packed >>> 16);
+                    rgba[offset++] = (byte) (packed >>> 24);
+                    continue;
+                }
                 int luma = y.at(px, py);
                 int cb = u.at(px / 2, py / 2) - 128;
                 int cr = v.at(px / 2, py / 2) - 128;
@@ -203,6 +289,7 @@ public final class HardwareVideoDecoder implements AutoCloseable {
             codec.release();
         } finally {
             extractor.release();
+            if (surfaceReader != null) surfaceReader.close();
         }
     }
 
@@ -217,6 +304,13 @@ public final class HardwareVideoDecoder implements AutoCloseable {
         }
         int at(int x, int y) {
             return bytes.get(start + y * stride + x * step) & 255;
+        }
+        int atByte(int x, int y) {
+            return bytes.get(start + y * stride + x) & 255;
+        }
+        int at10(int x, int y) {
+            int offset = start + y * stride + x * step;
+            return ((bytes.get(offset) & 255) | ((bytes.get(offset + 1) & 255) << 8)) >>> 6;
         }
     }
 
