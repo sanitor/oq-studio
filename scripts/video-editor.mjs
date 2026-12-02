@@ -74,7 +74,8 @@ if(mode==='package'){
   } else {
     const localEnv = {...env, MACOSX_DEPLOYMENT_TARGET:'13.0'};
     delete localEnv.CARGO_BUILD_TARGET;
-    await run('cargo',['rustc','--locked','--release','--manifest-path',manifest,'--target-dir',target,'--',
+    await run('cargo',['rustc','--locked','--release','--manifest-path',manifest,'--target-dir',target,
+      '--bin','open_quartz_video_editor','--',
       '-C','link-arg=-Wl,-rpath,@executable_path/../Resources/runtime'],localEnv);
     await packageVideoEditor(root,join(target,'release','open_quartz_video_editor'));
   }
