@@ -1,67 +1,110 @@
 # OpenQuartz Studio
 
-[![Rust](https://img.shields.io/badge/Rust-native-000000?logo=rust)](https://www.rust-lang.org/) [![Slint](https://img.shields.io/badge/UI-Slint-2379F4)](https://slint.dev/) [![wgpu](https://img.shields.io/badge/GPU-wgpu-6E56CF)](https://wgpu.rs/) [![FFmpeg](https://img.shields.io/badge/Media-FFmpeg-007808?logo=ffmpeg)](https://ffmpeg.org/) [![CI](https://github.com/sanitor/oq-studio/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/sanitor/oq-studio/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![CI](https://github.com/sanitor/oq-studio/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/sanitor/oq-studio/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-**A cross-platform video editor built for native GPU performance and local AI.** Cut on a non-destructive multitrack timeline, grade and composite with per-clip node graphs, and turn dialogue into an editable rough cut.
+**A native video editor for Windows, macOS, iOS, iPadOS, and Android.** Cut on a multitrack timeline, grade and composite with per-clip GPU node graphs, and use local AI to turn dialogue into an editable rough cut or isolate a person in a shot.
 
-Studio targets desktop and mobile platforms. The desktop preview is available for **Windows x64** and **Apple Silicon macOS**. Mobile support is planned across platforms, including iOS, iPadOS and Android.
+[Desktop downloads](https://github.com/sanitor/oq-studio/releases) · [Mobile builds](#get-studio) · [中文使用文档](apps/open_quartz_video_editor/README.md) · [Roadmap](apps/open_quartz_video_editor/TODO.md)
 
-[Download the desktop preview](https://github.com/sanitor/oq-studio/releases) · [中文使用文档](apps/open_quartz_video_editor/README.md) · [Roadmap](apps/open_quartz_video_editor/TODO.md)
+![OpenQuartz Studio for macOS editing Orbit Study, with the media library, program monitor, title and caption tracks, and timeline markers](docs/images/readme/desktop-edit.webp)
 
-![OpenQuartz Studio editing the Orbital Study demo on Windows with a program monitor, media browser and layered timeline](docs/images/studio-windows.png)
+## Edit on a phone or tablet
 
-## Highlights
+The touch workspace puts the monitor above the timeline in portrait. A widescreen sequence fits the width, and a vertical sequence gets a taller preview while leaving room for the tracks. Open a widescreen sequence in landscape full-screen review and return to the edit at the same playhead position.
 
-### Edit and organize
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/readme/mobile-edit.webp" alt="iPhone simulator showing a widescreen sequence in the portrait multitrack editor" width="240"></td>
+    <td align="center"><img src="docs/images/readme/mobile-portrait.webp" alt="iPhone simulator showing a vertical sequence above the edit controls" width="240"></td>
+    <td align="center"><img src="docs/images/readme/android-edit.webp" alt="Android tablet showing a widescreen still-image sequence with titles, captions, and a narration track" width="314"></td>
+  </tr>
+  <tr><td>iPhone simulator · widescreen sequence</td><td>iPhone simulator · vertical sequence</td><td>Android tablet · still-image sequence</td></tr>
+</table>
 
-- **Work with a shared media library.** Import video, audio and stills, search project media, mark source In/Out points, and relink moved originals by content fingerprint. Autosave recovery and previous project versions help recover edits.
-- **Cut with a multitrack timeline.** Insert or overwrite, trim and ripple, roll a cut, slip or slide a clip, and keep linked audio in sync. Organize edits with markers, nested sequences and synchronized multicam switching.
-- **Build motion and titles.** Animate position, scale, rotation, crop, opacity and effect parameters. Use blend modes, dissolves, speed changes, titles and editable subtitles.
+![Landscape full-screen playback on the iPhone simulator with transport controls](docs/images/readme/mobile-landscape.webp)
 
-### Grade and composite
+[Mobile workspace and platform notes](apps/open_quartz_video_editor/MOBILE_UI_DESIGN.md)
 
-- **Build a GPU graph for each clip.** Search the node catalog, preview effects on thumbnail tiles, connect branches, and monitor intermediate nodes or final output. Add built-in color, filter, distortion and blend nodes, or write a custom WGSL shader.
-- **Grade and compare shots.** Use ACEScg color management, primaries, HDR zones, channel curves, RGB mixing, CUBE LUTs and scopes. Compare against the original or a saved still, copy grades between clips, and keep alternate grade versions.
-- **Shape and track a composite.** Combine layers and mattes, track feathered masks, correct tracking drift, and apply shared exposure or saturation adjustments across a track or sequence.
+## Organize footage and cut precisely
 
-![Nodes workspace showing the searchable effect browser, a clip-level Color Corrector, the program monitor and the inspector](docs/images/node-grading.png)
+Import video, audio, and stills into a searchable media library shared across sequences. Preview the original, mark source In and Out points, and insert or overwrite on the timeline.
 
-### Local AI for editing and compositing
+![Source monitor with source In and Out controls and the searchable media library](docs/images/readme/source.webp)
 
-- **Transcribe and cut by text.** Run Whisper locally, search recognized dialogue, jump to the source timestamp, and turn selected segments into a rough cut with linked audio and editable subtitles.
-- **Isolate a person in the node graph.** Add Person Matte to composite a foreground subject over another video track.
+Relink moved originals by content fingerprint. Projects support autosave recovery and access to the previous saved version.
 
-![Studio transcript panel showing timestamped dialogue, segment controls and the rough-cut action](docs/images/local-transcription.png)
+![Relink Media dialog with an offline original flagged in the library](docs/images/readme/relink.webp)
 
-*Local Whisper transcription of a short excerpt from John F. Kennedy's inaugural address. Setup requires a local CLI and model. See the [transcription guide](apps/open_quartz_video_editor/README.md#本地转录与文本粗剪).*
+Trim, ripple, roll, slip, or slide on a frame-accurate multitrack timeline with linked audio. Navigate by markers, change clip speed, nest live sequences, and cut between synchronized camera angles while keeping the original sound.
 
-### Mix and deliver
+![Synchronized camera angles above the Studio timeline](docs/images/readme/multicam.webp)
 
-- **Edit and mix audio.** Work with linked or independent audio, waveforms, fades, crossfades, clip gain, track mute and solo, and level meters.
-- **Export and exchange.** Queue H.264 SDR or HEVC HDR MP4 exports, create ProRes 422 HQ SDR masters, and deliver 24-bit PCM mixes and stems with LUFS and true-peak reporting. Import or export SRT subtitles and exchange supported timeline edits with OTIO.
+## Animate titles, effects, and composites
 
-See the [editor guide](apps/open_quartz_video_editor/README.md) for codec support, OTIO coverage and HDR delivery limits.
+Add titles or editable captions on dedicated tracks, import or export SRT, and burn subtitles into the finished picture. Keyframe position, scale, rotation, crop, opacity, or effect parameters. Combine layers with blend modes, dissolves, and feathered masks, and track a mask through a shot.
 
-### Native GPU playback
+![Studio transform controls around a masked inset, with position and scale keyframes on the timeline](docs/images/readme/motion.webp)
 
-Studio uses Rust and Slint for the interface, wgpu for rendering, and oq-media with FFmpeg for timestamp-accurate media access. Supported decoded frames stay on the GPU for preview and compositing. Playback uses a bounded frame window, and background proxy generation can make demanding projects easier to edit.
+## Grade with GPU node graphs
 
-![Studio previewing a synthetic 7680 by 4320 test clip on Windows](docs/images/gpu-8k-preview.png)
+Build a graph for each clip, branch and reconnect effects, and inspect an intermediate node or the final image. The searchable catalog includes color, filter, distortion, blend, and mask nodes. Custom WGSL authoring is available on desktop and iOS.
 
-*8K preview with synthetic footage on Windows. Frame delivery depends on the hardware, footage and effects. See the [8K measurement notes](apps/open_quartz_video_editor/DESIGN.md#912-8k实测与可复跑证据2026-11-20) for benchmark setup and results.*
+Grade in ACEScg with primaries, HDR zones, RGB mixing, channel curves, qualifiers, and embedded CUBE LUTs. Check the result with scopes or an original/grade comparison, store reference stills, match shots, and switch between grade versions.
+
+![Clip-level nodes, Color Corrector controls, and a vectorscope over the monitor](docs/images/readme/grade.webp)
+
+## Run AI locally
+
+Use **Whisper** to find dialogue, jump to its source time, and turn selected segments into a rough cut with linked audio and editable subtitles. **Person Matte** runs on the GPU as a clip effect and lets you composite the subject against a different background. Both use local model files. Desktop transcription also requires `whisper-cli`. [Transcription setup](apps/open_quartz_video_editor/README.md#本地转录与文本粗剪)
+
+<table>
+  <tr>
+    <td><img src="docs/images/readme/mobile-transcript.webp" alt="Whisper transcript search, timestamped dialogue, and the rough-cut action on the iPhone simulator" width="320"></td>
+    <td><img src="docs/images/readme/mobile-matte.webp" alt="The Person Matte node compositing an astronaut over an aurora on the iPhone simulator" width="320"></td>
+  </tr>
+  <tr><td>Transcript and text-based rough cut</td><td>Person Matte composite</td></tr>
+</table>
+
+## Mix, export, and exchange
+
+Edit linked or independent audio by waveform. Trim, fade, crossfade, adjust clip gain, and use mute, solo, and track meters. Deliver a 24-bit PCM mix or time-aligned WAV stems with LUFS and true-peak reporting.
+
+![Studio audio tracks showing waveforms, track controls, and the selected clip's gain and fades](docs/images/readme/audio.webp)
+
+![Audio delivery settings with a frame range, target loudness, true-peak ceiling, and stem export](docs/images/readme/audio-delivery.webp)
+
+Queue selected ranges as SDR H.264 or HDR10/HLG HEVC Main 10 with AAC. Export a ProRes 422 HQ SDR master with 24-bit stereo PCM, or exchange supported cuts, tracks, and markers through OTIO. Queued jobs store their sequence and export settings so editing can continue while the queue waits. [HDR workflow](apps/open_quartz_video_editor/HDR_WORKFLOW.md) · [Timeline interchange guide](apps/open_quartz_video_editor/README.md#时间线交换与专业母版)
+
+![Studio's export settings for an HDR10 MP4 with a selected frame range](docs/images/readme/export.webp)
+
+![Studio render queue with multiple deliveries waiting to be rendered](docs/images/readme/queue.webp)
+
+![Sequence settings with OTIO import and export and ProRes master actions](docs/images/readme/exchange.webp)
+
+## Hardware playback and verified proxies
+
+Studio uses Rust and Slint for its native interface and wgpu for rendering. The playback pipeline follows source presentation timestamps and uses a bounded frame window. Generate verified preview proxies in the background and switch between proxies and originals. Delivery uses original media. Codec, resolution, and HDR display capabilities depend on the device.
+
+![Studio showing proxy status in the media library with proxy preview enabled](docs/images/readme/proxy.webp)
+
+![OpenQuartz Studio previewing synthetic 7680 × 4320 footage on Windows](docs/images/gpu-8k-preview.png)
+
+*The 8K capture uses synthetic footage on Windows. See the [playback measurements](apps/open_quartz_video_editor/DESIGN.md#eight-k-playback-evidence) for conditions and results.*
 
 ## Get Studio
 
-Download the appropriate archive from [GitHub Releases](https://github.com/sanitor/oq-studio/releases), then extract the entire archive.
+| Platform | Get started | Native media path |
+| --- | --- | --- |
+| Windows x64 | Download the ZIP from [GitHub Releases](https://github.com/sanitor/oq-studio/releases), extract it, and run `open_quartz_video_editor.exe`. | Direct3D 12 and D3D12VA |
+| macOS on Apple Silicon | Download the ZIP from [GitHub Releases](https://github.com/sanitor/oq-studio/releases), extract it, and open `OpenQuartz Studio.app`. | Metal and VideoToolbox |
+| iOS and iPadOS | Build with Xcode tools on macOS and development-sign the app for a device. See the [mobile build instructions](apps/open_quartz_video_editor/MOBILE_UI_DESIGN.md#移动端测试). | Metal and VideoToolbox |
+| Android | Build an APK for an ARM64 device with the Android SDK and NDK. See the [mobile build instructions](apps/open_quartz_video_editor/MOBILE_UI_DESIGN.md#移动端测试). | Vulkan and MediaCodec |
 
-| Platform | Launch |
-| --- | --- |
-| Windows x64 | Run `open_quartz_video_editor.exe` from the extracted folder. Uses Direct3D 12 and D3D12VA. |
-| macOS Apple Silicon | Open `OpenQuartz Studio.app` from the extracted archive. Uses Metal and VideoToolbox. |
+GitHub Releases provides desktop ZIPs. The mobile build scripts produce development builds from source. The mobile E2E suite covers 138 scenarios, including hardware checks on iPhone and Android devices. [Mobile acceptance notes](apps/open_quartz_video_editor/MOBILE_UI_DESIGN.md#原生接入与验收)
 
-## Build from source
+### Build from source
 
-Use a supported desktop host with Rust **1.92 or later** and Node.js **22**. On Windows, install the MSVC C++ build tools and LLVM for FFmpeg bindings. The scripts prepare the native media runtime.
+Use Rust 1.92 or later and Node.js 22. On Windows, install the MSVC C++ build tools and LLVM. The scripts prepare the native desktop media runtime.
 
 ```sh
 npm ci
@@ -70,8 +113,10 @@ npm run test:video-editor:portable
 npm run package:video-editor
 ```
 
-The package command writes the verified desktop archive to `dist-desktop/`. See the [detailed setup and hardware test guide](apps/open_quartz_video_editor/README.md).
+Desktop packages are written to `dist-desktop/`. The mobile build and test commands are in the [mobile setup guide](apps/open_quartz_video_editor/MOBILE_UI_DESIGN.md#移动端测试).
 
-## Project and license
+## Project and credits
 
-Studio uses the [OpenQuartz graph runtime](https://github.com/sanitor/open_quartz), [oq-media](https://crates.io/crates/oq-media) and [slint_code_editor](https://crates.io/crates/slint_code_editor). Studio source is licensed under [MIT](LICENSE). Distributed third-party components retain their own license notices.
+Studio is [MIT licensed](LICENSE) and builds on the [OpenQuartz graph runtime](https://github.com/sanitor/open_quartz), [Slint](https://slint.dev/), [wgpu](https://wgpu.rs/), and [FFmpeg](https://ffmpeg.org/). Distributed third-party components retain their own license notices.
+
+The *Orbit Study* screenshots use NASA imagery, including [Matthew Dominick’s aurora photograph](https://www.nasa.gov/image-article/red-and-green-aurora-move-through-earths-atmosphere/), [Shane Kimbrough’s aurora photograph](https://www.nasa.gov/image-article/great-aurora/), and [Orion, Earth, and the Moon](https://www.nasa.gov/image-article/orion-earth-moon/). The Person Matte screenshot uses the [Eileen Collins regression fixture](tests/fixtures/inference/README.md). The transcript shows an excerpt from John F. Kennedy’s inaugural address.
