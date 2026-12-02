@@ -70,9 +70,11 @@ fn mastering_atom() -> Vec<u8> {
     box_data
 }
 
-pub(super) fn attach_hdr10_mastering(path: &Path) -> Result<(), String> {
-    let io = |error: std::io::Error| format!("Cannot write MP4 mastering metadata: {error}");
-    let mut file = OpenOptions::new().read(true).write(true).open(path).map_err(io)?;
+fn io(error: std::io::Error) -> String {
+    format!("Cannot update MP4 metadata: {error}")
+}
+
+fn read_movie(file: &mut std::fs::File) -> Result<(Atom, Vec<u8>), String> {
     let len = usize::try_from(file.metadata().map_err(io)?.len()).map_err(|_| "MP4 is too large")?;
     let mut offset = 0;
     let mut movie = None;
@@ -98,6 +100,64 @@ pub(super) fn attach_hdr10_mastering(path: &Path) -> Result<(), String> {
     let mut data = vec![0u8; size];
     file.seek(SeekFrom::Start(movie.start as u64)).map_err(io)?;
     file.read_exact(&mut data).map_err(io)?;
+    Ok((movie, data))
+}
+
+#[cfg(target_os = "ios")]
+pub(super) fn preserve_aac_priming(path: &Path, priming: i32) -> Result<(), String> {
+    if priming == 0 {
+        return Ok(());
+    }
+    let mut file = OpenOptions::new().read(true).write(true).open(path).map_err(io)?;
+    let (movie, data) = read_movie(&mut file)?;
+    let root = atom_header(&data, 0, data.len())?;
+    let child = |parent: &Atom, kind: &[u8; 4]| {
+        Ok::<_, String>(children(&data, parent.payload..parent.end)?
+            .into_iter().find(|atom| &atom.kind == kind))
+    };
+    for track in children(&data, root.payload..root.end)?.into_iter().filter(|atom| &atom.kind == b"trak") {
+        let Some(media) = child(&track, b"mdia")? else { continue; };
+        let Some(handler) = child(&media, b"hdlr")? else { continue; };
+        if data.get(handler.payload + 8..handler.payload + 12) != Some(b"soun") {
+            continue;
+        }
+        let media_header = child(&media, b"mdhd")?.ok_or("MP4 audio has no media header")?;
+        let scale_offset = media_header.payload + match data.get(media_header.payload) {
+            Some(0) => 12,
+            Some(1) => 20,
+            _ => return Err("Unrecognized MP4 audio media header version".into()),
+        };
+        let scale = u32::from_be_bytes(data.get(scale_offset..scale_offset + 4)
+            .ok_or("Truncated MP4 audio timescale")?.try_into().unwrap());
+        if u64::from(scale) != crate::document::SAMPLE_RATE {
+            return Err("MP4 audio timescale differs from the AAC encoder rate".into());
+        }
+        let edits = child(&track, b"edts")?.ok_or("MP4 audio has no edit atom")?;
+        let list = child(&edits, b"elst")?.ok_or("MP4 audio has no edit list")?;
+        let (start, bytes) = match data.get(list.payload).copied() {
+            Some(0) => (list.payload + 12, 4),
+            Some(1) => (list.payload + 16, 8),
+            _ => return Err("Unrecognized MP4 audio edit list version".into()),
+        };
+        if data.get(list.payload + 4..list.payload + 8) != Some(&1u32.to_be_bytes()) || start + bytes > list.end {
+            return Err("MP4 audio edit list must contain one complete edit".into());
+        }
+        // AVAssetExportSession can copy the AAC packets but drop the encoder
+        // delay from the M4A edit. Restore the media start in the existing edit.
+        if data[start..start + bytes].iter().all(|byte| *byte == 0) {
+            let encoded = i64::from(priming).to_be_bytes();
+            file.seek(SeekFrom::Start((movie.start + start) as u64)).map_err(io)?;
+            file.write_all(&encoded[encoded.len() - bytes..]).map_err(io)?;
+        }
+        return Ok(());
+    }
+    Err("Encoded MP4 has no audio track".into())
+}
+
+pub(super) fn attach_hdr10_mastering(path: &Path) -> Result<(), String> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path).map_err(io)?;
+    let (movie, mut data) = read_movie(&mut file)?;
+    let size = data.len();
     let root = atom_header(&data, 0, size)?;
     let mut sample_path = Vec::new();
     if !find_sample(&data, &root, &[*b"trak", *b"mdia", *b"minf", *b"stbl", *b"stsd"], &mut sample_path)? {

@@ -1,13 +1,68 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, isAbsolute, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
+import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 const id = 'org.openquartz.StudioHardwareAcceptance';
+
+function openAfcRelay(executable, udid, directory) {
+  const child = spawn(executable, [udid, id, directory], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const output = createInterface({ input: child.stdout });
+  let alive = true;
+  const pending = new Map();
+  let wake;
+  const started = new Promise(resolve => { wake = resolve; });
+  const stop = () => {
+    alive = false;
+    wake(false);
+    for (const { reject } of pending.values()) reject(Error('iOS AFC automation transport disconnected'));
+    pending.clear();
+  };
+  child.on('error', stop);
+  child.on('exit', stop);
+  child.stdin.on('error', stop);
+  output.on('line', line => {
+    if (line === 'ready') wake(true);
+    else {
+      const [request, status] = line.split(' ');
+      const response = pending.get(request);
+      if (!response) return;
+      if (status === '0') response.resolve();
+      else response.reject(Error(`iOS AFC automation request failed (${line})`));
+      pending.delete(request);
+    }
+  });
+  return {
+    async available(signal) {
+      if (!alive) return false;
+      return Promise.race([started, delay(5_000, false, { signal, ref: false })]);
+    },
+    async exchange(request, source, destination, signal) {
+      signal.throwIfAborted();
+      if (!alive) throw Error('iOS AFC automation transport is unavailable');
+      const result = new Promise((resolve, reject) => { pending.set(request, { resolve, reject }); });
+      child.stdin.write(`${request}\t${source}\t${destination}\t10000\n`);
+      const abort = () => {
+        pending.get(request)?.reject(signal.reason);
+        pending.delete(request);
+        child.kill();
+      };
+      signal.addEventListener('abort', abort, { once: true });
+      try { await result; } finally { signal.removeEventListener('abort', abort); }
+    },
+    close() {
+      alive = false;
+      output.close();
+      child.kill();
+    },
+  };
+}
 
 export function openIosDevice(device, app) {
   const actualId = execFileSync('plutil', ['-extract', 'CFBundleIdentifier', 'raw', join(app, 'Info.plist')], {
@@ -16,21 +71,31 @@ export function openIosDevice(device, app) {
   if (actualId !== id) throw Error(`Expected the signed Studio test app ${id}, got ${actualId}`);
   const command = (group, action, ...args) => ['devicectl', 'device', group, action, '--device', device, ...args];
   const dc = (...args) => execFileSync('xcrun', command(...args), { timeout: 65_000, encoding: 'utf8' });
-  dc('install', 'app', app, '--timeout', '60');
-  const list = JSON.parse(execFileSync('ios-deploy', ['--id', device, '-B', '-j', '-k',
-    'CFBundleIdentifier,Container'], { timeout: 15_000, encoding: 'utf8' })).Apps;
-  const container = list[id]?.Container;
-  if (!container) throw Error('Could not locate the installed Studio test container');
   const run = randomUUID().replaceAll('-', '');
   const remote = `Documents/oq-ui-${run}`;
-  const directory = join(container, remote);
   const local = mkdtempSync(join(tmpdir(), 'oq-ios-device-'));
+  try {
+    const lockState = join(local, 'lock-state.json');
+    dc('info', 'lockState', '--timeout', '10', '--json-output', lockState);
+    if (JSON.parse(readFileSync(lockState, 'utf8')).result.passcodeRequired) {
+      throw Error('Unlock the iPhone before launching the Studio test app');
+    }
+    dc('install', 'app', app, '--timeout', '60');
+  } catch (error) {
+    rmSync(local, { recursive: true, force: true });
+    throw error;
+  }
   const domain = ['--domain-type', 'appDataContainer', '--domain-identifier', id];
+  const afcProgram = process.env.VIDEO_EDITOR_IOS_AFC_RELAY;
+  const afcUdid = process.env.VIDEO_EDITOR_IOS_AFC_UDID;
+  const afc = afcProgram && afcUdid ? openAfcRelay(afcProgram, afcUdid, remote) : undefined;
   const copy = (direction, source, destination) => ['copy', direction, ...domain,
     '--source', source, '--destination', destination, '--timeout', '7'];
-  let launched = false, activeCase;
-  const proxyDirectory = () => join(directory, `proxies-${activeCase}`);
+  let launched = false, caseRemote, directory;
+  const proxyDirectory = () => join(directory, 'proxies');
   const launchResult = join(local, 'launch.json');
+  const fixtureMarker = join(local, '.fixture-root');
+  writeFileSync(fixtureMarker, '');
   const relativeEntry = path => {
     const entry = relative(directory, path);
     if (entry === '..' || entry.startsWith('../') || isAbsolute(entry)) {
@@ -55,21 +120,30 @@ export function openIosDevice(device, app) {
     writeFileSync(readyPath, '');
     const transfer = (direction, source, dest) => exec('xcrun', command(...copy(direction, source, dest)), { signal });
     try {
-      await transfer('to', requestPath, `${remote}/${basename(requestPath)}`);
-      try {
-        await transfer('to', readyPath, `${remote}/${basename(readyPath)}`);
-      } catch (error) {
-        // CoreDevice can lose the post-copy file lookup if the device has
-        // already consumed the marker. The matching response is the receipt.
-        if (!error.stderr?.includes('Failed to retrieve the file node')) throw error;
-      }
-      for (let attempt = 0; ; attempt++) {
+      if (afc && await afc.available(signal)) {
         try {
-          await transfer('from', `${remote}/${basename(responsePath)}`, responsePath);
-          break;
+          await afc.exchange(request, requestPath, responsePath, signal);
         } catch (error) {
-          if (attempt >= 6 || signal.aborted) throw error;
-          await delay(80, undefined, { signal });
+          afc.close();
+          throw new Error('iOS AFC automation disconnected', { cause: error });
+        }
+      } else {
+        await transfer('to', requestPath, `${remote}/${basename(requestPath)}`);
+        try {
+          await transfer('to', readyPath, `${remote}/${basename(readyPath)}`);
+        } catch (error) {
+          // CoreDevice can lose the post-copy file lookup if the device has
+          // already consumed the marker. The matching response is the receipt.
+          if (!error.stderr?.includes('Failed to retrieve the file node')) throw error;
+        }
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await transfer('from', `${remote}/${basename(responsePath)}`, responsePath);
+            break;
+          } catch (error) {
+            if (attempt >= 6 || signal.aborted) throw error;
+            await delay(80, undefined, { signal });
+          }
         }
       }
       const response = readFileSync(responsePath);
@@ -89,19 +163,27 @@ export function openIosDevice(device, app) {
   }
 
   return {
-    directory,
     fetchResponse,
     get proxyDirectory() { return proxyDirectory(); },
-    beginCase(index) {
-      activeCase = index;
+    beginCase(index, attempt) {
+      const name = attempt === 1 ? `case-${index}` : `case-${index}-attempt-${attempt}`;
+      caseRemote = join(remote, name);
+      const copyResult = join(local, 'fixture.json');
+      rmSync(copyResult, { force: true });
+      dc(...copy('to', fixtureMarker, join(caseRemote, basename(fixtureMarker))), '--json-output', copyResult);
+      // CoreDevice creates the parent folders when copying a file and returns
+      // its absolute path in the installed app's data container.
+      directory = dirname(fileURLToPath(JSON.parse(readFileSync(copyResult, 'utf8')).result.destination));
+      return directory;
     },
     async launch(project) {
       const environment = {
         SLINT_MCP_PORT: '49182',
         OPEN_QUARTZ_UI_DEVICE_RUN: run,
-        OPEN_QUARTZ_EDITOR_RECOVERY_DIR: join(directory, `recovery-${activeCase}`),
-        OPEN_QUARTZ_RENDER_QUEUE_DIR: join(directory, `queue-${activeCase}`),
+        OPEN_QUARTZ_EDITOR_RECOVERY_DIR: join(directory, 'recovery'),
+        OPEN_QUARTZ_RENDER_QUEUE_DIR: join(directory, 'queue'),
         OPEN_QUARTZ_PROXY_CACHE_DIR: proxyDirectory(),
+        OPEN_QUARTZ_STUDIO_MODEL_DIR: join(directory, 'Models'),
       };
       for (let attempt = 0; ; attempt++) {
         try {
@@ -125,13 +207,13 @@ export function openIosDevice(device, app) {
       dc('process', 'terminate', '--pid', String(pid), '--timeout', '7');
     },
     stage(source, name) {
-      dc(...copy('to', source, `${remote}/${name}`));
+      dc(...copy('to', source, join(caseRemote, name)));
     },
     download(path, destination) {
       rmSync(destination, { force: true });
       const entry = relativeEntry(path);
       if (!entry) throw Error('Expected an iOS test file path');
-      dc(...copy('from', `${remote}/${entry}`, destination));
+      dc(...copy('from', join(caseRemote, entry), destination));
     },
     read(path) {
       const destination = join(local, basename(path));
@@ -140,12 +222,13 @@ export function openIosDevice(device, app) {
     },
     files(path = directory) {
       const list = join(local, 'files.json');
-      dc('info', 'files', ...domain, '--subdirectory', join(remote, relativeEntry(path)), '--no-recurse',
+      dc('info', 'files', ...domain, '--subdirectory', join(caseRemote, relativeEntry(path)), '--no-recurse',
         '--json-output', list, '--timeout', '7');
       return JSON.parse(readFileSync(list, 'utf8')).result.files.map(file => file.name);
     },
     close() {
       try {
+        afc?.close();
         if (launched) {
           const end = join(local, 'end-run');
           writeFileSync(end, '');

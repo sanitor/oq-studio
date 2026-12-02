@@ -2,6 +2,17 @@
 #import <TargetConditionals.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+bool oq_ios_simulator_video_decode_enabled(void) {
+#if TARGET_OS_SIMULATOR && defined(OQ_UI_AUTOMATION)
+    const char *value = getenv("OPEN_QUARTZ_SIMULATOR_VIDEO_DECODE");
+    return value && strcmp(value, "1") == 0;
+#else
+    return false;
+#endif
+}
 
 #if TARGET_OS_IOS
 #import <UIKit/UIKit.h>
@@ -78,8 +89,9 @@ static void Decoded(void *context, void *frameContext, OSStatus status, VTDecode
     if (session && CFEqual(activeFormat, format)) return YES;
     [self reset];
     OSType codec = CMFormatDescriptionGetMediaSubType(format);
+    BOOL requireHardware = !oq_ios_simulator_video_decode_enabled();
     if ((codec != kCMVideoCodecType_H264 && codec != kCMVideoCodecType_HEVC) ||
-        !VTIsHardwareDecodeSupported(codec)) {
+        (requireHardware && !VTIsHardwareDecodeSupported(codec))) {
         Error(buffer, length, @"No hardware VideoToolbox decoder supports this video");
         return NO;
     }
@@ -93,24 +105,29 @@ static void Decoded(void *context, void *frameContext, OSStatus status, VTDecode
         fullRange && CFEqual(fullRange, kCFBooleanTrue)
             ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
             : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
-    NSDictionary *specification = @{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES};
+    NSDictionary *specification = requireHardware
+        ? @{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES}
+        : nil;
     NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(target)};
     VTDecompressionOutputCallbackRecord callback = { .decompressionOutputCallback = Decoded };
     OSStatus status = VTDecompressionSessionCreate(kCFAllocatorDefault, format,
         (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, &callback, &session);
     if (status != noErr || !session) {
-        Error(buffer, length, [NSString stringWithFormat:@"Cannot start hardware VideoToolbox (%d)", (int)status]);
+        Error(buffer, length, [NSString stringWithFormat:@"Cannot start %@VideoToolbox (%d)",
+            requireHardware ? @"hardware " : @"simulator ", (int)status]);
         return NO;
     }
-    CFTypeRef usingHardware = NULL;
-    status = VTSessionCopyProperty(session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-        kCFAllocatorDefault, &usingHardware);
-    BOOL verified = status == noErr && usingHardware && CFEqual(usingHardware, kCFBooleanTrue);
-    if (usingHardware) CFRelease(usingHardware);
-    if (!verified) {
-        [self reset];
-        Error(buffer, length, @"VideoToolbox did not confirm hardware decoding");
-        return NO;
+    if (requireHardware) {
+        CFTypeRef usingHardware = NULL;
+        status = VTSessionCopyProperty(session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+            kCFAllocatorDefault, &usingHardware);
+        BOOL verified = status == noErr && usingHardware && CFEqual(usingHardware, kCFBooleanTrue);
+        if (usingHardware) CFRelease(usingHardware);
+        if (!verified) {
+            [self reset];
+            Error(buffer, length, @"VideoToolbox did not confirm hardware decoding");
+            return NO;
+        }
     }
     activeFormat = CFRetain(format);
     return YES;
@@ -189,12 +206,12 @@ bool oq_ios_video_frame(void *handle, int64_t target_ns, uint8_t *rgba, size_t c
             CMTime targetTime = CMTimeAdd(video->origin, CMTimeMake(target_ns, 1000000000));
             AVSampleCursor *target = [video->track makeSampleCursorWithPresentationTimeStamp:targetTime];
             if (!target) { Error(buffer, length, @"Video frame is not seekable"); return false; }
-            // The editor rounds rational times down to nanoseconds. A sample in
-            // that same nanosecond is the requested frame, even if the container
-            // represents it with a fractional nanosecond.
+            // The editor floors rational times to nanoseconds. Studio's proxy
+            // writer can round the corresponding sample up by half a microsecond.
+            const int64_t quantization = video->track.naturalTimeScale == 1000000 ? 500 : 0;
             AVSampleCursor *following = [target copy];
             if ([following stepInPresentationOrderByCount:1] != 0 &&
-                TimeToNanoseconds(CMTimeSubtract(following.presentationTimeStamp, video->origin)) <= target_ns) {
+                TimeToNanoseconds(CMTimeSubtract(following.presentationTimeStamp, video->origin)) - target_ns <= quantization) {
                 target = following;
             }
             if (!video->last || !video->cached ||
@@ -245,7 +262,9 @@ bool oq_ios_video_frame(void *handle, int64_t target_ns, uint8_t *rgba, size_t c
                     if (status != noErr || (wanted && (result.status != noErr || !result.pixel))) {
                         if (result.pixel) CVPixelBufferRelease(result.pixel);
                         [video reset];
-                        Error(buffer, length, [NSString stringWithFormat:@"Hardware VideoToolbox frame failed (%d, %d)", (int)status, (int)result.status]);
+                        Error(buffer, length, [NSString stringWithFormat:@"%@ VideoToolbox frame failed (%d, %d)",
+                            oq_ios_simulator_video_decode_enabled() ? @"Simulator" : @"Hardware",
+                            (int)status, (int)result.status]);
                         return false;
                     }
                     if (wanted) {

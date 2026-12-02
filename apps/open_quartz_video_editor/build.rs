@@ -13,7 +13,11 @@ fn main() {
         println!("cargo:rerun-if-changed={audio_encoder}");
         let review = "platform/ios/review_orientation.m";
         println!("cargo:rerun-if-changed={review}");
-        cc::Build::new()
+        let mut bridge = cc::Build::new();
+        if std::env::var_os("CARGO_FEATURE_UI_AUTOMATION").is_some() {
+            bridge.define("OQ_UI_AUTOMATION", None);
+        }
+        bridge
             .file(source)
             .file(audio_encoder)
             .file(audio)
@@ -24,8 +28,8 @@ fn main() {
             .flag("-Wno-deprecated-declarations")
             .compile("oq_ios_hardware_video");
     }
-    let code_editor_ui = if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
-        "ui/android".into()
+    let code_editor_ui = if matches!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("android" | "ios")) {
+        "ui/mobile".into()
     } else {
         std::env::var_os("DEP_SLINT_CODE_EDITOR_UI_DIR").expect("Slint source directory")
     };

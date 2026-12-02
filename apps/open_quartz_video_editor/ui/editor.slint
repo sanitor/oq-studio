@@ -403,6 +403,7 @@ component TimelineClip inherits Rectangle {
         accessible-role: button;
         accessible-label: "Trim start of " + root.item.asset_name;
         enabled: !root.item.locked && root.trim_handles; scroll_x: root.scroll_x;
+        accessible-enabled: self.enabled;
         began => { root.focused(); root.additive = false; root.gesture_kind = "trim-start"; root.delta = 0; }
         preview(value, x, y) => { root.autoscroll(x, y); root.delta = root.bounded_delta("trim-start", root.snapped_delta("trim-start", value, root.item.track)); }
         finished(value, x, y) => { root.finish("trim-start", value == 0 ? 0 : root.snapped_delta("trim-start", value, root.item.track)); }
@@ -413,6 +414,7 @@ component TimelineClip inherits Rectangle {
         accessible-role: button;
         accessible-label: "Trim end of " + root.item.asset_name;
         enabled: !root.item.locked && root.trim_handles; scroll_x: root.scroll_x;
+        accessible-enabled: self.enabled;
         began => { root.focused(); root.additive = false; root.gesture_kind = "trim-end"; root.delta = 0; }
         preview(value, x, y) => { root.autoscroll(x, y); root.delta = root.bounded_delta("trim-end", root.snapped_delta("trim-end", value, root.item.track)); }
         finished(value, x, y) => { root.finish("trim-end", value == 0 ? 0 : root.snapped_delta("trim-end", value, root.item.track)); }
@@ -543,7 +545,7 @@ export component EditorWindow inherits Window {
     changed height => { if root.mobile_ui { root.cancel_token += 1; } }
     accessible-role: main;
     accessible-label: "OpenQuartz video editor";
-    accessible-description: "Project " + root.project_name + "; assets " + root.assets.length + "; clips " + root.clips.length + "; playhead " + root.selected_frame + " frames, " + root.timecode + "; " + root.project_status + (root.project_dirty ? "; Unsaved changes" : "") + "; " + root.io_status + "; " + root.monitor_status + "; " + root.hdr_monitor_status + (root.export_status == "" ? "" : "; " + root.export_status) + (root.audio_clips.length == 0 ? "" : "; audio clips " + root.audio_clips.length) + (root.audio_level == "" ? "" : "; " + root.audio_level) + (root.recovery_status == "" ? "" : "; " + root.recovery_status) + (root.selection_size > 1 ? "; " + root.selection_size + " selected" : "") + (root.proxy_status == "" ? "" : "; " + root.proxy_status) + (root.clips.length + root.audio_clips.length > 256 ? "; timeline window " + root.timeline_video_clips.length + " video · " + root.timeline_audio_clips.length + " audio" : "");
+    accessible-description: "Project " + root.project_name + "; assets " + root.assets.length + "; clips " + root.clips.length + "; playhead " + root.selected_frame + " frames, " + root.timecode + "; " + root.project_status + (root.project_dirty ? "; Unsaved changes" : "") + "; " + root.io_status + "; " + root.monitor_status + "; " + root.hdr_monitor_status + (root.export_status == "" ? "" : "; " + root.export_status) + (root.audio_clips.length == 0 ? "" : "; audio clips " + root.audio_clips.length) + (root.audio_level == "" ? "" : "; " + root.audio_level) + (root.recovery_status == "" ? "" : "; " + root.recovery_status) + (root.selection_size > 1 ? "; " + root.selection_size + " selected" : "") + (root.proxy_status == "" ? "" : "; " + root.proxy_status) + (root.pipeline_busy ? "; Pipeline preparation in progress" : "") + (root.show_transform ? "; Transform handles on" : "") + (root.clips.length + root.audio_clips.length > 256 ? "; timeline window " + root.timeline_video_clips.length + " video · " + root.timeline_audio_clips.length + " audio" : "");
     forward-focus: editor_focus;
     init => { Palette.color-scheme = ColorScheme.dark; Theme.dark = true; }
     in-out property <string> project_name: "Untitled Video";

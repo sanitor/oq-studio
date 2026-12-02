@@ -556,6 +556,17 @@ impl PreviewBridge {
             .spawn(move || run(render, validation_receiver, publish, worker_latest, worker_closed,
                 worker_progress, worker_delivered, worker_coalesced))
             .map_err(|e| e.to_string())?;
+        let decode_mode = if cfg!(any(target_os = "ios", target_os = "android")) {
+            "platform hardware decode"
+        } else {
+            "resident video only"
+        };
+        #[cfg(target_os = "ios")]
+        let decode_mode = if crate::mobile_video::simulator_video_decode_enabled() {
+            "simulator VideoToolbox decode"
+        } else {
+            decode_mode
+        };
         Ok((
             Self {
                 validation_sender,
@@ -575,12 +586,7 @@ impl PreviewBridge {
             config,
             format!(
                 "{} · {} · {}",
-                info.adapter_name, info.backend,
-                if cfg!(any(target_os = "ios", target_os = "android")) {
-                    "platform hardware decode"
-                } else {
-                    "resident video only"
-                }
+                info.adapter_name, info.backend, decode_mode
             ),
         ))
     }

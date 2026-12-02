@@ -1,7 +1,6 @@
 import { TextEdit } from "std-widgets.slint";
 
-// The Android developer build uses a plain multiline input for shader source.
-// The production Android inspector keeps this control hidden.
+// The mobile inspector uses the platform's multiline input for shader source.
 export global CodeEditorBridge {}
 
 export component CodeEditor inherits Rectangle {

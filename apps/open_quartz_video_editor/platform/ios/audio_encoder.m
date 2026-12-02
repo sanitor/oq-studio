@@ -61,13 +61,27 @@ static bool AddTrack(AVMutableComposition *composition, NSURL *url, AVMediaType 
 }
 
 bool oq_ios_mux_audio(const char *video, const char *audio, const char *destination, int64_t end_us,
-                      char *error, size_t capacity) {
+                      int32_t *priming, char *error, size_t capacity) {
     @autoreleasepool {
+        NSURL *audioURL = AudioURL(audio);
+        AudioFileID encoded = NULL;
+        AudioFilePacketTableInfo packets = {0};
+        UInt32 size = sizeof(packets);
+        OSStatus status = AudioFileOpenURL((__bridge CFURLRef)audioURL, kAudioFileReadPermission, 0, &encoded);
+        if (status == noErr) {
+            status = AudioFileGetProperty(encoded, kAudioFilePropertyPacketTableInfo, &size, &packets);
+            AudioFileClose(encoded);
+        }
+        if (status != noErr || packets.mPrimingFrames < 0) {
+            ExportAudioError(error, capacity, @"Cannot read AAC encoder priming information");
+            return false;
+        }
+        *priming = packets.mPrimingFrames;
         AVMutableComposition *composition = [AVMutableComposition composition];
         CMTime end = CMTimeMake(end_us, 1000000);
         NSError *failure = nil;
         if (!AddTrack(composition, AudioURL(video), AVMediaTypeVideo, end, &failure) ||
-            !AddTrack(composition, AudioURL(audio), AVMediaTypeAudio, end, &failure)) {
+            !AddTrack(composition, audioURL, AVMediaTypeAudio, end, &failure)) {
             ExportAudioError(error, capacity, failure.localizedDescription ?: @"Encoded media track is unavailable");
             return false;
         }

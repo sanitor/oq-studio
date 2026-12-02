@@ -19,6 +19,16 @@ static void WriterError(char *buffer, size_t capacity, NSString *message) {
     if (capacity) snprintf(buffer, capacity, "%s", message.UTF8String ?: "AVAssetWriter failed");
 }
 
+static OSStatus CreateMasterAudioFormat(CMAudioFormatDescriptionRef *format) {
+    const AudioStreamBasicDescription pcm = {
+        .mSampleRate = 48000, .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+        .mBytesPerPacket = 6, .mFramesPerPacket = 1, .mBytesPerFrame = 6,
+        .mChannelsPerFrame = 2, .mBitsPerChannel = 24,
+    };
+    return CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &pcm, 0, NULL, 0, NULL, NULL, format);
+}
+
 static void *OpenWriter(const char *path, uint32_t width, uint32_t height,
                         int32_t fps_numerator, int32_t fps_denominator, uint32_t bitrate,
                         int32_t profile, BOOL withAudio, char *error, size_t error_size) {
@@ -59,8 +69,14 @@ static void *OpenWriter(const char *path, uint32_t width, uint32_t height,
         [writer addInput:input];
         AVAssetWriterInput *audio = nil;
         if (withAudio) {
-            audio = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:nil];
-            audio.mediaTimeScale = 48000;
+            CMAudioFormatDescriptionRef format = NULL;
+            if (CreateMasterAudioFormat(&format) != noErr) {
+                WriterError(error, error_size, @"Cannot declare the native PCM format");
+                return NULL;
+            }
+            audio = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:nil
+                sourceFormatHint:format];
+            CFRelease(format);
             if (![writer canAddInput:audio]) {
                 WriterError(error, error_size, @"Cannot add the native PCM audio input");
                 return NULL;
@@ -222,18 +238,28 @@ void oq_ios_writer_close(void *handle) {
 
 void *oq_master_open(const char *path, uint32_t width, uint32_t height, uint32_t numerator,
                      uint32_t denominator, bool audio, char *error, size_t capacity) {
-    return OpenWriter(path, width, height, numerator, denominator, 0, 3, audio, error, capacity);
+    @try {
+        return OpenWriter(path, width, height, numerator, denominator, 0, 3, audio, error, capacity);
+    } @catch (NSException *exception) {
+        WriterError(error, capacity, exception.reason);
+        return NULL;
+    }
 }
 
 bool oq_master_video(void *handle, const uint8_t *pixels, int64_t frame, char *error, size_t capacity) {
     OQVideoWriter *session = (__bridge OQVideoWriter *)handle;
     CMTime position = CMTimeMake(frame * session.fpsDenominator, session.fpsNumerator);
-    return WriteFrame(handle, pixels, position, error, capacity);
+    @try {
+        return WriteFrame(handle, pixels, position, error, capacity);
+    } @catch (NSException *exception) {
+        WriterError(error, capacity, exception.reason);
+        return false;
+    }
 }
 
 bool oq_master_audio(void *handle, const int32_t *stereo, int64_t position, uint32_t count,
                      char *error, size_t capacity) {
-    @autoreleasepool {
+    @try { @autoreleasepool {
         OQVideoWriter *session = (__bridge OQVideoWriter *)handle;
         for (int elapsed = 0; elapsed < 5000 && !session.audio.readyForMoreMediaData; elapsed += 2) {
             if (session.writer.status != AVAssetWriterStatusWriting) break;
@@ -243,16 +269,10 @@ bool oq_master_audio(void *handle, const int32_t *stereo, int64_t position, uint
             WriterError(error, capacity, session.writer.error.localizedDescription ?: @"Cannot accept native PCM samples");
             return false;
         }
-        AudioStreamBasicDescription pcm = {
-            .mSampleRate = 48000, .mFormatID = kAudioFormatLinearPCM,
-            .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-            .mBytesPerPacket = 6, .mFramesPerPacket = 1, .mBytesPerFrame = 6,
-            .mChannelsPerFrame = 2, .mBitsPerChannel = 24,
-        };
         CMAudioFormatDescriptionRef format = NULL;
         CMBlockBufferRef block = NULL;
         CMSampleBufferRef samples = NULL;
-        OSStatus status = CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &pcm, 0, NULL, 0, NULL, NULL, &format);
+        OSStatus status = CreateMasterAudioFormat(&format);
         if (status == noErr) status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL,
             count * 6, kCFAllocatorDefault, NULL, 0, count * 6, kCMBlockBufferAssureMemoryNowFlag, &block);
         uint8_t encoded[1024 * 6];
@@ -271,13 +291,21 @@ bool oq_master_audio(void *handle, const int32_t *stereo, int64_t position, uint
         if (format) CFRelease(format);
         if (!ok) WriterError(error, capacity, session.writer.error.localizedDescription ?: @"Cannot append native PCM");
         return ok;
+    } } @catch (NSException *exception) {
+        WriterError(error, capacity, exception.reason);
+        return false;
     }
 }
 
 bool oq_master_finish(void *handle, int64_t frames, char *error, size_t capacity) {
     OQVideoWriter *session = (__bridge OQVideoWriter *)handle;
     CMTime duration = CMTimeMake(frames * session.fpsDenominator, session.fpsNumerator);
-    return FinishWriter(handle, duration, error, capacity);
+    @try {
+        return FinishWriter(handle, duration, error, capacity);
+    } @catch (NSException *exception) {
+        WriterError(error, capacity, exception.reason);
+        return false;
+    }
 }
 
 void oq_master_close(void *handle) {

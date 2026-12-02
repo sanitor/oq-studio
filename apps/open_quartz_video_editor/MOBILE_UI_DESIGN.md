@@ -126,7 +126,7 @@ npm run test:video-editor:mobile:unit -- ios booted
 npm run test:video-editor:mobile:unit -- android DEVICE_SERIAL
 ```
 
-移动 E2E 从两套桌面 Studio 用例读取功能清单。每条移动用例使用相同的用例名称和对应的移动端操作。失败和缺项都进入 `result.json`，任意一项未通过都会令命令退出失败。
+移动 E2E 从两套桌面 Studio 用例读取功能清单。每条移动用例使用相同的用例名称和对应的移动端操作。失败和缺项都进入 `result.json`。iOS 模拟器清单通过时会记录 `profilePassed`，需要真机的用例标为 `requires-device`，全部用例通过后才记录 `passed`。
 
 ```sh
 npm run build:video-editor:mobile -- ios-sim
@@ -142,7 +142,16 @@ npm run build:video-editor:mobile -- android test-results/StudioMobileTest.apk
 npm run test:video-editor:mobile:ui -- android DEVICE_SERIAL test-results/StudioMobileTest.apk
 ```
 
-真机 iOS 跑测通过 CoreDevice 在开发签名测试包的沙盒传递请求，Slint 监听仍限于手机本地。测试结束清理本次工程和临时文件。排查单条失败可追加 `--case "用例标题"`。单条重跑会在报告中保留其余未执行用例。
+真机 iOS 跑测通过 CoreDevice 在开发签名测试包的沙盒传递请求，Slint 监听仍限于手机本地。启动前检查设备是否已解锁。每条用例的工程、素材、恢复快照、导出队列和代理缓存用独立目录，同一用例内重启则保留这些数据。测试结束清理本次工程和临时文件。排查单条失败可追加 `--case "用例标题"`。单条重跑会在报告中保留其余未执行用例。
+
+iOS 模拟器的自动化构建让 VideoToolbox 在没有硬解时解码真实素材，以验证剪辑、调色、代理和交付。设置 `OPEN_QUARTZ_SIMULATOR_VIDEO_DECODE=0` 可复验模拟器硬解入口的拒绝行为。真机与正式构建始终要求并核实硬解。对只涉及部分真机步骤的用例，报告也记录在模拟器上已完成的步骤。原生 ProRes 编码不可用时，OTIO 往返、重连和无效转场仍在模拟器验收。
+
+装有 `libimobiledevice` 和 `libplist` 时，可复用 AFC 沙盒连接传递自动化请求。将编译出的工具路径设为 `VIDEO_EDITOR_IOS_AFC_RELAY`，将设备硬件 UDID 设为 `VIDEO_EDITOR_IOS_AFC_UDID`。AFC 中断后在隔离目录里用 CoreDevice 重跑该用例。
+
+```sh
+clang scripts/video-editor-ios-afc-relay.c -o test-results/ios-afc-relay \
+  $(pkg-config --cflags --libs libimobiledevice-1.0 libplist-2.0)
+```
 
 Android 真机用例各自从干净的测试应用数据开始。同一用例内的重启会保留工程和缓存。USB 自动化的请求断开后，运行器会重新准备该用例的数据并重跑，在报告中保留每次断开记录。
 
@@ -152,9 +161,9 @@ iPhone 模拟器和 Android 真机各通过 79 条单元测试，均为 0 条跳
 
 移动端运行器为 138 条桌面 E2E 用例登记了一一对应的同名场景，包含手机工作区的竖屏编辑、横屏审看和竖版交付。Samsung Galaxy Tab S6 Lite（SM-P610，Android 13）通过 USB 使用同一份测试 APK 跑完全部 138 条，用例全部通过。验收覆盖 H.264 和 HEVC 硬解、SDR、HDR10、HLG、AAC、ProRes 422 HQ 和 CUBE LUT 交付，以及从真实语音生成粗剪与字幕。人像抠像用例完成跨剪切合成、工程重开、78 帧 MP4 导出和独立解码像素验证，导出在该平板上约耗时 21 分钟。
 
-iOS 26.5 模拟器累计通过 30 条 E2E，其余 108 条因 H.264 和 HEVC 的 VideoToolbox 硬解不可用而阻塞。iPhone 15 Pro 真机已通过先前适配的 25 条，本轮扩充后的完整清单待真机验收。Android 模拟器的 Vulkan 初始化失败。各次运行的 `result.json` 记录设备、用例状态和自动重跑记录。
+iOS 的 138 条 E2E 全部通过，其中 132 条在 iOS 26.5 模拟器通过，6 条在 iPhone 15 Pro 上通过。真机覆盖 H.264 和 HEVC 硬解导入、逐帧定位和播放、带 AAC 的硬解播放、PQ 和 HLG 的 10 位硬解监看、素材重连后恢复硬解、同时使用多个硬解片段，以及 ProRes 422 HQ 和 48 kHz 立体声 24 位 PCM 母版。ProRes 用例中的 OTIO 往返、重连和无效转场也在模拟器验证。各次运行的 `result.json` 记录设备、用例状态和自动重跑记录。Android 模拟器的 Vulkan 初始化失败。
 
-完整语音回归通过 `OPEN_QUARTZ_TEST_TRANSCRIPT_AUDIO` 指定 JFK WAV 夹具，通过 `OPEN_QUARTZ_WHISPER_MODEL` 指定本地 Whisper GGML 模型。运行器将模型导入测试 App 的沙盒。Android 测试 APK 打包时用 CMake、Make 和 NDK 构建并嵌入原生库，依赖源码采用固定版本和校验值。移动构建脚本在独立目录为锁定版本的 Open Quartz SDK 应用 GPU 推理补丁。若已有含该版本的 Git 仓库，可通过 `VIDEO_EDITOR_CORE_SOURCE` 指定它以复用本地历史。
+完整语音回归通过 `OPEN_QUARTZ_TEST_TRANSCRIPT_AUDIO` 指定 JFK WAV 夹具，通过 `OPEN_QUARTZ_WHISPER_MODEL` 指定本地 Whisper GGML 模型。`OPEN_QUARTZ_TEST_PERSON_MATTE_MODEL` 可指定用于人像抠像回归的 `u2netp.onnx` 文件。运行器验证抠像模型的 SHA-256，再将模型导入测试 App 的沙盒。Android 测试 APK 打包时用 CMake、Make 和 NDK 构建并嵌入原生库，依赖源码采用固定版本和校验值。移动构建脚本在独立目录为锁定版本的 Open Quartz SDK 应用 GPU 推理补丁。若已有含该版本的 Git 仓库，可通过 `VIDEO_EDITOR_CORE_SOURCE` 指定它以复用本地历史。
 
 新导入的 CUBE LUT 和旧工程中的内嵌 LUT 均在渲染时使用 GPU 纹理查表。旧工程的原始采样值、域和节点连线保留在工程中。
 

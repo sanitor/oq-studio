@@ -37,6 +37,8 @@ mod platform;
 #[cfg(all(target_os = "android", feature = "android-app"))]
 pub(crate) use platform::initialize_android;
 pub(crate) use platform::Encoder;
+#[cfg(target_os = "ios")]
+pub(crate) use platform::simulator_video_decode_enabled;
 #[cfg(target_os = "android")]
 pub(crate) use platform::{load_class, review_orientation, with_jni};
 #[cfg(all(target_os = "android", feature = "android-app", feature = "ui-automation"))]

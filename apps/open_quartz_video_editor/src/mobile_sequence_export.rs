@@ -212,6 +212,12 @@ pub(super) fn run(
         progress.lock().unwrap().0 = "Combining MP4 tracks…".into();
         let end_us = i64::try_from(fps.frames_to_ns(total)? / 1000)
             .map_err(|_| "Output duration exceeds the MP4 time range")?;
+        #[cfg(target_os = "ios")]
+        {
+            let priming = mobile_audio::mux(&temporary, &sound, &combined, end_us)?;
+            mp4::preserve_aac_priming(&combined, priming)?;
+        }
+        #[cfg(target_os = "android")]
         mobile_audio::mux(&temporary, &sound, &combined, end_us)?;
         combined
     } else {

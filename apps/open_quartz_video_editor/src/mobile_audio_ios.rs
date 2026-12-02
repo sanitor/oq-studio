@@ -108,6 +108,7 @@ unsafe extern "C" {
         audio: *const c_char,
         destination: *const c_char,
         end_us: i64,
+        priming: *mut i32,
         error: *mut c_char,
         size: usize,
     ) -> bool;
@@ -161,24 +162,26 @@ pub(crate) fn mux(
     audio: &Path,
     destination: &Path,
     end_us: i64,
-) -> Result<(), String> {
+) -> Result<i32, String> {
     let video = CString::new(video.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
     let audio = CString::new(audio.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
-    let destination =
+    let destination_c =
         CString::new(destination.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
     let mut error = [0; 512];
+    let mut priming = 0;
     let success = unsafe {
         oq_ios_mux_audio(
             video.as_ptr(),
             audio.as_ptr(),
-            destination.as_ptr(),
+            destination_c.as_ptr(),
             end_us,
+            &mut priming,
             error.as_mut_ptr(),
             error.len(),
         )
     };
     if success {
-        Ok(())
+        Ok(priming)
     } else {
         Err(error_text(&error))
     }

@@ -19,6 +19,7 @@ struct Info {
 #[link(name = "CoreVideo", kind = "framework")]
 #[link(name = "VideoToolbox", kind = "framework")]
 unsafe extern "C" {
+    fn oq_ios_simulator_video_decode_enabled() -> bool;
     fn oq_ios_video_open(
         path: *const c_char,
         info: *mut Info,
@@ -43,6 +44,11 @@ unsafe extern "C" {
         error: *mut c_char,
         size: usize,
     ) -> i32;
+}
+
+pub(crate) fn simulator_video_decode_enabled() -> bool {
+    // The bridge enables this mode only in an explicitly opted-in automation build for Simulator.
+    unsafe { oq_ios_simulator_video_decode_enabled() }
 }
 
 pub(super) struct Decoder {

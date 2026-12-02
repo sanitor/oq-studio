@@ -148,7 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     window.set_window_controls_on_left(controls_on_left);
     window.set_mac_style_controls(cfg!(target_os = "macos"));
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     slint_code_editor::install_editor!(window, CodeEditorBridge);
     let controller = controller::Controller::new(&window, bridge, backend.clone(), description, hdr_monitor);
     if let Some(path) = project {
