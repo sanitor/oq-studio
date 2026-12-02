@@ -30,8 +30,8 @@ if (release && (!process.env.STUDIO_ANDROID_KEYSTORE || !process.env.STUDIO_ANDR
 }
 const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || join(homedir(), 'Library/Android/sdk');
 const latest = path => readdirSync(path).sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).at(-1);
-const tools = join(sdk, 'build-tools', latest(join(sdk, 'build-tools')));
-const platform = join(sdk, 'platforms', latest(join(sdk, 'platforms')), 'android.jar');
+const tools = join(sdk, 'build-tools', process.env.STUDIO_ANDROID_BUILD_TOOLS || latest(join(sdk, 'build-tools')));
+const platform = join(sdk, 'platforms', process.env.STUDIO_ANDROID_PLATFORM || latest(join(sdk, 'platforms')), 'android.jar');
 const ndkDir = join(sdk, 'ndk');
 const ndk = process.env.ANDROID_NDK_HOME || process.env.ANDROID_NDK_ROOT || join(ndkDir, latest(ndkDir));
 const prebuilt = join(ndk, 'toolchains', 'llvm', 'prebuilt');

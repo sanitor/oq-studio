@@ -69,8 +69,15 @@ jobs:
       - name: Prepare Android SDK
         shell: bash
         run: |
-          sdkmanager 'ndk;28.2.13676358' 'platforms;android-36' 'build-tools;36.0.0'
-          printf 'ANDROID_NDK_HOME=%s/ndk/28.2.13676358\n' "$ANDROID_HOME" >> "$GITHUB_ENV"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          managers=("$sdk"/cmdline-tools/*/bin/sdkmanager)
+          "${managers[0]}" --sdk_root="$sdk" 'ndk;28.2.13676358' 'platforms;android-36' 'build-tools;36.0.0'
+          {
+            printf 'ANDROID_HOME=%s\n' "$sdk"
+            printf 'ANDROID_NDK_HOME=%s/ndk/28.2.13676358\n' "$sdk"
+            printf 'STUDIO_ANDROID_BUILD_TOOLS=36.0.0\n'
+            printf 'STUDIO_ANDROID_PLATFORM=android-36\n'
+          } >> "$GITHUB_ENV"
       - name: Build and sign the Android APK
         shell: bash
         env:
