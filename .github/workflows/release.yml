@@ -2,13 +2,31 @@ name: Studio Release
 on:
   push:
     tags: ['v*']
-    branches: [master]
-    paths: ['.github/workflows/release.yml']
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: studio-release-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      studio: ${{ steps.version.outputs.studio }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME must match package version $version" >&2
+            exit 1
+          fi
+          printf 'studio=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
   package:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -33,20 +51,148 @@ jobs:
           name: studio-${{ matrix.os }}
           path: dist-desktop/*.zip
           if-no-files-found: error
+
+  android:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    env:
+      STUDIO_VERSION: ${{ needs.version.outputs.studio }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          sdkmanager 'ndk;28.2.13676358' 'platforms;android-36' 'build-tools;36.0.0'
+          printf 'ANDROID_NDK_HOME=%s/ndk/28.2.13676358\n' "$ANDROID_HOME" >> "$GITHUB_ENV"
+      - name: Build and sign the Android APK
+        shell: bash
+        env:
+          STUDIO_ANDROID_KEYSTORE_BASE64: ${{ secrets.STUDIO_ANDROID_KEYSTORE_BASE64 }}
+          STUDIO_ANDROID_STORE_PASSWORD: ${{ secrets.STUDIO_ANDROID_STORE_PASSWORD }}
+          STUDIO_ANDROID_KEY_PASSWORD: ${{ secrets.STUDIO_ANDROID_KEY_PASSWORD }}
+          STUDIO_ANDROID_KEY_ALIAS: studio
+        run: |
+          umask 077
+          export STUDIO_ANDROID_KEYSTORE="$RUNNER_TEMP/studio-android.p12"
+          trap 'rm -f "$STUDIO_ANDROID_KEYSTORE"' EXIT
+          test -n "$STUDIO_ANDROID_KEYSTORE_BASE64"
+          printf '%s' "$STUDIO_ANDROID_KEYSTORE_BASE64" | base64 -d > "$STUDIO_ANDROID_KEYSTORE"
+          unset STUDIO_ANDROID_KEYSTORE_BASE64
+          npm run build:video-editor:mobile -- android "dist-desktop/OpenQuartz-Studio-${STUDIO_VERSION}-android-arm64.apk" --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-android-arm64
+          path: dist-desktop/*.apk
+          if-no-files-found: error
+
+  ios:
+    needs: version
+    runs-on: macos-latest
+    timeout-minutes: 70
+    env:
+      STUDIO_VERSION: ${{ needs.version.outputs.studio }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - run: npm run build:video-editor:mobile -- ios --release
+      - name: Sign the iPhone and iPad IPA
+        shell: bash
+        env:
+          STUDIO_IOS_P12_BASE64: ${{ secrets.STUDIO_IOS_P12_BASE64 }}
+          STUDIO_IOS_P12_PASSWORD: ${{ secrets.STUDIO_IOS_P12_PASSWORD }}
+          STUDIO_IOS_PROFILE_BASE64: ${{ secrets.STUDIO_IOS_PROFILE_BASE64 }}
+        run: |
+          umask 077
+          export STUDIO_IOS_KEYCHAIN="$RUNNER_TEMP/studio-ios.keychain-db"
+          export STUDIO_IOS_PROFILE="$RUNNER_TEMP/studio.mobileprovision"
+          certificate="$RUNNER_TEMP/studio-ios.p12"
+          trap 'security delete-keychain "$STUDIO_IOS_KEYCHAIN" >/dev/null 2>&1 || true; rm -f "$STUDIO_IOS_PROFILE" "$certificate"' EXIT
+          test -n "$STUDIO_IOS_P12_BASE64"
+          test -n "$STUDIO_IOS_PROFILE_BASE64"
+          printf '%s' "$STUDIO_IOS_P12_BASE64" | base64 -D > "$certificate"
+          printf '%s' "$STUDIO_IOS_PROFILE_BASE64" | base64 -D > "$STUDIO_IOS_PROFILE"
+          unset STUDIO_IOS_P12_BASE64 STUDIO_IOS_PROFILE_BASE64
+          password=$(openssl rand -hex 32)
+          security create-keychain -p "$password" "$STUDIO_IOS_KEYCHAIN"
+          security unlock-keychain -p "$password" "$STUDIO_IOS_KEYCHAIN"
+          security import "$certificate" -f pkcs12 -k "$STUDIO_IOS_KEYCHAIN" -P "$STUDIO_IOS_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$STUDIO_IOS_KEYCHAIN"
+          security list-keychains -d user -s "$STUDIO_IOS_KEYCHAIN" /Library/Keychains/System.keychain
+          STUDIO_IOS_IDENTITY=$(security find-identity -v -p codesigning "$STUDIO_IOS_KEYCHAIN" | awk '/"Apple Development:/ {print $2; exit}')
+          if [[ -z "$STUDIO_IOS_IDENTITY" ]]; then
+            curl --fail --silent --show-error --retry 3 \
+              https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer -o "$RUNNER_TEMP/AppleWWDRCAG3.cer"
+            security import "$RUNNER_TEMP/AppleWWDRCAG3.cer" -k "$STUDIO_IOS_KEYCHAIN"
+            STUDIO_IOS_IDENTITY=$(security find-identity -v -p codesigning "$STUDIO_IOS_KEYCHAIN" | awk '/"Apple Development:/ {print $2; exit}')
+          fi
+          export STUDIO_IOS_IDENTITY
+          test -n "$STUDIO_IOS_IDENTITY"
+          node scripts/package-video-editor-ios.mjs apps/open_quartz_video_editor/target/aarch64-apple-ios/release/open_quartz_video_editor \
+            "dist-desktop/OpenQuartz-Studio-${STUDIO_VERSION}-ios-arm64-development.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-ios-arm64
+          path: dist-desktop/*.ipa
+          if-no-files-found: error
+
   publish:
-    needs: package
+    needs: [version, package, android, ios]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      STUDIO_VERSION: ${{ needs.version.outputs.studio }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: studio-*
           merge-multiple: true
           path: release-assets
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: release-assets/*.zip
-          fail_on_unmatched_files: true
-          prerelease: ${{ contains(github.ref_name, '-') || contains(github.ref_name, 'b') }}
+      - name: Verify and publish the four platform packages
+        shell: bash
+        run: |
+          prefix="release-assets/OpenQuartz-Studio-${STUDIO_VERSION}"
+          files=("$prefix-windows-x64.zip" "$prefix-macos-arm64.zip" "$prefix-android-arm64.apk" "$prefix-ios-arm64-development.ipa")
+          for file in "${files[@]}"; do
+            test -s "$file"
+            unzip -tq "$file"
+          done
+          cat > release-notes.md <<'NOTES'
+          Studio now ships native Windows x64, macOS Apple Silicon, Android ARM64, and iOS/iPadOS builds together.
+
+          The mobile workspace supports portrait multitrack editing and landscape review. Both mobile platforms support native hardware decoding, audio mixing, local AI, and SDR/HDR delivery.
+
+          - Windows and macOS. Extract the ZIP and open OpenQuartz Studio.
+          - Android. Install the signed ARM64 APK on Android 10 or later.
+          - iOS/iPadOS. The device IPA is Apple Development signed and runs on eligible devices covered by its provisioning profile. Other devices need to re-sign it with their own certificate and provisioning profile.
+          NOTES
+          options=()
+          if [[ "$STUDIO_VERSION" == *-* ]]; then options+=(--prerelease); fi
+          if ! gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "OpenQuartz Studio $STUDIO_VERSION" \
+              --notes-file release-notes.md "${options[@]}"
+          fi
+          if [[ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          else
+            gh release view "$GITHUB_REF_NAME" --json assets > existing-release.json
+            for file in "${files[@]}"; do
+              jq -e --arg name "${file##*/}" '.assets | any(.name == $name and .size > 0)' existing-release.json
+            done
+          fi

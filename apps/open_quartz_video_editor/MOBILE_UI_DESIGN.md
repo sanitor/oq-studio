@@ -117,6 +117,12 @@ ProRes 422 HQ MOV 使用 48 kHz 立体声 24 位 PCM。Android 测试 APK 通过
 
 Android 真机的 Exynos H.264 和 HEVC 解码器已验证导入、时间戳、前后定位以及连续播放到末帧的预览像素。Studio 的开发签名测试包已在 iPhone 15 Pro 安装并启动。iPhone 真机诊断使用 Studio 的导入、VideoToolbox 硬解和 Metal 预览路径，H.264 和 HEVC 均通过首帧导入、第 20 帧定位、返回首帧，以及连续播放到第 29 帧的时间戳和像素检查。iOS 模拟器仍会拒绝硬解请求。同一 Apple 解码实现也已在 Mac 的 VideoToolbox 硬件会话验证两种格式的色块、时间戳、前后定位与末尾帧。
 
+### 四端发布
+
+从 `package.json` 读取 Studio 版本，推送与之匹配的 `v<version>` 标签会启动 Studio Release 工作流。工作流构建 Windows x64、macOS ARM64、Android ARM64 和 iOS ARM64，并在验证四个安装包后一起公开 GitHub Release。
+
+Android 签名使用仓库 Actions Secrets 中的 `STUDIO_ANDROID_KEYSTORE_BASE64`、`STUDIO_ANDROID_STORE_PASSWORD` 和 `STUDIO_ANDROID_KEY_PASSWORD`。后续 APK 需沿用同一把签名密钥和 `org.openquartz.studio` 包名。iOS 使用 `STUDIO_IOS_P12_BASE64`、`STUDIO_IOS_P12_PASSWORD` 和 `STUDIO_IOS_PROFILE_BASE64`。描述文件需覆盖 `org.openquartz.studio`、所用证书和测试设备。其他设备需要使用自己的 Apple Development 签名重签。描述文件过期后需更新对应的 Actions Secret。
+
 ### 移动端测试
 
 两端都在自己的系统上运行 Rust 测试二进制，默认执行包括 `#[ignore]` 标记在内的全部测试。Android 通过 ADB 启动，iOS 通过模拟器安装并启动测试 App。设置 `VIDEO_EDITOR_DESKTOP_UNIT_LOG` 指向 `npm run test:video-editor` 的完整日志时，运行器会比对桌面和移动端实际执行的测试名称。

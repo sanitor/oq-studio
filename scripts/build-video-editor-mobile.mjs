@@ -11,13 +11,17 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const app = join(root, 'apps/open_quartz_video_editor');
-const [platform, output, ...extra] = process.argv.slice(2);
-const native = output === '--native';
-const apk = output && !native ? output : undefined;
+const args = process.argv.slice(2);
+const release = args.includes('--release');
+const [platform, output, ...extra] = args.filter(arg => arg !== '--release');
+const native = release || output === '--native';
+const apk = output && output !== '--native' ? output : undefined;
 if (extra.length || !['android', 'ios', 'ios-sim'].includes(platform) ||
-    (!native && (platform === 'android') !== Boolean(apk))) {
-  throw Error('Usage: build-video-editor-mobile.mjs android <APK|--native> | ios [--native] | ios-sim [--native]');
+    (apk && platform !== 'android') || (platform === 'android' && !apk && !native) ||
+    (release && (platform === 'ios-sim' || (platform === 'android' && !apk)))) {
+  throw Error('Usage: build-video-editor-mobile.mjs android <APK|--native> [--release] | ios [--native|--release] | ios-sim [--native]');
 }
+const profile = release ? 'release' : 'debug';
 const target = {
   android: 'aarch64-linux-android', ios: 'aarch64-apple-ios', 'ios-sim': 'aarch64-apple-ios-sim',
 }[platform];
@@ -92,17 +96,19 @@ try {
   run('cargo', ['metadata', '--format-version', '1', '--filter-platform', target, ...manifest], { stdio: ['ignore', 'ignore', 'inherit'] });
   const features = [platform === 'android' ? 'android-app' : '', native ? '' : 'ui-automation'].filter(Boolean);
   const build = ['--locked', ...manifest, '--target', target];
+  if (release) build.push('--release');
   if (features.length) build.push('--features', features.join(','));
   if (platform === 'android') {
     run('cargo', ['rustc', ...build, '--lib', '--crate-type', 'cdylib']);
-    const library = join(targetDirectory, target, 'debug/libopen_quartz_video_editor_android.so');
+    const library = join(targetDirectory, target, profile, 'libopen_quartz_video_editor_android.so');
     if (apk) {
-      run(process.execPath, [join(root, 'scripts/package-video-editor-android-test.mjs'), library, resolve(apk)]);
+      run(process.execPath, [join(root, 'scripts/package-video-editor-android-test.mjs'), library, resolve(apk),
+        ...(release ? ['--release'] : [])]);
     }
     console.log(apk ? resolve(apk) : library);
   } else {
     run('cargo', ['build', ...build, '--bin', 'open_quartz_video_editor']);
-    console.log(join(targetDirectory, target, 'debug/open_quartz_video_editor'));
+    console.log(join(targetDirectory, target, profile, 'open_quartz_video_editor'));
   }
 } finally {
   rmSync(overlay, { recursive: true, force: true });

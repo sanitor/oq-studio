@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,9 +8,25 @@ import { prepareAndroidHevc } from './prepare-video-editor-android-hevc.mjs';
 import { prepareAndroidSpeech } from './prepare-video-editor-android-speech.mjs';
 import { prepareAndroidMaster } from './prepare-video-editor-android-master.mjs';
 
-const [library, output] = process.argv.slice(2).map(path => resolve(path));
-if (!library || !output) {
-  throw Error('Usage: package-video-editor-android-test.mjs <ARM64 NativeActivity .so> <test APK>');
+const [libraryPath, outputPath, mode, ...extra] = process.argv.slice(2);
+if (!libraryPath || !outputPath || extra.length || (mode && mode !== '--release')) {
+  throw Error('Usage: package-video-editor-android-test.mjs <ARM64 NativeActivity .so> <APK> [--release]');
+}
+const release = mode === '--release';
+const library = resolve(libraryPath);
+const output = resolve(outputPath);
+const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+const parts = /^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$/.exec(version);
+if (release && (!parts || parts.slice(1, 4).some(part => Number(part) > 99) ||
+    (parts[4] !== undefined && (Number(parts[4]) < 1 || Number(parts[4]) > 98)))) {
+  throw Error(`Invalid Studio version for Android: ${version}`);
+}
+const versionCode = release
+  ? Number(parts[1]) * 1_000_000 + Number(parts[2]) * 10_000 + Number(parts[3]) * 100 + Number(parts[4] ?? 99)
+  : 1;
+if (release && (!process.env.STUDIO_ANDROID_KEYSTORE || !process.env.STUDIO_ANDROID_KEY_ALIAS ||
+    !process.env.STUDIO_ANDROID_STORE_PASSWORD || !process.env.STUDIO_ANDROID_KEY_PASSWORD)) {
+  throw Error('Release APK requires the persistent Studio Android signing key');
 }
 const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || join(homedir(), 'Library/Android/sdk');
 const latest = path => readdirSync(path).sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).at(-1);
@@ -30,10 +46,12 @@ const run = (command, args) => execFileSync(command, args, { cwd: work, env, std
 try {
   const manifest = join(work, 'AndroidManifest.xml');
   writeFileSync(manifest, `<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.openquartz.studio.mobiletest" android:versionCode="1" android:versionName="1">
+    package="${release ? 'org.openquartz.studio' : 'org.openquartz.studio.mobiletest'}"
+    android:versionCode="${versionCode}" android:versionName="${release ? version : '1'}">
   <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34"/>
   <uses-permission android:name="android.permission.INTERNET"/>
-  <application android:label="OpenQuartz Studio E2E" android:icon="@mipmap/ic_launcher" android:debuggable="true"
+  <application android:label="${release ? 'OpenQuartz Studio' : 'OpenQuartz Studio E2E'}"
+      android:icon="@mipmap/ic_launcher" android:debuggable="${!release}"
       android:extractNativeLibs="true">
     <activity android:name="android.app.NativeActivity" android:exported="true"
         android:configChanges="orientation|screenSize|keyboardHidden">
@@ -79,11 +97,17 @@ try {
   run('zip', ['-q', '-6', 'unsigned.apk', native, main10, speech, master, cxx,
     hevcNotice, speechNotice, masterNotice, `${masterNotice}.source.txt`, 'classes.dex']);
   run(join(tools, 'zipalign'), ['-f', '4', 'unsigned.apk', 'aligned.apk']);
-  const keytool = javaHome ? join(javaHome, 'bin/keytool') : 'keytool';
-  run(keytool, ['-genkeypair', '-keystore', 'e2e.keystore', '-storepass', 'android', '-keypass', 'android',
-    '-alias', 'e2e', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '30', '-dname', 'CN=OpenQuartz E2E']);
+  const signing = release
+    ? ['--ks', resolve(env.STUDIO_ANDROID_KEYSTORE), '--ks-key-alias', env.STUDIO_ANDROID_KEY_ALIAS,
+      '--ks-pass', 'env:STUDIO_ANDROID_STORE_PASSWORD', '--key-pass', 'env:STUDIO_ANDROID_KEY_PASSWORD']
+    : ['--ks', 'e2e.keystore', '--ks-pass', 'pass:android'];
+  if (!release) {
+    const keytool = javaHome ? join(javaHome, 'bin/keytool') : 'keytool';
+    run(keytool, ['-genkeypair', '-keystore', 'e2e.keystore', '-storepass', 'android', '-keypass', 'android',
+      '-alias', 'e2e', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '30', '-dname', 'CN=OpenQuartz E2E']);
+  }
   mkdirSync(dirname(output), { recursive: true });
-  run(join(tools, 'apksigner'), ['sign', '--ks', 'e2e.keystore', '--ks-pass', 'pass:android',
+  run(join(tools, 'apksigner'), ['sign', ...signing,
     '--v4-signing-enabled', 'false', '--out', pending, 'aligned.apk']);
   run(join(tools, 'apksigner'), ['verify', pending]);
   renameSync(pending, output);
