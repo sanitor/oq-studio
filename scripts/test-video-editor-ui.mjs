@@ -3903,12 +3903,12 @@ async function mobileWorkspaceRoundTrip() {
     await waitState('assets 1');
     await click('Add mobile-timeline.mp4 to timeline');
     await waitState('clips 1');
-    await click('More');
     await click('Fit timeline');
     await snapshot('mobile-edit', 'red');
 
     await click('Properties');
     await client.find({ label: 'Timeline start', role: 'TextInput' });
+    await click('Expand');
     await click('Transform');
     await client.find({ label: 'Scale', role: 'TextInput' });
     await click('Close inspector');
@@ -3951,7 +3951,8 @@ async function mobileWorkspaceRoundTrip() {
     await click('Add mobile-tone.wav to timeline');
     await waitState('audio clips 1');
     await snapshot('mobile-vertical-canvas');
-    await click('Audio');
+    await click('Monitoring');
+    await click('Audio mixer');
     await client.find({ label: /^Mute Audio /, role: 'Button' });
     await click('Close Audio mixer');
 

@@ -10,7 +10,7 @@
 
 ## Edit on a phone or tablet
 
-The touch workspace puts the monitor above the timeline in portrait. A widescreen sequence fits the width, and a vertical sequence gets a taller preview while leaving room for the tracks. Open a widescreen sequence in landscape full-screen review and return to the edit at the same playhead position.
+The touch workspace puts the monitor above the timeline in portrait, with **Media**, **Edit**, and **Nodes** along the bottom. **Edit** puts Split, Properties, and Fit Timeline on the icon toolbar. Add, Clip Tools, Timeline, and Monitoring open grids with labeled icons. A widescreen sequence fits the width, and a vertical sequence gets a taller preview while leaving room for the tracks. Open a widescreen sequence in landscape full-screen review and return to the edit at the same playhead position.
 
 <table>
   <tr>
@@ -67,7 +67,7 @@ Use **Whisper** to find dialogue, jump to its source time, and turn selected seg
 
 ## Mix, export, and exchange
 
-Edit linked or independent audio by waveform. Trim, fade, crossfade, adjust clip gain, and use mute, solo, and track meters. Deliver a 24-bit PCM mix or time-aligned WAV stems with LUFS and true-peak reporting.
+Edit linked or independent audio by waveform. Trim, fade, crossfade, adjust clip gain, and use mute, solo, and track meters. On mobile, tap an audio track header to adjust that track or open **Edit → Monitoring → Audio mixer** to see every track. Deliver a 24-bit PCM mix or time-aligned WAV stems with LUFS and true-peak reporting.
 
 ![Studio audio tracks showing waveforms, track controls, and the selected clip's gain and fades](docs/images/readme/audio.webp)
 

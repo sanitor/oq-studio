@@ -20,6 +20,7 @@ export enum ActionSymbol {
     pause,
     next,
     split,
+    more,
     delete,
     minus,
     magnet,
@@ -36,6 +37,8 @@ export enum ActionSymbol {
     mic,
     cube,
     monitor,
+    scope,
+    info,
     node,
     compare,
     eye,
@@ -126,6 +129,7 @@ export component ActionIcon inherits Path {
         root.symbol == ActionSymbol.pause ? "M7 4H9V20H7Z M15 4H17V20H15Z" :
         root.symbol == ActionSymbol.next ? "M20 4V20 M5 4L16 12L5 20Z" :
         root.symbol == ActionSymbol.split ? "M9 16L20 3 M9 8L20 21 M10 6A3 3 0 1 1 4 6A3 3 0 1 1 10 6Z M10 18A3 3 0 1 1 4 18A3 3 0 1 1 10 18Z" :
+        root.symbol == ActionSymbol.more ? "M6 12A1 1 0 1 1 4 12A1 1 0 1 1 6 12Z M13 12A1 1 0 1 1 11 12A1 1 0 1 1 13 12Z M20 12A1 1 0 1 1 18 12A1 1 0 1 1 20 12Z" :
         root.symbol == ActionSymbol.delete ? "M4 6H20 M9 6V3H15V6 M6 6L7 21H17L18 6 M10 10V17 M14 10V17" :
         root.symbol == ActionSymbol.minus ? "M4 12H20" :
         root.symbol == ActionSymbol.magnet ? "M4 4V13A8 8 0 0 0 20 13V4H15V13A3 3 0 0 1 9 13V4Z M4 8H9 M15 8H20" :
@@ -142,6 +146,8 @@ export component ActionIcon inherits Path {
         root.symbol == ActionSymbol.mic ? "M9 5A3 3 0 0 1 15 5V12A3 3 0 0 1 9 12Z M6 11V12A6 6 0 0 0 18 12V11 M12 18V22 M8 22H16" :
         root.symbol == ActionSymbol.cube ? "M12 3L21 8V16L12 21L3 16V8Z M3 8L12 13L21 8 M12 13V21" :
         root.symbol == ActionSymbol.monitor ? "M3 4H21V17H3Z M12 17V21 M7 21H17" :
+        root.symbol == ActionSymbol.scope ? "M3 4H21V20H3Z M5 13H8L10 8L13 16L15 11H19" :
+        root.symbol == ActionSymbol.info ? "M21 12A9 9 0 1 1 3 12A9 9 0 1 1 21 12Z M12 11V17 M12 7V8" :
         root.symbol == ActionSymbol.node ? "M3 5H14V15H3Z M14 10H19V19H22 M6 9H11" :
         root.symbol == ActionSymbol.compare ? "M3 5H21V19H3Z M12 3V21 M5 15L10 10 M14 16L19 11" :
         root.symbol == ActionSymbol.eye ? "M2 12Q12 1 22 12Q12 23 2 12Z M15 12A3 3 0 1 1 9 12A3 3 0 1 1 15 12Z" :

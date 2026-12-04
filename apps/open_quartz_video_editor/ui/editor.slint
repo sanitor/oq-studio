@@ -6,7 +6,7 @@ import { GraphView, GraphNode, GraphEdge, GraphPort } from "../../open_quartz_sl
 import { Inspector, InspectorPort, InspectorUniform, InspectorFormField, InspectorFormGroup } from "../../open_quartz_slint/ui/components/inspector.slint";
 import { CorrectorField, CorrectorStage } from "../../open_quartz_slint/ui/components/corrector_editor.slint";
 import { Theme } from "../../open_quartz_slint/ui/theme.slint";
-import { MobileButton, MobileSheet, MobileCommands, MobileCommand } from "mobile_controls.slint";
+import { MobileButton, MobileToolbarButton, MobileSheet, MobileCommands, MobileCommand, MobileToolGrid, MobileTool } from "mobile_controls.slint";
 import { CodeEditorBridge } from "code_editor.slint";
 export { CodeEditorBridge, GraphNode, GraphEdge, GraphPort, InspectorPort, InspectorUniform, InspectorFormField, InspectorFormGroup, CorrectorField, CorrectorStage }
 
@@ -485,20 +485,25 @@ export component EditorWindow inherits Window {
         - root.safe-area-insets.top - root.safe-area-insets.bottom;
     private property <bool> mobile_timeline_first;
     private property <string> mobile_pane;
+    private property <bool> mobile_media_open: root.mobile_pane == "media" || root.mobile_pane == "media-actions";
+    private property <length> mobile_toolbar_height: root.mobile_media_open ? 0px : 44px;
+    private property <string> mobile_tool_group: root.mobile_pane == "edit-timeline" ? "Timeline"
+        : root.mobile_pane == "edit-clips" ? "Clip tools" : root.mobile_pane == "edit-monitoring" ? "Monitoring"
+        : root.mobile_pane == "add" ? "Add to sequence" : root.mobile_pane == "nodes-more" ? "Node tools" : "";
     private property <string> mobile_track_id;
     private property <bool> mobile_multi_select;
     private property <bool> mobile_keyframe_multi_select;
     private property <bool> mobile_inspector_expanded;
     private property <string> mobile_inspector_tab: "time";
     private property <length> lane_height: root.mobile_ui ? 48px : 84px;
-    private property <length> mobile_panel_budget: root.mobile_pane == "media" || root.mobile_pane == "catalog" ? 320px : 176px;
+    private property <length> mobile_panel_budget: root.mobile_media_open || root.mobile_pane == "catalog" ? 320px : 176px;
     private property <length> motion_panel_height: (root.mobile_ui ? 152px : 104px)
         + (root.motion_has_curve && root.motion_curve_index == 3 ? 65px : 0px)
         + (root.motion_effect_visible ? 36px : 0px);
     private property <length> mobile_preview_height: min(
         root.mobile_content_width * max(1, root.project_data_height) / max(1, root.project_data_width),
         root.mobile_content_height * (root.mobile_timeline_first ? 0.35 : 0.5),
-        max(80px, root.mobile_content_height - 192px - root.mobile_panel_budget - (root.source_visible ? 96px : 0px)
+        max(80px, root.mobile_content_height - 144px - root.mobile_toolbar_height - root.mobile_panel_budget - (root.source_visible ? 96px : 0px)
             - (root.mobile_pane == "" && !root.nodes_open && root.motion_open ? root.motion_panel_height : 0px))
     );
     callback review_fullscreen(bool);
@@ -530,7 +535,7 @@ export component EditorWindow inherits Window {
             root.nodes_workspace_changed(nodes);
         }
         root.library_tab = "media";
-        root.mobile_pane = key == "media" || key == "audio" ? key : "";
+        root.mobile_pane = key == "media" ? "media" : "";
         root.mobile_inspector_expanded = false;
         root.mobile_multi_select = false;
         root.cancel_token += 1;
@@ -910,16 +915,6 @@ export component EditorWindow inherits Window {
             { label: "Export SRT", key: "export-srt", enabled: true },
             { label: "Export OTIO", key: "export-otio", enabled: true },
         ]; }
-        if root.mobile_pane == "add" { return [
-            { label: "Choose media", key: "media", enabled: true },
-            { label: "Add selected media", key: "add-selected", enabled: root.has_selected_asset },
-            { label: "Insert", key: "insert", enabled: root.can_place_visual },
-            { label: "Overwrite", key: "overwrite", enabled: root.can_place_visual },
-            { label: "Add video track", key: "video-track-add", enabled: true },
-            { label: "Add title", key: "add-title", enabled: true },
-            { label: "Add subtitle", key: "add-subtitle", enabled: true },
-            { label: "Import SRT", key: "import-srt", enabled: true },
-        ]; }
         if root.mobile_pane == "media-actions" { return [
             { label: "Import media", key: "import", enabled: true },
             { label: "Import files", key: "import-files", enabled: true },
@@ -930,37 +925,54 @@ export component EditorWindow inherits Window {
             { label: "Cancel proxy", key: "cancel-proxy", enabled: root.proxy_building },
             { label: "Toggle original / proxy preview", key: "toggle-proxies", enabled: root.proxy_mode || root.proxy_can_prepare },
         ]; }
-        if root.mobile_pane == "edit-more" { return [
-            { label: "Fit timeline", key: "fit", enabled: true },
-            { label: "Zoom in", key: "zoom-in", enabled: true },
-            { label: "Zoom out", key: "zoom-out", enabled: true },
-            { label: "Toggle snapping", key: "snap", enabled: true },
-            { label: "Toggle timeline priority", key: "timeline-priority", enabled: true },
-            { label: "Toggle multi-select", key: "multi-select", enabled: true },
-            { label: "Move clips", key: "move", enabled: true },
-            { label: "Slip", key: "slip", enabled: true },
-            { label: "Slide", key: "slide", enabled: true },
-            { label: "Delete clip", key: "lift", enabled: root.selected_clip_id != "" },
-            { label: "Ripple delete", key: "ripple-delete", enabled: root.selected_clip_writable },
-            { label: "Toggle transform handles", key: "transform", enabled: root.spatial_editable },
-            { label: "Toggle keyframes", key: "keyframes", enabled: root.selected_clip_id != "" },
-            { label: "Add / remove marker", key: "toggle-marker", enabled: root.sequence_duration > 0 },
-            { label: "Rename current marker", key: "marker-name", enabled: root.marker_here },
-            { label: "Camera angles", key: "camera-monitor", enabled: root.camera_angles.length > 1 },
-            { label: "Color scopes", key: "scope", enabled: true },
-            { label: "Session status", key: "status", enabled: true },
+        return [];
+    }
+    function mobile_tools() -> [MobileTool] {
+        if root.mobile_pane == "add" { return [
+            { label: "Choose media", key: "media", symbol: ActionSymbol.folder, enabled: true },
+            { label: "Add selected media", key: "add-selected", symbol: ActionSymbol.add, enabled: root.has_selected_asset },
+            { label: "Insert", key: "insert", symbol: ActionSymbol.insert, enabled: root.can_place_visual },
+            { label: "Overwrite", key: "overwrite", symbol: ActionSymbol.overwrite, enabled: root.can_place_visual },
+            { label: "Add video track", key: "video-track-add", symbol: ActionSymbol.track-add, enabled: true },
+            { label: "Add title", key: "add-title", symbol: ActionSymbol.title, enabled: true },
+            { label: "Add subtitle", key: "add-subtitle", symbol: ActionSymbol.subtitle, enabled: true },
+            { label: "Import SRT", key: "import-srt", symbol: ActionSymbol.subtitle-import, enabled: true },
+        ]; }
+        if root.mobile_pane == "edit-timeline" { return [
+            { label: "Zoom in", key: "zoom-in", symbol: ActionSymbol.add, enabled: true },
+            { label: "Zoom out", key: "zoom-out", symbol: ActionSymbol.minus, enabled: true },
+            { label: "Toggle snapping", key: "snap", symbol: ActionSymbol.magnet, enabled: true },
+            { label: "Toggle timeline priority", key: "timeline-priority", symbol: ActionSymbol.layers, enabled: true },
+            { label: "Add / remove marker", key: "toggle-marker", symbol: root.marker_here ? ActionSymbol.marker-remove : ActionSymbol.marker-add, enabled: root.sequence_duration > 0 },
+            { label: "Rename current marker", key: "marker-name", symbol: ActionSymbol.edit, enabled: root.marker_here },
+        ]; }
+        if root.mobile_pane == "edit-clips" { return [
+            { label: "Toggle multi-select", key: "multi-select", symbol: ActionSymbol.target, enabled: true },
+            { label: "Move clips", key: "move", symbol: ActionSymbol.move, enabled: true },
+            { label: "Slip", key: "slip", symbol: ActionSymbol.slip, enabled: true },
+            { label: "Slide", key: "slide", symbol: ActionSymbol.slide, enabled: true },
+            { label: "Delete clip", key: "lift", symbol: ActionSymbol.delete, enabled: root.selected_clip_id != "" },
+            { label: "Ripple delete", key: "ripple-delete", symbol: ActionSymbol.ripple-delete, enabled: root.selected_clip_writable },
+            { label: "Toggle transform handles", key: "transform", symbol: ActionSymbol.transform, enabled: root.spatial_editable },
+            { label: "Toggle keyframes", key: "keyframes", symbol: ActionSymbol.keyframe, enabled: root.selected_clip_id != "" },
+        ]; }
+        if root.mobile_pane == "edit-monitoring" { return [
+            { label: "Audio mixer", key: "audio-mixer", symbol: ActionSymbol.audio, enabled: root.audio_tracks.length > 0 },
+            { label: "Camera angles", key: "camera-monitor", symbol: ActionSymbol.camera, enabled: root.camera_angles.length > 1 },
+            { label: "Color scopes", key: "scope", symbol: ActionSymbol.scope, enabled: true },
+            { label: "Session status", key: "status", symbol: ActionSymbol.info, enabled: true },
         ]; }
         if root.mobile_pane == "nodes-more" { return [
-            { label: "Copy nodes", key: "node-copy", enabled: root.pipeline_can_copy },
-            { label: "Paste nodes", key: "node-paste", enabled: root.pipeline_can_paste },
-            { label: "Select all nodes", key: "node-select-all", enabled: true },
-            { label: "Delete selected nodes", key: "node-remove-nodes", enabled: root.pipeline_selection_count > 0 },
-            { label: "Delete selected edge", key: "node-delete-edge", enabled: root.pipeline_selected_edge_id != "" },
-            { label: "Reconnect selected edge", key: "node-reconnect-edge", enabled: root.pipeline_selected_edge_id != "" },
-            { label: "Cancel connection", key: "node-cancel-connection", enabled: root.pipeline_connection_active },
-            { label: "Import CUBE LUT", key: "lut", enabled: root.selected_clip_id != "" && !root.pipeline_busy },
-            { label: "Grade versions", key: "grades", enabled: root.grade_available },
-            { label: "Session status", key: "status", enabled: true },
+            { label: "Copy nodes", key: "node-copy", symbol: ActionSymbol.copy, enabled: root.pipeline_can_copy },
+            { label: "Paste nodes", key: "node-paste", symbol: ActionSymbol.paste, enabled: root.pipeline_can_paste },
+            { label: "Select all nodes", key: "node-select-all", symbol: ActionSymbol.target, enabled: true },
+            { label: "Delete selected nodes", key: "node-remove-nodes", symbol: ActionSymbol.delete, enabled: root.pipeline_selection_count > 0 },
+            { label: "Delete selected edge", key: "node-delete-edge", symbol: ActionSymbol.unlink, enabled: root.pipeline_selected_edge_id != "" },
+            { label: "Reconnect selected edge", key: "node-reconnect-edge", symbol: ActionSymbol.link, enabled: root.pipeline_selected_edge_id != "" },
+            { label: "Cancel connection", key: "node-cancel-connection", symbol: ActionSymbol.close, enabled: root.pipeline_connection_active },
+            { label: "Import CUBE LUT", key: "lut", symbol: ActionSymbol.cube, enabled: root.selected_clip_id != "" && !root.pipeline_busy },
+            { label: "Grade versions", key: "grades", symbol: ActionSymbol.layers, enabled: root.grade_available },
+            { label: "Session status", key: "status", symbol: ActionSymbol.info, enabled: true },
         ]; }
         return [];
     }
@@ -973,12 +985,12 @@ export component EditorWindow inherits Window {
     function mobile_command(key: string) {
         root.close_mobile_pane();
         if key == "media" { root.mobile_workspace("media"); return; }
+        if key == "audio-mixer" { root.mobile_track_id = ""; root.mobile_pane = "audio"; return; }
         if key == "queue" { root.delivery_queue_open = true; return; }
         if key == "grades" { root.grades_open = true; return; }
         if key == "rename" || key == "scope" || key == "marker-name" || key == "status" { root.mobile_pane = key; return; }
         if key == "add-selected" { root.add_to_timeline(); return; }
         if key == "video-track-add" { root.track_action("", "add", ""); return; }
-        if key == "fit" { root.fit_timeline(); return; }
         if key == "zoom-in" { root.set_zoom(root.timeline_zoom * 2); return; }
         if key == "zoom-out" { root.set_zoom(root.timeline_zoom / 2); return; }
         if key == "snap" { root.timeline_snap_enabled = !root.timeline_snap_enabled; return; }
@@ -2424,23 +2436,28 @@ export component EditorWindow inherits Window {
                     }
                 }
             }
-            if root.mobile_ui: HorizontalLayout {
-                height: 48px; spacing: 2px;
-                if !root.nodes_open: MobileButton { label: "Add"; show-label: true; horizontal-stretch: 1; clicked => { root.mobile_pane = "add"; } }
-                if !root.nodes_open: MobileButton { label: "Split"; show-label: true; horizontal-stretch: 1; active: root.selected_clip_id != "" || (root.audio_clip_id != "" && !root.audio_clip_locked && !root.audio_clip_linked); clicked => { root.split_clip(); } }
-                if root.nodes_open: MobileButton { label: "Add node"; show-label: true; horizontal-stretch: 1; clicked => { root.library_tab = "nodes"; root.mobile_pane = "catalog"; } }
-                MobileButton { label: root.nodes_open ? "Parameters" : "Properties"; show-label: true; horizontal-stretch: 1; active: root.selected_clip_id != "" || root.audio_clip_id != ""; clicked => { root.mobile_inspector_expanded = false; root.mobile_inspector_tab = "time"; root.mobile_pane = "inspector"; } }
-                if root.nodes_open: MobileButton { label: "Monitor"; show-label: true; horizontal-stretch: 1; clicked => { root.mobile_pane = "nodes-monitor"; } }
-                MobileButton { label: "More"; show-label: true; horizontal-stretch: 1; clicked => { root.mobile_pane = root.nodes_open ? "nodes-more" : "edit-more"; } }
+            if root.mobile_ui && !root.mobile_media_open: HorizontalLayout {
+                height: root.mobile_toolbar_height; spacing: 2px;
+                MobileToolbarButton { label: root.nodes_open ? "Add node" : "Add"; symbol: ActionSymbol.add; opens-grid: !root.nodes_open; clicked => {
+                    if root.nodes_open { root.library_tab = "nodes"; root.mobile_pane = "catalog"; }
+                    else { root.mobile_pane = "add"; }
+                } }
+                if !root.nodes_open: MobileToolbarButton { label: "Split"; symbol: ActionSymbol.split; active: root.selected_clip_id != "" || (root.audio_clip_id != "" && !root.audio_clip_locked && !root.audio_clip_linked); clicked => { root.split_clip(); } }
+                MobileToolbarButton { label: root.nodes_open ? "Parameters" : "Properties"; symbol: ActionSymbol.controls; active: root.selected_clip_id != "" || root.audio_clip_id != ""; clicked => { root.mobile_inspector_expanded = false; root.mobile_inspector_tab = "time"; root.mobile_pane = "inspector"; } }
+                if root.nodes_open: MobileToolbarButton { label: "Monitor"; symbol: ActionSymbol.monitor; clicked => { root.mobile_pane = "nodes-monitor"; } }
+                if root.nodes_open: MobileToolbarButton { label: "More"; symbol: ActionSymbol.more; opens-grid: true; clicked => { root.mobile_pane = "nodes-more"; } }
+                if !root.nodes_open: MobileToolbarButton { label: "Fit timeline"; symbol: ActionSymbol.fit; clicked => { root.fit_timeline(); } }
+                if !root.nodes_open: MobileToolbarButton { label: "Clip tools"; symbol: ActionSymbol.edit; opens-grid: true; clicked => { root.mobile_pane = "edit-clips"; } }
+                if !root.nodes_open: MobileToolbarButton { label: "Timeline"; symbol: ActionSymbol.layers; opens-grid: true; clicked => { root.mobile_pane = "edit-timeline"; } }
+                if !root.nodes_open: MobileToolbarButton { label: "Monitoring"; symbol: ActionSymbol.monitor; opens-grid: true; clicked => { root.mobile_pane = "edit-monitoring"; } }
             }
             if root.mobile_ui: Rectangle {
                 height: 48px; background: #1a202b;
                 HorizontalLayout {
                     spacing: 2px;
-                    MobileButton { label: "Media"; show-label: true; horizontal-stretch: 1; selected: root.mobile_pane == "media"; clicked => { root.mobile_workspace("media"); } }
-                    MobileButton { label: "Edit"; show-label: true; horizontal-stretch: 1; selected: !root.nodes_open && root.mobile_pane != "media" && root.mobile_pane != "audio"; clicked => { root.mobile_workspace("edit"); } }
+                    MobileButton { label: "Media"; show-label: true; horizontal-stretch: 1; selected: root.mobile_media_open; clicked => { root.mobile_workspace("media"); } }
+                    MobileButton { label: "Edit"; show-label: true; horizontal-stretch: 1; selected: !root.nodes_open && !root.mobile_media_open; clicked => { root.mobile_workspace("edit"); } }
                     MobileButton { label: "Nodes"; show-label: true; horizontal-stretch: 1; selected: root.nodes_open; clicked => { root.mobile_workspace("nodes"); } }
-                    MobileButton { label: "Audio"; show-label: true; horizontal-stretch: 1; selected: root.mobile_pane == "audio"; clicked => { root.mobile_workspace("audio"); } }
                 }
             }
             if !root.mobile_ui: Rectangle { height: 26px; background: #121415; HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 12px; Text { text: root.export_status == "" ? root.project_status : root.export_status; color: #939ba2; font-size: 11px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; } Text { text: root.project_data_width + " × " + root.project_data_height + " · " + root.sequence_fps + " fps"; color: #939ba2; font-size: 11px; vertical-alignment: center; } } }
@@ -2502,20 +2519,28 @@ export component EditorWindow inherits Window {
             TouchArea { clicked => { root.close_mobile_pane(); } }
             if root.mobile_menu().length > 0: MobileCommands {
                 y: parent.height - self.height; width: parent.width; height: min(parent.height - 48px, 540px);
-                title: root.mobile_pane == "project" ? "Project" : root.mobile_pane == "delivery" ? "Delivery"
-                    : root.mobile_pane == "add" ? "Add to sequence" : root.mobile_pane == "media-actions" ? "Media actions" : "Tools";
+                title: root.mobile_pane == "project" ? "Project" : root.mobile_pane == "delivery" ? "Delivery" : "Media actions";
                 entries: root.mobile_menu();
                 chosen(key) => { root.mobile_command(key); }
                 close => { root.close_mobile_pane(); }
             }
+            if root.mobile_tool_group != "": MobileToolGrid {
+                y: parent.height - self.height; width: parent.width; height: min(parent.height - 48px, self.sheet-height);
+                title: root.mobile_tool_group;
+                entries: root.mobile_tools();
+                chosen(key) => { root.mobile_command(key); }
+                close => { root.close_mobile_pane(); }
+            }
             if root.mobile_pane == "audio": MobileSheet {
+                property <int> tracks_shown: root.mobile_track_id == "" ? root.audio_tracks.length : 1;
                 title: "Audio mixer";
-                y: parent.height - self.height; width: parent.width; height: min(parent.height - 48px, 480px);
+                y: parent.height - self.height; width: parent.width;
+                height: min(parent.height - 48px, min(480px, 120px + self.tracks_shown * 84px));
                 close => { root.close_mobile_pane(); }
                 ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
-                        spacing: 4px;
+                        alignment: start;
                         HorizontalLayout {
                             spacing: 8px;
                             Text { text: root.audio_level; color: root.text; wrap: word-wrap; horizontal-stretch: 1; }
@@ -2527,23 +2552,26 @@ export component EditorWindow inherits Window {
                         }
                         if root.audio_tracks.length == 0: Text { text: "Add audio media to the sequence"; color: root.secondary; }
                         for track[index] in root.audio_tracks: VerticalLayout {
-                            spacing: 4px;
-                            Text { text: track.name; color: root.text; font-weight: 650; }
-                            Rectangle {
-                                height: 5px; background: #302738;
-                                property <int> peak: index < root.audio_track_peaks.length ? root.audio_track_peaks[index] : 0;
-                                accessible-role: AccessibleRole.text;
-                                accessible-label: track.name + " level";
-                                accessible-description: self.peak + "%";
-                                Rectangle { width: parent.width * min(100, parent.peak) / 100; height: parent.height; background: parent.peak > 100 ? #ff796d : root.accent; }
-                            }
-                            HorizontalLayout {
+                            if root.mobile_track_id == "" || track.id == root.mobile_track_id: VerticalLayout {
+                                padding-top: 4px;
                                 spacing: 4px;
-                                MobileButton { label: track.muted ? "Unmute " + track.name : "Mute " + track.name; symbol: track.muted ? ActionSymbol.audio-off : ActionSymbol.audio; selected: track.muted; clicked => { root.audio_track_action(track.id, "mute", ""); } }
-                                MobileButton { label: "Solo " + track.name; accessible-description: track.solo ? "Solo enabled" : "Solo disabled"; symbol: ActionSymbol.solo; selected: track.solo; clicked => { root.audio_track_action(track.id, "solo", ""); } }
-                                MobileButton { label: (track.locked ? "Unlock " : "Lock ") + track.name; symbol: track.locked ? ActionSymbol.lock : ActionSymbol.unlock; selected: track.locked; clicked => { root.audio_track_action(track.id, "lock", ""); } }
-                                MobileButton { label: "Ripple sync " + track.name; symbol: ActionSymbol.sync; selected: track.sync_ripple; clicked => { root.audio_track_action(track.id, "sync-ripple", ""); } }
-                                LineEdit { text: track.gain; accessible-label: track.name + " gain (%)"; accepted(value) => { root.audio_track_action(track.id, "gain", value); } }
+                                Text { text: track.name; color: root.text; font-weight: 650; }
+                                Rectangle {
+                                    height: 5px; background: #302738;
+                                    property <int> peak: index < root.audio_track_peaks.length ? root.audio_track_peaks[index] : 0;
+                                    accessible-role: AccessibleRole.text;
+                                    accessible-label: track.name + " level";
+                                    accessible-description: self.peak + "%";
+                                    Rectangle { width: parent.width * min(100, parent.peak) / 100; height: parent.height; background: parent.peak > 100 ? #ff796d : root.accent; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    MobileButton { label: track.muted ? "Unmute " + track.name : "Mute " + track.name; symbol: track.muted ? ActionSymbol.audio-off : ActionSymbol.audio; selected: track.muted; clicked => { root.audio_track_action(track.id, "mute", ""); } }
+                                    MobileButton { label: "Solo " + track.name; accessible-description: track.solo ? "Solo enabled" : "Solo disabled"; symbol: ActionSymbol.solo; selected: track.solo; clicked => { root.audio_track_action(track.id, "solo", ""); } }
+                                    MobileButton { label: (track.locked ? "Unlock " : "Lock ") + track.name; symbol: track.locked ? ActionSymbol.lock : ActionSymbol.unlock; selected: track.locked; clicked => { root.audio_track_action(track.id, "lock", ""); } }
+                                    MobileButton { label: "Ripple sync " + track.name; symbol: ActionSymbol.sync; selected: track.sync_ripple; clicked => { root.audio_track_action(track.id, "sync-ripple", ""); } }
+                                    LineEdit { text: track.gain; accessible-label: track.name + " gain (%)"; accepted(value) => { root.audio_track_action(track.id, "gain", value); } }
+                                }
                             }
                         }
                     }
