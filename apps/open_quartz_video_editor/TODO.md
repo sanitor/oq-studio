@@ -1,5 +1,7 @@
 # OpenQuartz Studio 后续计划
 
+参见[桌面竞品功能对照与 Roadmap 建议](COMPETITIVE_ANALYSIS.md)，包含剪映专业版、DaVinci Resolve 和 Premiere 的功能差距及建议验收场景。
+
 ## 优先顺序
 
 1. 拆出 Video Editor 仓库，梳理与 OpenQuartz 图执行、媒体运行时和 UI 共用组件的依赖边界。
