@@ -668,6 +668,9 @@ fn pipeline_graph(
     height: u32,
 ) -> Result<open_quartz::Graph, String> {
     let mut graph = pipeline.graph().clone();
+    for node in &mut graph.nodes {
+        ClipPipeline::set_panorama_output(node, width, height);
+    }
     let output = graph.nodes.iter_mut().find(|node| node.id == OUTPUT_ID)
         .ok_or("Clip pipeline has no output node")?;
     output.data.auto_size = Some(false);

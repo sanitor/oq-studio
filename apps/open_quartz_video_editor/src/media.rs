@@ -17,6 +17,7 @@ pub fn probe(path: &Path) -> Result<MediaAsset, String> {
     if !metadata.is_file() {
         return Err("Select a regular local media file".into());
     }
+    crate::panorama_container::check_import(&canonical)?;
     if still_format(&canonical).is_some() {
         let image = decode_still(&canonical)?;
         return Ok(MediaAsset {

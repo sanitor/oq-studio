@@ -23,10 +23,11 @@ const gradeWorkflowOnly = args.includes('--grade-workflow-only');
 const audioDeliveryOnly = args.includes('--audio-delivery-only');
 const multicamOnly = args.includes('--multicam-only');
 const seekCloseOnly = args.includes('--seek-close-only');
-assert([smoke, mobileOnly, audioOnly, previewOnly, deliveryOnly, matteOnly, hdrMonitorOnly, transcriptOnly, seekCloseOnly, interchangeOnly, multicamOnly, audioDeliveryOnly, gradeWorkflowOnly].filter(Boolean).length <= 1, 'Choose at most one test filter');
-const positional = args.filter(arg => !['--smoke', '--mobile-only', '--audio-only', '--preview-only', '--delivery-only', '--matte-only', '--hdr-monitor-only', '--transcript-only', '--seek-close-only', '--interchange-only', '--multicam-only', '--audio-delivery-only', '--grade-workflow-only'].includes(arg));
+const panoramaOnly = args.includes('--panorama-only');
+assert([smoke, mobileOnly, audioOnly, previewOnly, deliveryOnly, matteOnly, hdrMonitorOnly, transcriptOnly, seekCloseOnly, interchangeOnly, multicamOnly, audioDeliveryOnly, gradeWorkflowOnly, panoramaOnly].filter(Boolean).length <= 1, 'Choose at most one test filter');
+const positional = args.filter(arg => !['--smoke', '--mobile-only', '--audio-only', '--preview-only', '--delivery-only', '--matte-only', '--hdr-monitor-only', '--transcript-only', '--seek-close-only', '--interchange-only', '--multicam-only', '--audio-delivery-only', '--grade-workflow-only', '--panorama-only'].includes(arg));
 assert(positional.length <= 1 && positional.every(arg => !arg.startsWith('--')), 'Expected [binary] and an optional suite filter');
-const tier = mobileOnly ? 'mobile-only' : gradeWorkflowOnly ? 'grade-workflow-only' : audioDeliveryOnly ? 'audio-delivery-only' : multicamOnly ? 'multicam-only' : interchangeOnly ? 'interchange-only' : seekCloseOnly ? 'seek-close-only' : transcriptOnly ? 'transcript-only' : hdrMonitorOnly ? 'hdr-monitor-only' : matteOnly ? 'matte-only' : deliveryOnly ? 'delivery-only' : audioOnly ? 'audio-only' : previewOnly ? 'preview-only' : smoke ? 'smoke' : 'full';
+const tier = panoramaOnly ? 'panorama-only' : mobileOnly ? 'mobile-only' : gradeWorkflowOnly ? 'grade-workflow-only' : audioDeliveryOnly ? 'audio-delivery-only' : multicamOnly ? 'multicam-only' : interchangeOnly ? 'interchange-only' : seekCloseOnly ? 'seek-close-only' : transcriptOnly ? 'transcript-only' : hdrMonitorOnly ? 'hdr-monitor-only' : matteOnly ? 'matte-only' : deliveryOnly ? 'delivery-only' : audioOnly ? 'audio-only' : previewOnly ? 'preview-only' : smoke ? 'smoke' : 'full';
 const output=resolve(process.env.VIDEO_EDITOR_TEST_OUTPUT || `test-results/phase6/ui-${tier}-${new Date().toISOString().replaceAll(/[:.]/g,'-')}`);
 const binary=resolve(positional[0] || 'apps/open_quartz_video_editor/target/debug/open_quartz_video_editor');
 const ffmpeg=resolve(process.env.OPEN_QUARTZ_FFMPEG_PATH || 'apps/open_quartz_slint/runtime/ffmpeg');
@@ -3968,6 +3969,46 @@ async function mobileWorkspaceRoundTrip() {
   });
 }
 
+async function panoramaImportRoundTrip() {
+  const original = join(output, 'dual-lens.INSV');
+  const proxy = join(output, 'dual-lens.LRV');
+  const malformed = join(output, 'malformed.insv');
+  const regular = join(output, 'regular.png');
+  fixtureCommand(['-f', 'lavfi', '-i', 'color=red:s=64x64:r=30:d=1',
+    '-f', 'lavfi', '-i', 'color=blue:s=64x64:r=30:d=1',
+    '-map', '0:v', '-map', '1:v', '-c:v', 'libx264', '-f', 'mp4', '-y', original]);
+  fixtureCommand(['-i', original, '-filter_complex', '[0:v:0][0:v:1]hstack',
+    '-c:v', 'libx264', '-f', 'mp4', '-y', proxy]);
+  fixtureCommand(['-f', 'lavfi', '-i', 'color=green:s=64x64', '-frames:v', '1',
+    '-threads', '1', '-y', regular]);
+  await writeFile(malformed, Buffer.from([0, 0, 0, 16, 0x6d, 0x6f, 0x6f, 0x76]));
+  await launch();
+  await step('Panoramic original cannot become a one-lens media card', async () => {
+    await fileAction('IMPORT', original, 'Import media');
+    await waitState('multiple lens tracks');
+    await waitState('assets 0; clips 0');
+  }, { core: true });
+  await step('Standalone proxy cannot become a packed dual-fisheye clip', async () => {
+    await fileAction('IMPORT', proxy, 'Import media');
+    await waitState('An LRV is a camera proxy');
+    await waitState('assets 0; clips 0');
+  }, { core: true });
+  await step('Malformed camera media leaves the normal import and timeline intact', async () => {
+    await fileAction('IMPORT', malformed, 'Import media');
+    await waitState('Cannot read camera video tracks');
+    await fileAction('IMPORT', regular, 'Import media');
+    await waitState('assets 1; clips 0');
+    await click('Add regular.png to timeline');
+    await waitState('assets 1; clips 1');
+    await fileAction('SAVE AS', project, 'Save project');
+    await waitState('Project saved');
+    await close();
+    await launch(project);
+    await waitState('assets 1; clips 1');
+    await close();
+  }, { core: true });
+}
+
 try {
   if (mobileOnly) await mobileWorkspaceRoundTrip();
   else if (gradeWorkflowOnly) {
@@ -3981,12 +4022,14 @@ try {
   else if (interchangeOnly) await interchangeRoundTrip();
   else if (seekCloseOnly) await seekCloseRoundTrip();
   else if (transcriptOnly) await transcriptRoundTrip();
+  else if (panoramaOnly) await panoramaImportRoundTrip();
   else if (hdrMonitorOnly) await hdrMonitorRoundTrip();
   else if (matteOnly) await personMatteRoundTrip();
   else if (deliveryOnly) await hardwareDeliveryRoundTrip();
   else {
     if (audioOnly || (!smoke && !previewOnly)) await audioOnlyRoundTrip();
     if (!audioOnly) await runVideoCases();
+    if (!audioOnly && !previewOnly) await panoramaImportRoundTrip();
     if (!audioOnly && !previewOnly) await personMatteRoundTrip();
     if (!audioOnly && !previewOnly) await interchangeRoundTrip();
     if (!audioOnly && !previewOnly) await multicamRoundTrip();

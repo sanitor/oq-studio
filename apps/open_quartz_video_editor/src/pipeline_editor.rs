@@ -196,6 +196,7 @@ impl Controller {
         cfg!(any(not(target_os = "android"), feature = "ui-automation"))
             && node.node_type == NodeType::Shader
             && !ClipPipeline::is_protected(&node.id)
+            && !ClipPipeline::is_panorama_preview(node)
             && node.data.shader_template_id.is_none()
             // Older Studio projects stored catalog identity in the factory template name.
             && !node.data.template_name.as_deref()
@@ -568,13 +569,13 @@ impl Controller {
         let can_edit_shader = node.as_ref().is_some_and(Self::can_edit_shader);
         window.set_pipeline_label_read_only(!editable);
         window.set_pipeline_shader_read_only(!can_edit_shader);
-        window.set_pipeline_can_delete(editable);
+        window.set_pipeline_can_delete(editable && !node.as_ref().is_some_and(ClipPipeline::is_panorama_preview));
         if !can_edit_shader { window.set_pipeline_shader_code("".into()); }
         window.set_pipeline_selection_message(if self.pipeline_editor.clip.is_none(){"Select a timeline clip to edit its pipeline"}else{"Select a node to edit its parameters"}.into());
         window.set_pipeline_node_id(node.as_ref().map(|n|n.id.as_str()).unwrap_or_default().into());
         window.set_pipeline_node_type(node.as_ref().map(|n|format!("{:?}",n.node_type)).unwrap_or_default().into());
         window.set_pipeline_is_shader(editable&&node.as_ref().is_some_and(|n|n.node_type==NodeType::Shader));
-        window.set_pipeline_supports_output_size(editable&&node.as_ref().is_some_and(|n|matches!(n.node_type,NodeType::Shader|NodeType::Constant)));
+        window.set_pipeline_supports_output_size(editable&&node.as_ref().is_some_and(|n|!ClipPipeline::is_panorama_preview(n)&&matches!(n.node_type,NodeType::Shader|NodeType::Constant)));
         let graph=self.pipeline_editor.clip.as_deref().and_then(|id|self.document.clip(id)).map(|c|c.pipeline.graph().clone()).unwrap_or_default();
         self.publish_pipeline_corrector(node.as_ref());
         let Some(node)=node else {

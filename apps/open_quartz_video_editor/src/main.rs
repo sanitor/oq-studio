@@ -16,6 +16,7 @@ mod document;
 mod document_recovery;
 mod file_lock;
 mod media;
+mod panorama_container;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile_dialog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -29,6 +30,12 @@ mod proxy;
 mod proxy_cache;
 mod title_raster;
 mod clip_pipeline;
+#[cfg(test)]
+mod panorama;
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+mod panorama_calibration;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod panorama_preview;
 mod output_queue;
 mod timeline_viewport;
 mod color_scope;
@@ -66,6 +73,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             project = Some(std::path::PathBuf::from(
                 args.next().ok_or("--project requires a file path")?,
             ));
+        } else if arg == "--preview-insv" {
+            let source = args.next().ok_or("--preview-insv requires an X4 INSV path")?;
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            {
+                project = Some(panorama_preview::prepare(std::path::Path::new(&source))?);
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            return Err(format!("INSV preview is unavailable for {:?}", source).into());
         } else if arg == "--mobile-ui" {
             mobile_ui = true;
         } else if arg == "--help" {

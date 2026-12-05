@@ -272,9 +272,30 @@ impl ClipPipeline {
 
     pub fn can_bypass(node: &ProjectNode) -> bool {
         !Self::is_protected(&node.id)
+            && !Self::is_panorama_preview(node)
             && node.data.outputs.len() == 1
             && node.data.outputs[0].data_type == DataType::Vec4
             && node.data.inputs.iter().filter(|port| Self::bypass_input(node, port)).count() == 1
+    }
+
+    pub(crate) fn is_panorama_preview(node: &ProjectNode) -> bool {
+        node.data.shader_code.starts_with("// OpenQuartz X4 calibrated preview\n")
+    }
+
+    pub(crate) fn set_panorama_output(node: &mut ProjectNode, width: u32, height: u32) {
+        if !Self::is_panorama_preview(node) {
+            return;
+        }
+        node.data.auto_size = Some(false);
+        node.data.width = Some(width);
+        node.data.height = Some(height);
+        if let Some(start) = node.data.shader_code.find("const outputAspect: f32 = ") {
+            if let Some(length) = node.data.shader_code[start..].find(';') {
+                let aspect = f64::from(width) / f64::from(height);
+                node.data.shader_code.replace_range(start..start + length,
+                    &format!("const outputAspect: f32 = {aspect:.9}"));
+            }
+        }
     }
 
     fn bypass_input(node: &ProjectNode, port: &open_quartz::project::Port) -> bool {
@@ -444,7 +465,8 @@ impl ClipPipeline {
     fn graph_without_nodes(&self, node_ids: &[String]) -> Result<Graph, String> {
         let selected = node_ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
         for id in &selected {
-            if Self::is_protected(id) {
+            if Self::is_protected(id) || self.graph.nodes.iter()
+                .any(|node| node.id == *id && Self::is_panorama_preview(node)) {
                 return Err(format!("Clip pipeline node {id} cannot be removed"));
             }
             if !self.graph.nodes.iter().any(|node| node.id == *id) {

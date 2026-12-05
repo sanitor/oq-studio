@@ -160,6 +160,7 @@ fn composition(request: &PreviewRequest, clock: Option<NodeClock>) -> Result<Gra
         for node in clip.nodes.iter().filter(|node| node.id != OUTPUT_ID) {
             if node.id == SOURCE_ID && nested.is_some() { continue; }
             let mut node = node.clone();
+            crate::clip_pipeline::ClipPipeline::set_panorama_output(&mut node, request.width, request.height);
             node.data.clock = clock.clone();
             if node.id == SOURCE_ID {
                 if let LayerSource::Video { asset, .. } = &layer.source {
