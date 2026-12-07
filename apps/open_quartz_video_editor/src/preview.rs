@@ -46,6 +46,7 @@ pub struct PreviewLayer {
     pub transform: ClipTransform,
     pub pipeline: ClipPipeline,
     speed_percent: u16,
+    panorama_clock: Option<(u64, u64)>,
     opacity: Option<OpacityAnimation>,
     mask: Option<document::Mask>,
     tracked_mask: Option<TrackedMask>,
@@ -131,6 +132,7 @@ pub fn asset_request(asset: MediaAsset, ticket: u64, revision: u64, frame: u64, 
             blend: document::BlendMode::Normal, grade: document::SharedGrade::default(),
             source: LayerSource::Still(asset), transform: request.transform,
             pipeline: request.pipeline.clone(), speed_percent: document::normal_speed(),
+            panorama_clock: None,
             opacity: None, dissolve: None, mask: None, tracked_mask: None, crop: Crop::default(), crop_animation: None, effects: None, spatial: None,
         });
     } else if asset.has_video() {
@@ -237,12 +239,17 @@ fn build_sequence_request(
                 source_start_ns: project.clip_source_time(clip, clip.timeline_start)?,
             })
         };
+        let pipeline = pipeline_override(&clip.id).unwrap_or_else(|| clip.pipeline.clone()).effective()?;
+        let panorama_clock = if pipeline.graph().nodes.iter().any(|node| node.data.extra.contains_key(crate::panorama_motion::POSE_KEY)) {
+            Some((project.fps.frames_to_ns(clip.timeline_start)?, project.clip_source_time(clip, clip.timeline_start)?))
+        } else { None };
         layers.push(PreviewLayer {
             clip_id: clip.id.clone(), track_name: track.name.clone(), track_id: track.id.clone(), source,
             blend: track.blend, grade: track.grade,
             transform: draft.unwrap_or(clip.transform),
-            pipeline: pipeline_override(&clip.id).unwrap_or_else(|| clip.pipeline.clone()).effective()?,
+            pipeline,
             speed_percent: clip.speed_percent,
+            panorama_clock,
             opacity, mask: clip.mask, tracked_mask, crop: clip.crop, crop_animation, effects, spatial,
             dissolve,
         });
@@ -670,6 +677,8 @@ fn pipeline_graph(
     let mut graph = pipeline.graph().clone();
     for node in &mut graph.nodes {
         ClipPipeline::set_panorama_output(node, width, height);
+        // The isolated video path evaluates its graph on source time.
+        crate::panorama_motion::apply_clock(node, 0.0, 0.0, 1.0);
     }
     let output = graph.nodes.iter_mut().find(|node| node.id == OUTPUT_ID)
         .ok_or("Clip pipeline has no output node")?;

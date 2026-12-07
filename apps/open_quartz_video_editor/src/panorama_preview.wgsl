@@ -6,6 +6,14 @@ const outputAspect: f32 = SEQUENCE_ASPECT;
 @group(0) @binding(3) var<uniform> Horizontal_FOV: f32;
 @group(0) @binding(4) var<uniform> Yaw: f32;
 @group(0) @binding(5) var<uniform> Pitch: f32;
+@group(0) @binding(6) var<uniform> Stabilization: f32;
+@group(0) @binding(7) var<uniform> Horizon_Lock: f32;
+@group(0) @binding(8) var<uniform> MotionX: f32;
+@group(0) @binding(9) var<uniform> MotionY: f32;
+@group(0) @binding(10) var<uniform> MotionZ: f32;
+@group(0) @binding(11) var<uniform> GravityX: f32;
+@group(0) @binding(12) var<uniform> GravityY: f32;
+@group(0) @binding(13) var<uniform> GravityZ: f32;
 
 fn rotate_x(direction: vec3f, a: f32) -> vec3f {
     return vec3f(direction.x, cos(a)*direction.y - sin(a)*direction.z, sin(a)*direction.y + cos(a)*direction.z);
@@ -49,6 +57,18 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
         direction = normalize(vec3f(centered.x * scale, -centered.y * scale / outputAspect, 1.0));
     }
     direction = rotate_y(rotate_x(direction, -radians(Pitch)), radians(Yaw));
+    let stabilization = clamp(Stabilization, 0.0, 1.0);
+    let up = vec3f(GravityX, GravityY, GravityZ);
+    if Horizon_Lock >= 0.5 && length(up) > 0.5 {
+        let vertical = normalize(up);
+        let heading = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(vertical.z) > 0.999);
+        let right = normalize(cross(vertical, heading));
+        direction = mat3x3f(right, vertical, cross(right, vertical))
+            * rotate_y(direction, -MotionY * stabilization);
+    } else {
+        direction = rotate_z(rotate_y(rotate_x(direction, -MotionX * stabilization),
+            -MotionY * stabilization), -MotionZ * stabilization);
+    }
     let rear = REAR_RESIDUAL;
     let aligned = rotate_z(rotate_y(rotate_x(direction, rear.x), rear.y), rear.z);
     let front_color = lens_color(direction, FRONT_CALIBRATION);

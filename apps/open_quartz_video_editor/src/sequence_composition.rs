@@ -161,6 +161,11 @@ fn composition(request: &PreviewRequest, clock: Option<NodeClock>) -> Result<Gra
             if node.id == SOURCE_ID && nested.is_some() { continue; }
             let mut node = node.clone();
             crate::clip_pipeline::ClipPipeline::set_panorama_output(&mut node, request.width, request.height);
+            if let Some((start, source_start)) = layer.panorama_clock {
+                crate::panorama_motion::apply_clock(&mut node,
+                    (i128::from(start) - i128::from(origin)) as f64 / 1e9,
+                    source_start as f64 / 1e9, f64::from(layer.speed_percent) / 100.0);
+            }
             node.data.clock = clock.clone();
             if node.id == SOURCE_ID {
                 if let LayerSource::Video { asset, .. } = &layer.source {

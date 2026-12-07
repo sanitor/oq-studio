@@ -589,7 +589,8 @@ impl Controller {
         window.set_pipeline_auto_size(draft.auto_size);window.set_pipeline_output_width(draft.width);window.set_pipeline_output_height(draft.height);
         window.set_pipeline_label_dirty(draft.label!=node.data.label);window.set_pipeline_shader_dirty(draft.code!=node.data.shader_code);
         window.set_pipeline_output_size_dirty(draft.width!=node.data.width.unwrap_or(512) as i32||draft.height!=node.data.height.unwrap_or(512) as i32||draft.auto_size!=node.data.auto_size.unwrap_or(true));
-        let uniforms=node.data.inputs.iter().filter(|p|uniform_shape(p.data_type).is_some()).map(|port|{
+        let uniforms=node.data.inputs.iter().filter(|p|uniform_shape(p.data_type).is_some()
+            && (!ClipPipeline::is_panorama_preview(&node) || !crate::panorama_motion::INTERNAL.contains(&p.label.as_str()))).map(|port|{
             let literal=draft.uniforms.get(&port.label).cloned().unwrap_or_else(||format_uniform_literal(&effective_uniform_value(&node,port)));
             let connected=graph.edges.iter().any(|e|e.target==node.id&&e.target_handle==port.id);
             let error=if connected{String::new()}else{parse_uniform_literal(port.data_type,&literal).err().unwrap_or_default()};

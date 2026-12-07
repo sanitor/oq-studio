@@ -32,6 +32,14 @@ fn read_at(reader: &mut (impl Read + Seek), offset: u64, data: &mut [u8]) -> io:
 pub(crate) fn read_x4_calibration(
     reader: &mut (impl Read + Seek),
 ) -> io::Result<[LensCalibration; 2]> {
+    parse_metadata(&read_x4_record(reader, 1, MAX_METADATA_BYTES)?)
+}
+
+pub(crate) fn read_x4_record(
+    reader: &mut (impl Read + Seek),
+    id: u8,
+    max_record_size: u32,
+) -> io::Result<Vec<u8>> {
     let length = reader.seek(SeekFrom::End(0))?;
     let footer_offset = length
         .checked_sub(FOOTER_BYTES)
@@ -64,19 +72,19 @@ pub(crate) fn read_x4_calibration(
     read_at(reader, index_offset, &mut index)?;
     let record = index
         .chunks_exact(10)
-        .find(|entry| entry[0] == 1)
-        .ok_or_else(|| invalid("Missing INSV camera metadata"))?;
+        .find(|entry| entry[0] == id)
+        .ok_or_else(|| invalid("Missing INSV trailer record"))?;
     let size = le_u32(&record[2..6]);
     let record_offset = trailer_start + u64::from(le_u32(&record[6..10]));
-    if size == 0 || size > MAX_METADATA_BYTES || record_offset + u64::from(size) > index_offset {
+    if size == 0 || size > max_record_size || record_offset + u64::from(size) > index_offset {
         return Err(invalid("Invalid INSV camera metadata extent"));
     }
     let mut metadata = vec![0; size as usize];
     read_at(reader, record_offset, &mut metadata)?;
-    parse_metadata(&metadata)
+    Ok(metadata)
 }
 
-fn varint(input: &mut &[u8]) -> Option<u64> {
+pub(crate) fn varint(input: &mut &[u8]) -> Option<u64> {
     let mut value = 0;
     for shift in (0..64).step_by(7) {
         let (byte, rest) = input.split_first()?;

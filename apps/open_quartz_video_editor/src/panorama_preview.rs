@@ -56,6 +56,32 @@ pub(crate) fn prepare(source: &Path) -> Result<PathBuf, Box<dyn std::error::Erro
     node.data
         .uniforms
         .insert("Horizontal_FOV".into(), serde_json::json!(90.0));
+    match crate::panorama_motion::read_poses(
+        &mut std::fs::File::open(&original)?,
+        &original.to_string_lossy(),
+    ) {
+        Ok(poses) => {
+            node.data.extra.insert(
+                crate::panorama_motion::POSE_KEY.into(),
+                serde_json::to_value(poses)?,
+            );
+            node.data
+                .uniforms
+                .insert("Stabilization".into(), serde_json::json!(1.0));
+            node.data
+                .uniforms
+                .insert("Horizon_Lock".into(), serde_json::json!(1.0));
+        }
+        Err(error) => {
+            node.data
+                .uniforms
+                .insert("Stabilization".into(), serde_json::json!(0.0));
+            node.data
+                .uniforms
+                .insert("Horizon_Lock".into(), serde_json::json!(0.0));
+            eprintln!("X4 motion unavailable: {error}");
+        }
+    }
     pipeline.apply_command(open_quartz::project::GraphCommand::UpdateNode { node })?;
     document.set_clip_pipeline(&clip, pipeline, document.revision)?;
     let path = workspace
