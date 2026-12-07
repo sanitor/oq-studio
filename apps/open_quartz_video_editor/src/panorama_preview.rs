@@ -1,5 +1,6 @@
 use crate::clip_pipeline::{ClipPipeline, SOURCE_ID};
 use crate::document::{EditorDocument, Rational};
+use crate::panorama_alignment::{estimate_roll, LENS_PREVIEW_SIZE};
 use crate::panorama_calibration::{read_x4_calibration, LensCalibration};
 use std::path::{Path, PathBuf};
 
@@ -19,11 +20,24 @@ pub(crate) fn prepare(source: &Path) -> Result<PathBuf, Box<dyn std::error::Erro
         .tempdir()?;
     let packed = workspace.path().join("X4 lens preview.mp4");
     let ffmpeg = open_quartz::media::native::find_ffmpeg()?;
-    let mut command = std::process::Command::new(ffmpeg);
-    command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+    let size = LENS_PREVIEW_SIZE;
+    let pack_filter = format!(
+        "[0:v:0]scale={size}:{size}[front];[0:v:1]scale={size}:{size}[rear];[front][rear]hstack=shortest=1[image]"
+    );
+    let mut command = std::process::Command::new(&ffmpeg);
+    command
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
         .arg(&original)
-        .args(["-filter_complex", "[0:v:0]scale=832:832[front];[0:v:1]scale=832:832[rear];[front][rear]hstack=shortest=1[image]",
-            "-map", "[image]", "-map", "0:a:0?", "-pix_fmt", "yuv420p"]);
+        .args([
+            "-filter_complex",
+            &pack_filter,
+            "-map",
+            "[image]",
+            "-map",
+            "0:a:0?",
+            "-pix_fmt",
+            "yuv420p",
+        ]);
     #[cfg(target_os = "windows")]
     command.args(["-c:v", "h264_mf"]);
     #[cfg(target_os = "macos")]
@@ -45,7 +59,34 @@ pub(crate) fn prepare(source: &Path) -> Result<PathBuf, Box<dyn std::error::Erro
     let track = document.data.tracks[0].id.clone();
     let clip = document.place_clip(&asset_id, &track, None)?;
     let mut pipeline = ClipPipeline::default();
-    let node_id = pipeline.add_serial(SOURCE_ID, &shader(&lenses, 2.0), "360 Stitch")?;
+    let rear_roll = if lenses.iter().all(|lens| lens.lens_type == 71) {
+        let frames = std::process::Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+            .arg(&packed)
+            .args([
+                "-vf",
+                "select=eq(n\\,0)+eq(n\\,30)+eq(n\\,90)",
+                "-frames:v",
+                "3",
+                "-vsync",
+                "0",
+                "-an",
+                "-pix_fmt",
+                "gray",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output();
+        frames
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| estimate_roll(&lenses, &output.stdout))
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let node_id = pipeline.add_serial(SOURCE_ID, &shader(&lenses, 2.0, rear_roll), "360 Stitch")?;
     let mut node = pipeline
         .graph()
         .nodes
@@ -83,14 +124,11 @@ pub(crate) fn prepare(source: &Path) -> Result<PathBuf, Box<dyn std::error::Erro
     Ok(path)
 }
 
-fn shader(lenses: &[LensCalibration; 2], aspect: f64) -> String {
+fn shader(lenses: &[LensCalibration; 2], aspect: f64, rear_roll: f64) -> String {
     fn args(lens: &LensCalibration, index: usize) -> String {
-        let plane = lens.calibration_size[1];
-        let tile_width = lens.calibration_size[0] * 0.5;
-        let crop_x = (tile_width - plane) * 0.5;
-        let center_x = (lens.principal_point[0] + 0.5 - tile_width * index as f64 - crop_x) / plane;
+        let ([fx, fy], [cx, cy]) = lens.square_tile_projection(index);
         format!("vec4f({:.9},{:.9},{:.9},{:.9}), vec4f({:.9},{:.9},{:.9},{:.9}), vec2f({:.9},{:.9}), {}.0",
-            lens.focal[0] / plane, lens.focal[1] / plane, center_x, (lens.principal_point[1] + 0.5) / plane,
+            fx, fy, cx, cy,
             lens.xi, lens.radial[0], lens.radial[1], lens.radial[2],
             lens.tangential[0], lens.tangential[1], index)
     }
@@ -98,10 +136,55 @@ fn shader(lenses: &[LensCalibration; 2], aspect: f64) -> String {
         let [yaw, pitch, roll] = lenses[index].yaw_pitch_roll_degrees.map(f64::to_radians);
         format!("vec3f({yaw:.9},{pitch:.9},{roll:.9})")
     };
+    let x4_bare = lenses.iter().all(|lens| lens.lens_type == 71);
+    let half_fov = if x4_bare {
+        100.0_f64.to_radians()
+    } else {
+        1.75
+    };
+    let blend_belt = if x4_bare {
+        f64::from(lenses[0].blend_angle_degrees.unwrap_or(190) - 180).to_radians()
+    } else {
+        -1.0
+    };
     include_str!("panorama_preview.wgsl")
         .replace("FRONT_CALIBRATION", &args(&lenses[0], 0))
         .replace("REAR_CALIBRATION", &args(&lenses[1], 1))
         .replace("FRONT_ANGLES", &angles(0))
         .replace("REAR_ANGLES", &angles(1))
+        .replace("STITCH_HALF_FOV", &format!("{half_fov:.9}"))
+        .replace("STITCH_BLEND_BELT", &format!("{blend_belt:.9}"))
+        .replace("REAR_ROLL", &format!("{rear_roll:.9}"))
         .replace("SEQUENCE_ASPECT", &format!("{aspect:.9}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn x4_preview_shader_accepts_default_and_recorded_blend_angles() {
+        for recorded in [None, Some(180), Some(186)] {
+            let lenses = std::array::from_fn(|eye| super::LensCalibration {
+                xi: 1.94817,
+                focal: [4618.37, 4617.04],
+                principal_point: [2813.0 + eye as f64 * 5632.0, 2819.0],
+                yaw_pitch_roll_degrees: [0.0, 0.0, 90.0],
+                translation: [0.0; 3],
+                radial: [0.376, 1.411, -4.225],
+                tangential: [-0.00144, 0.00059],
+                calibration_size: [11264.0, 5632.0],
+                lens_type: 71,
+                blend_angle_degrees: recorded,
+            });
+            let source = super::shader(&lenses, 2.0, 0.01);
+            let belt = f64::from(recorded.unwrap_or(190) - 180).to_radians();
+            assert!(source.contains(&format!("const blendBelt: f32 = {belt:.9};")));
+            let module = naga::front::wgsl::parse_str(&source).unwrap();
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap();
+        }
+    }
 }

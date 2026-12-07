@@ -14,6 +14,24 @@ pub(crate) struct LensCalibration {
     pub radial: [f64; 3],
     pub tangential: [f64; 2],
     pub calibration_size: [f64; 2],
+    pub lens_type: u32,
+    pub blend_angle_degrees: Option<u32>,
+}
+
+impl LensCalibration {
+    pub(crate) fn square_tile_projection(&self, index: usize) -> ([f64; 2], [f64; 2]) {
+        let [width, height] = self.calibration_size;
+        let tile_width = width * 0.5;
+        let crop_x = (tile_width - height) * 0.5;
+        let [cx, cy] = self.principal_point;
+        (
+            self.focal.map(|value| value / height),
+            [
+                (cx + 0.5 - tile_width * index as f64 - crop_x) / height,
+                (cy + 0.5) / height,
+            ],
+        )
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -105,11 +123,15 @@ fn parse_metadata(mut bytes: &[u8]) -> io::Result<[LensCalibration; 2]> {
     let mut calibration = None;
     let mut factory_calibration = None;
     let mut sensor_crop = None;
+    let mut blend_angle = None;
     while !bytes.is_empty() {
         let field = varint(&mut bytes).ok_or_else(parse_error)?;
         let length = match field & 7 {
             0 => {
-                varint(&mut bytes).ok_or_else(parse_error)?;
+                let value = varint(&mut bytes).ok_or_else(parse_error)?;
+                if field >> 3 == 128 && value != 0 {
+                    blend_angle = Some(u32::try_from(value).map_err(|_| parse_error())?);
+                }
                 continue;
             }
             1 => 8,
@@ -144,6 +166,13 @@ fn parse_metadata(mut bytes: &[u8]) -> io::Result<[LensCalibration; 2]> {
         if v[0] <= 0.0 || v[1] <= 0.0 || v[2] <= 0.0 || v[16] <= 0.0 || v[17] <= 0.0 {
             return Err(invalid("Invalid INSV optical calibration"));
         }
+        if v[18].fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&v[18]) {
+            return Err(invalid("Invalid INSV lens type"));
+        }
+        let lens_type = v[18] as u32;
+        if lens_type == 71 && blend_angle.is_some_and(|angle| !(180..=200).contains(&angle)) {
+            return Err(invalid("Invalid X4 bare-lens blend angle"));
+        }
         Ok(LensCalibration {
             xi: v[0],
             focal: [v[1], v[2]],
@@ -153,6 +182,8 @@ fn parse_metadata(mut bytes: &[u8]) -> io::Result<[LensCalibration; 2]> {
             radial: [v[11], v[12], v[13]],
             tangential: [v[14], v[15]],
             calibration_size: [v[16], v[17]],
+            lens_type,
+            blend_angle_degrees: blend_angle,
         })
     };
     let mut lenses = [lens(1)?, lens(20)?];
@@ -257,7 +288,8 @@ mod tests {
             (value.len() >> 7) as u8,
         ];
         metadata.extend(value);
-        // 8000 × 6000 lens tile, 5632 × 5632 recorded window, centered.
+        metadata.extend([0x80, 0x08, 0xbe, 0x01]); // Blend angle, 190 degrees.
+                                                   // 8000 × 6000 lens tile, 5632 × 5632 recorded window, centered.
         metadata.extend([
             0xda, 0x01, 12, 8, 0xc0, 0x3e, 16, 0xf0, 0x2e, 24, 0x80, 0x2c, 32, 0x80, 0x2c,
         ]);
@@ -276,6 +308,8 @@ mod tests {
         assert_eq!(front.calibration_size, [11264.0, 5632.0]);
         assert_eq!(front.principal_point, [2816.0, 2816.0]);
         assert_eq!(rear.principal_point, [8448.0, 2826.0]);
+        assert_eq!(rear.lens_type, 71);
+        assert_eq!(rear.blend_angle_degrees, Some(190));
         assert_eq!(rear.yaw_pitch_roll_degrees, [0.6, 0.2, 90.0]);
         assert_eq!(rear.translation, [0.001, 0.002, -0.032]);
         assert_eq!(front.radial, [0.37, 1.4, -4.2]);
@@ -305,6 +339,8 @@ mod tests {
             radial: [0.0; 3],
             tangential: [0.0; 2],
             calibration_size: [11264.0, 5632.0],
+            lens_type: 71,
+            blend_angle_degrees: None,
         });
         crop.apply(&mut lenses).unwrap();
         assert_eq!(lenses[1].principal_point, [8448.0, 2816.0]);
