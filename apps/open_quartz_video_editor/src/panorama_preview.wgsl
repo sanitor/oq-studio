@@ -25,12 +25,17 @@ fn rotate_z(direction: vec3f, a: f32) -> vec3f {
     return vec3f(cos(a)*direction.x - sin(a)*direction.y, sin(a)*direction.x + cos(a)*direction.y, direction.z);
 }
 
+fn calibrated_ray(body: vec3f, angles: vec3f) -> vec3f {
+    // INSV angles encode a body-to-lens rotation in image axes (Y down).
+    return rotate_z(rotate_y(rotate_x(body, angles.x), angles.y + 1.570796327), angles.z);
+}
+
 fn lens_color(direction: vec3f, optical: vec4f, mei: vec4f, p: vec2f, side: f32) -> vec4f {
     let angle = atan2(length(direction.xy), direction.z);
     if angle >= 1.75 {
         return vec4f(0.0);
     }
-    let point = vec2f(direction.x, -direction.y) / (direction.z + mei.x);
+    let point = direction.xy / (direction.z + mei.x);
     let squared = point * point;
     let r2 = squared.x + squared.y;
     let radial = 1.0 + r2 * (mei.y + r2 * (mei.z + r2 * mei.w));
@@ -69,10 +74,12 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
         direction = rotate_z(rotate_y(rotate_x(direction, -MotionX * stabilization),
             -MotionY * stabilization), -MotionZ * stabilization);
     }
-    let rear = REAR_RESIDUAL;
-    let aligned = rotate_z(rotate_y(rotate_x(direction, rear.x), rear.y), rear.z);
-    let front_color = lens_color(direction, FRONT_CALIBRATION);
-    let rear_color = lens_color(vec3f(-aligned.x, aligned.y, -aligned.z), REAR_CALIBRATION);
+    // Keep zero yaw facing the front lens, then express the ray in the rig basis.
+    let body = vec3f(-direction.z, -direction.x, -direction.y);
+    let front = calibrated_ray(body, FRONT_ANGLES);
+    let rear = calibrated_ray(body, REAR_ANGLES);
+    let front_color = lens_color(front, FRONT_CALIBRATION);
+    let rear_color = lens_color(vec3f(-rear.x, rear.y, -rear.z), REAR_CALIBRATION);
     let combined = front_color + rear_color;
     return vec4f(combined.rgb / max(combined.a, 0.000001), 1.0);
 }

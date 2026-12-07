@@ -104,6 +104,7 @@ fn parse_metadata(mut bytes: &[u8]) -> io::Result<[LensCalibration; 2]> {
     let parse_error = || invalid("Malformed INSV camera metadata");
     let mut calibration = None;
     let mut factory_calibration = None;
+    let mut sensor_crop = None;
     while !bytes.is_empty() {
         let field = varint(&mut bytes).ok_or_else(parse_error)?;
         let length = match field & 7 {
@@ -122,6 +123,7 @@ fn parse_metadata(mut bytes: &[u8]) -> io::Result<[LensCalibration; 2]> {
         match (field >> 3, field & 7) {
             (54, 2) => calibration = Some(value),
             (56, 2) => factory_calibration = Some(value),
+            (27, 2) => sensor_crop = Some(parse_sensor_crop(value)?),
             _ => {}
         }
     }
@@ -153,7 +155,92 @@ fn parse_metadata(mut bytes: &[u8]) -> io::Result<[LensCalibration; 2]> {
             calibration_size: [v[16], v[17]],
         })
     };
-    Ok([lens(1)?, lens(20)?])
+    let mut lenses = [lens(1)?, lens(20)?];
+    let crop = sensor_crop.ok_or_else(|| invalid("Missing INSV sensor crop calibration"))?;
+    crop.apply(&mut lenses)?;
+    Ok(lenses)
+}
+
+struct SensorCrop {
+    source: [f64; 2],
+    window: [f64; 2],
+    offset: [f64; 2],
+}
+
+fn parse_sensor_crop(mut bytes: &[u8]) -> io::Result<SensorCrop> {
+    let malformed = || invalid("Malformed INSV sensor crop calibration");
+    let mut dimensions = [0.0; 4];
+    let mut offset = [0.0; 2];
+    while !bytes.is_empty() {
+        let field = varint(&mut bytes).ok_or_else(malformed)?;
+        match (field >> 3, field & 7) {
+            (index @ 1..=4, 0) => {
+                let value = varint(&mut bytes).ok_or_else(malformed)?;
+                dimensions[index as usize - 1] =
+                    f64::from(u32::try_from(value).map_err(|_| malformed())?);
+            }
+            (index @ 5..=6, 0) => {
+                offset[index as usize - 5] =
+                    f64::from(varint(&mut bytes).ok_or_else(malformed)? as i32);
+            }
+            (_, 0) => {
+                varint(&mut bytes).ok_or_else(malformed)?;
+            }
+            (_, wire @ (1 | 2 | 5)) => {
+                let length = match wire {
+                    1 => 8,
+                    5 => 4,
+                    _ => usize::try_from(varint(&mut bytes).ok_or_else(malformed)?)
+                        .map_err(|_| malformed())?,
+                };
+                bytes = bytes.get(length..).ok_or_else(malformed)?;
+            }
+            _ => return Err(malformed()),
+        }
+    }
+    let [source_width, source_height, width, height] = dimensions;
+    if width <= 0.0 || width != height || width > source_width || height > source_height {
+        return Err(invalid("Unsupported INSV sensor crop window"));
+    }
+    Ok(SensorCrop {
+        source: [source_width, source_height],
+        window: [width, height],
+        offset,
+    })
+}
+
+impl SensorCrop {
+    fn apply(&self, lenses: &mut [LensCalibration; 2]) -> io::Result<()> {
+        let [width, height] = self.window;
+        let [source_width, source_height] = self.source;
+        let left = (source_width - width) * 0.5 + self.offset[0];
+        let top = (source_height - height) * 0.5 + self.offset[1];
+        if left < 0.0 || top < 0.0 || left + width > source_width || top + height > source_height {
+            return Err(invalid("INSV sensor crop lies outside its source"));
+        }
+        for (index, lens) in lenses.iter_mut().enumerate() {
+            let [canvas_width, canvas_height] = lens.calibration_size;
+            let tile_width = canvas_width * 0.5;
+            if [tile_width, canvas_height] == self.window && self.source != self.window {
+                continue;
+            }
+            if tile_width * source_height != canvas_height * source_width {
+                return Err(invalid(
+                    "INSV sensor crop disagrees with the lens calibration canvas",
+                ));
+            }
+            let scale = source_width / tile_width;
+            let tile = index as f64;
+            let [cx, cy] = lens.principal_point;
+            lens.principal_point = [
+                (cx - tile * tile_width + 0.5) * scale - 0.5 - left + tile * width,
+                (cy + 0.5) * scale - 0.5 - top,
+            ];
+            lens.focal = lens.focal.map(|focal| focal * scale);
+            lens.calibration_size = [2.0 * width, height];
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -170,6 +257,10 @@ mod tests {
             (value.len() >> 7) as u8,
         ];
         metadata.extend(value);
+        // 8000 × 6000 lens tile, 5632 × 5632 recorded window, centered.
+        metadata.extend([
+            0xda, 0x01, 12, 8, 0xc0, 0x3e, 16, 0xf0, 0x2e, 24, 0x80, 0x2c, 32, 0x80, 0x2c,
+        ]);
         let mut trailer = metadata.clone();
         trailer.extend([1, 1]);
         trailer.extend((metadata.len() as u32).to_le_bytes());
@@ -182,7 +273,9 @@ mod tests {
         trailer.extend(MAGIC);
         let [front, rear] = read_x4_calibration(&mut io::Cursor::new(trailer)).unwrap();
         assert_eq!(front.focal, [4600.0, 4610.0]);
-        assert_eq!(rear.principal_point, [12000.0, 3010.0]);
+        assert_eq!(front.calibration_size, [11264.0, 5632.0]);
+        assert_eq!(front.principal_point, [2816.0, 2816.0]);
+        assert_eq!(rear.principal_point, [8448.0, 2826.0]);
         assert_eq!(rear.yaw_pitch_roll_degrees, [0.6, 0.2, 90.0]);
         assert_eq!(rear.translation, [0.001, 0.002, -0.032]);
         assert_eq!(front.radial, [0.37, 1.4, -4.2]);
@@ -194,5 +287,27 @@ mod tests {
         assert!(parse_metadata(&[0xb2, 0x03, 0x7f, b'2']).is_err());
         assert!(parse_metadata(&[0xb2, 0x03, 0x01, b'2']).is_err());
         assert!(read_x4_calibration(&mut io::Cursor::new([0; 72])).is_err());
+    }
+
+    #[test]
+    fn already_cropped_intrinsics_are_not_shifted_again() {
+        let crop = SensorCrop {
+            source: [8000.0, 6000.0],
+            window: [5632.0, 5632.0],
+            offset: [16.0, -8.0],
+        };
+        let mut lenses = std::array::from_fn(|side| LensCalibration {
+            xi: 1.9,
+            focal: [4618.0, 4617.0],
+            principal_point: [2816.0 + side as f64 * 5632.0, 2816.0],
+            yaw_pitch_roll_degrees: [0.0, 0.0, 90.0],
+            translation: [0.0; 3],
+            radial: [0.0; 3],
+            tangential: [0.0; 2],
+            calibration_size: [11264.0, 5632.0],
+        });
+        crop.apply(&mut lenses).unwrap();
+        assert_eq!(lenses[1].principal_point, [8448.0, 2816.0]);
+        assert_eq!(lenses[0].focal, [4618.0, 4617.0]);
     }
 }

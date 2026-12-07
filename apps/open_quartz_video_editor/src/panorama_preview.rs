@@ -56,6 +56,11 @@ pub(crate) fn prepare(source: &Path) -> Result<PathBuf, Box<dyn std::error::Erro
     node.data
         .uniforms
         .insert("Horizontal_FOV".into(), serde_json::json!(90.0));
+    for name in ["Stabilization", "Horizon_Lock"] {
+        node.data
+            .uniforms
+            .insert(name.into(), serde_json::json!(0.0));
+    }
     match crate::panorama_motion::read_poses(
         &mut std::fs::File::open(&original)?,
         &original.to_string_lossy(),
@@ -65,22 +70,8 @@ pub(crate) fn prepare(source: &Path) -> Result<PathBuf, Box<dyn std::error::Erro
                 crate::panorama_motion::POSE_KEY.into(),
                 serde_json::to_value(poses)?,
             );
-            node.data
-                .uniforms
-                .insert("Stabilization".into(), serde_json::json!(1.0));
-            node.data
-                .uniforms
-                .insert("Horizon_Lock".into(), serde_json::json!(1.0));
         }
-        Err(error) => {
-            node.data
-                .uniforms
-                .insert("Stabilization".into(), serde_json::json!(0.0));
-            node.data
-                .uniforms
-                .insert("Horizon_Lock".into(), serde_json::json!(0.0));
-            eprintln!("X4 motion unavailable: {error}");
-        }
+        Err(error) => eprintln!("X4 motion unavailable: {error}"),
     }
     pipeline.apply_command(open_quartz::project::GraphCommand::UpdateNode { node })?;
     document.set_clip_pipeline(&clip, pipeline, document.revision)?;
@@ -97,22 +88,20 @@ fn shader(lenses: &[LensCalibration; 2], aspect: f64) -> String {
         let plane = lens.calibration_size[1];
         let tile_width = lens.calibration_size[0] * 0.5;
         let crop_x = (tile_width - plane) * 0.5;
-        let center_x = (lens.principal_point[0] - tile_width * index as f64 - crop_x) / plane;
+        let center_x = (lens.principal_point[0] + 0.5 - tile_width * index as f64 - crop_x) / plane;
         format!("vec4f({:.9},{:.9},{:.9},{:.9}), vec4f({:.9},{:.9},{:.9},{:.9}), vec2f({:.9},{:.9}), {}.0",
-            lens.focal[0] / plane, lens.focal[1] / plane, center_x, lens.principal_point[1] / plane,
+            lens.focal[0] / plane, lens.focal[1] / plane, center_x, (lens.principal_point[1] + 0.5) / plane,
             lens.xi, lens.radial[0], lens.radial[1], lens.radial[2],
             lens.tangential[0], lens.tangential[1], index)
     }
-    let delta = std::array::from_fn::<_, 3, _>(|index| {
-        (lenses[1].yaw_pitch_roll_degrees[index] - lenses[0].yaw_pitch_roll_degrees[index])
-            .to_radians()
-    });
+    let angles = |index: usize| {
+        let [yaw, pitch, roll] = lenses[index].yaw_pitch_roll_degrees.map(f64::to_radians);
+        format!("vec3f({yaw:.9},{pitch:.9},{roll:.9})")
+    };
     include_str!("panorama_preview.wgsl")
         .replace("FRONT_CALIBRATION", &args(&lenses[0], 0))
         .replace("REAR_CALIBRATION", &args(&lenses[1], 1))
-        .replace(
-            "REAR_RESIDUAL",
-            &format!("vec3f({:.9},{:.9},{:.9})", delta[0], delta[1], delta[2]),
-        )
+        .replace("FRONT_ANGLES", &angles(0))
+        .replace("REAR_ANGLES", &angles(1))
         .replace("SEQUENCE_ASPECT", &format!("{aspect:.9}"))
 }
