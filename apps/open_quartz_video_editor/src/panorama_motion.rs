@@ -52,6 +52,13 @@ fn cross([x, y, z]: [f64; 3], [a, b, c]: [f64; 3]) -> [f64; 3] {
     [y * c - z * b, z * a - x * c, x * b - y * a]
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn x4_imu_to_view([x, y, z]: [f64; 3]) -> [f64; 3] {
+    // telemetry-parser's normalized X4 axes need a quarter-turn around the
+    // optical axis to match the front INSV lens used by the stitch shader.
+    [y, -x, z]
+}
+
 /// Produce camera-space gravity and high-pass angular correction at exposure times.
 /// The filter follows deliberate motion and only smooths the local angular residual.
 #[cfg(any(windows, target_os = "macos"))]
@@ -101,8 +108,8 @@ pub(crate) fn read_poses(reader: &mut (impl Read + Seek), path: &str) -> io::Res
             continue;
         };
         let time = reading.timestamp_ms / 1000.0;
-        let velocity = gyro.map(f64::to_radians);
-        let accel = accel.map(|v| v / 9.80665);
+        let velocity = x4_imu_to_view(gyro).map(f64::to_radians);
+        let accel = x4_imu_to_view(accel).map(|v| v / 9.80665);
         if !time.is_finite() || velocity.iter().chain(&accel).any(|v| !v.is_finite()) {
             return Err(invalid());
         }
@@ -186,6 +193,13 @@ pub(crate) fn apply_clock(
 
 #[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
+    #[test]
+    fn x4_imu_uses_the_front_insv_view_axes() {
+        assert_eq!(super::x4_imu_to_view([1.0, 0.0, 0.0]), [0.0, -1.0, 0.0]);
+        assert_eq!(super::x4_imu_to_view([0.0, 1.0, 0.0]), [1.0, 0.0, 0.0]);
+        assert_eq!(super::x4_imu_to_view([0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]);
+    }
+
     #[test]
     #[ignore = "requires an X4 INSV sample with its original metadata records"]
     fn real_x4_motion_and_exposure_align() {
