@@ -1,0 +1,220 @@
+import { Switch } from "std-widgets.slint";
+import { ActionSymbol, ToolButton } from "action_button.slint";
+import { Button, ComboBox, LineEdit } from "compact_widgets.slint";
+import { Theme } from "../theme.slint";
+
+export struct ParameterControlModel {
+    label: string, description: string, widget: string, track: string, group: string,
+    text: string, value: float, minimum: float, maximum: float, neutral: float,
+    step: float, unit: string, checked: bool, choice: int, options: [string], option-values: [string],
+}
+
+export component ParameterTrack inherits Rectangle {
+    in property <string> style;
+    background: style == "temperature" ? @linear-gradient(90deg, #557bd8 0%, #767982 50%, #e6ba53 100%)
+        : style == "tint" ? @linear-gradient(90deg, #4ca875 0%, #767982 50%, #ce64ab 100%)
+        : style == "saturation" ? @linear-gradient(90deg, #777b83 0%, #7d66bc 55%, #c16bb3 100%)
+        : style == "hue" ? @linear-gradient(90deg, #db6262 0%, #dfc551 17%, #68bc73 33%, #59bcc1 50%, #6676db 67%, #c464c3 83%, #db6262 100%)
+        : style == "lightness" ? @linear-gradient(90deg, #222228 0%, #dddddf 100%)
+        : Theme.card;
+    height: 5px;
+    border-radius: 2px;
+}
+
+export component ParameterControl inherits VerticalLayout {
+    in property <ParameterControlModel> model;
+    in property <bool> editable: true;
+    in property <bool> touch-layout: false;
+    in property <string> accessible-prefix;
+    callback edit(string, string);
+    spacing: 3px;
+    if root.model.widget == "switch": Switch {
+        text: root.model.label;
+        accessible-label: root.accessible-prefix + root.model.label;
+        checked: root.model.checked;
+        enabled: root.editable;
+        toggled => { root.edit("commit", self.checked ? "true" : "false"); }
+    }
+    if root.model.widget != "switch": Text {
+        text: root.model.label;
+        color: Theme.secondary;
+        font-size: 11px;
+        overflow: elide;
+    }
+    if root.model.widget == "dropdown": ComboBox {
+        accessible-label: root.accessible-prefix + root.model.label;
+        model: root.model.options;
+        current-index: root.model.choice;
+        enabled: root.editable;
+        selected => {
+            if self.current-index >= 0 && self.current-index < root.model.option-values.length {
+                root.edit("commit", root.model.option-values[self.current-index]);
+            }
+        }
+    }
+    if root.model.widget == "segmented": HorizontalLayout {
+        spacing: 4px;
+        for option[index] in root.model.options: Button {
+            text: option;
+            checkable: true;
+            checked: root.model.choice == index;
+            enabled: root.editable;
+            accessible-label: root.accessible-prefix + root.model.label + " " + option;
+            clicked => { root.edit("commit", root.model.option-values[index]); }
+        }
+    }
+    if root.model.widget == "number" || root.model.widget == "slider": HorizontalLayout {
+        spacing: 6px;
+        if root.model.widget == "slider": bar := Rectangle {
+            min-width: 50px;
+            horizontal-stretch: 1;
+            height: root.touch-layout ? 36px : 24px;
+            private property <float> span: max(0.000001, root.model.maximum - root.model.minimum);
+            private property <float> position: clamp((root.model.value - root.model.minimum) / self.span, 0, 1);
+            ParameterTrack { x: 5px; width: max(1px, parent.width - 10px); y: (parent.height - self.height) / 2; style: root.model.track; }
+            Rectangle {
+                x: 5px + (parent.width - 10px) * clamp((root.model.neutral - root.model.minimum) / bar.span, 0, 1);
+                y: (parent.height - self.height) / 2; height: 11px; width: 1px; background: Theme.secondary;
+            }
+            Rectangle {
+                x: (parent.width - self.width) * bar.position;
+                y: (parent.height - self.height) / 2; width: 10px; height: 12px;
+                border-radius: 3px; background: Theme.foreground; border-width: 1px; border-color: Theme.panel;
+            }
+            focus := FocusScope {
+                width: parent.width; height: parent.height;
+                enabled: root.editable;
+                key-pressed(event) => {
+                    if event.text == Key.Escape { root.edit("cancel", ""); return accept; }
+                    if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                        let delta = max(root.model.step, bar.span / 1000) * (event.text == Key.RightArrow ? 1 : -1);
+                        root.edit("commit", clamp(root.model.value + delta, root.model.minimum, root.model.maximum) + "");
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            hit := TouchArea {
+                enabled: root.editable;
+                accessible-role: slider;
+                accessible-label: "Drag " + root.accessible-prefix + root.model.label;
+                accessible-value: root.model.value + root.model.unit;
+                function sample() -> float {
+                    let value = clamp((self.mouse-x - 5px) / max(1px, self.width - 10px), 0, 1) * bar.span + root.model.minimum;
+                    return root.model.step > 0 ? clamp(root.model.neutral + round((value - root.model.neutral) / root.model.step) * root.model.step, root.model.minimum, root.model.maximum) : value;
+                }
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        focus.focus();
+                        root.edit("begin", "");
+                        root.edit("preview", self.sample() + "");
+                    } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                        root.edit("commit", self.sample() + "");
+                    } else if event.kind == PointerEventKind.cancel { root.edit("cancel", ""); }
+                }
+                moved => { if self.pressed { root.edit("preview", self.sample() + ""); } }
+            }
+        }
+        value-focus := FocusScope {
+            width: root.model.widget == "slider" ? 68px : self.preferred-width;
+            horizontal-stretch: root.model.widget == "slider" ? 0 : 1;
+            height: root.touch-layout ? 32px : 22px;
+            key-pressed(event) => {
+                if event.text == Key.Escape { root.edit("cancel", ""); return accept; }
+                return reject;
+            }
+            LineEdit {
+                width: parent.width;
+                text: root.model.text;
+                accessible-label: root.accessible-prefix + root.model.label;
+                enabled: root.editable;
+                edited => { root.edit("text", self.text); }
+                accepted => { root.edit("commit", self.text); }
+            }
+        }
+        if root.model.unit != "": Text {
+            text: root.model.unit; width: 20px; color: Theme.secondary; font-size: 11px; vertical-alignment: center;
+        }
+        if root.model.widget == "slider": ToolButton {
+            label: "Reset " + root.model.label; symbol: ActionSymbol.history;
+            width: 24px; height: 24px; active: root.editable;
+            clicked => { root.edit("commit", root.model.neutral + ""); }
+        }
+    }
+    if root.model.description != "": Text {
+        text: root.model.description; color: Theme.secondary; font-size: 10px; wrap: word-wrap;
+    }
+
+}
+
+export component ParameterRange inherits VerticalLayout {
+    in property <string> label;
+    in property <string> track;
+    in property <float> lower;
+    in property <float> upper;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <float> gap;
+    in property <bool> editable;
+    callback edit(string, float, float);
+    spacing: 3px;
+    Text { text: root.label; color: Theme.secondary; font-size: 11px; }
+    bar := Rectangle {
+        height: 32px;
+        private property <float> span: max(0.000001, root.maximum - root.minimum);
+        private property <float> left: clamp((root.lower - root.minimum) / self.span, 0, 1);
+        private property <float> right: clamp((root.upper - root.minimum) / self.span, 0, 1);
+        ParameterTrack { x: 5px; width: parent.width - 10px; y: 14px; style: root.track; }
+        Rectangle { x: 5px + (parent.width - 10px) * bar.left; y: 13px;
+            width: (parent.width - 10px) * (bar.right - bar.left); height: 7px;
+            background: transparent; border-width: 1px; border-color: Theme.foreground; }
+        Rectangle { x: (parent.width - 10px) * bar.left; y: 9px; width: 10px; height: 15px; border-radius: 3px; background: Theme.foreground; }
+        Rectangle { x: (parent.width - 10px) * bar.right; y: 9px; width: 10px; height: 15px; border-radius: 3px; background: Theme.foreground; }
+        hit := TouchArea {
+            enabled: root.editable;
+            accessible-role: slider;
+            accessible-label: root.label + " range";
+            accessible-value: root.lower + " to " + root.upper;
+            private property <bool> move-lower;
+            function sample() -> float { return root.minimum + bar.span * clamp((self.mouse-x - 5px) / max(1px, self.width - 10px), 0, 1); }
+            function update(action: string) {
+                root.edit(action,
+                    self.move-lower ? min(self.sample(), root.upper - root.gap) : root.lower,
+                    self.move-lower ? root.upper : max(self.sample(), root.lower + root.gap));
+            }
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    self.move-lower = abs(self.sample() - root.lower) < abs(self.sample() - root.upper)
+                        || (root.lower == root.upper && self.sample() < root.lower);
+                    root.edit("begin", root.lower, root.upper);
+                    self.update("range");
+                } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left { self.update("range-commit"); }
+                else if event.kind == PointerEventKind.cancel { root.edit("cancel", root.lower, root.upper); }
+            }
+            moved => { if self.pressed { self.update("range"); } }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        LineEdit {
+            enabled: root.editable;
+            accessible-label: root.label + " minimum";
+            text: round(root.lower * 1000) / 1000 + "";
+            accepted => {
+                if self.text.is-float() {
+                    root.edit("range-commit", clamp(self.text.to-float(), root.minimum, root.upper - root.gap), root.upper);
+                }
+            }
+        }
+        LineEdit {
+            enabled: root.editable;
+            accessible-label: root.label + " maximum";
+            text: round(root.upper * 1000) / 1000 + "";
+            accepted => {
+                if self.text.is-float() {
+                    root.edit("range-commit", root.lower, clamp(self.text.to-float(), root.lower + root.gap, root.maximum));
+                }
+            }
+        }
+    }
+}

@@ -2,7 +2,8 @@ use super::*;
 
 impl Controller {
     pub(super) fn discard_pipeline_corrector(&mut self) {
-        if self.pipeline_editor.corrector.take().is_some_and(|state| state.preview.is_some()) {
+        let parameter_preview = self.pipeline_editor.parameter_preview.take().is_some();
+        if self.pipeline_editor.corrector.take().is_some_and(|state| state.preview.is_some()) || parameter_preview {
             self.requested = None;
             self.request_preview();
         }
@@ -15,6 +16,14 @@ impl Controller {
                 && self.pipeline_editor.selected.len() == 1
                 && self.pipeline_editor.selected.contains(&state.node))
                 .then(|| state.preview.clone()).flatten()
+        });
+        let draft = draft.or_else(|| {
+            let (clip, node, revision, pipeline) = self.pipeline_editor.parameter_preview.as_ref()?;
+            (clip == clip_id && *revision == self.document.revision
+                && self.selected_clip.as_deref() == Some(clip_id)
+                && self.pipeline_editor.selected.len() == 1
+                && self.pipeline_editor.selected.contains(node))
+                .then(|| pipeline.clone())
         });
         if !self.playing && self.window.upgrade().is_some_and(|window| window.get_nodes_open()) {
             if let Some(split) = self.pipeline_editor.comparison.filter(|_| self.selected_clip.as_deref() == Some(clip_id)) {
@@ -40,12 +49,12 @@ impl Controller {
                 && self.document.revision == state.revision
         });
         if !matches {
-            self.discard_pipeline_corrector();
+            if self.pipeline_editor.corrector.is_some() { self.discard_pipeline_corrector(); }
             if let (Some((node, config)), Some(clip)) = (current, self.pipeline_editor.clip.clone()) {
                 let host = format!("video:{clip}");
                 self.pipeline_editor.corrector = Some(CorrectorState {
                     clip, node: node.id.clone(), revision: self.document.revision,
-                    draft: CorrectorDraft::new(host, node.id.clone(), self.document.revision, config.clone()),
+                    draft: CorrectorDraft::new(host, node.id.clone(), self.document.revision, config.clone(), node.data.extra.clone()),
                     preview: None,
                 });
             }

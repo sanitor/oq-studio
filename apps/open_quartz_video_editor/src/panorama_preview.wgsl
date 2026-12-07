@@ -4,12 +4,12 @@ const halfFov: f32 = STITCH_HALF_FOV;
 const blendBelt: f32 = STITCH_BLEND_BELT;
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var imageSampler: sampler;
-@group(0) @binding(2) var<uniform> Perspective: f32;
+@group(0) @binding(2) var<uniform> Perspective: u32;
 @group(0) @binding(3) var<uniform> Horizontal_FOV: f32;
 @group(0) @binding(4) var<uniform> Yaw: f32;
 @group(0) @binding(5) var<uniform> Pitch: f32;
 @group(0) @binding(6) var<uniform> Stabilization: f32;
-@group(0) @binding(7) var<uniform> Horizon_Lock: f32;
+@group(0) @binding(7) var<uniform> Horizon_Lock: u32;
 @group(0) @binding(8) var<uniform> MotionX: f32;
 @group(0) @binding(9) var<uniform> MotionY: f32;
 @group(0) @binding(10) var<uniform> MotionZ: f32;
@@ -69,7 +69,7 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
     let lon = (uv.x - 0.5) * 6.283185307;
     let lat = (0.5 - uv.y) * 3.141592654;
     var direction = vec3f(sin(lon) * cos(lat), sin(lat), cos(lon) * cos(lat));
-    if Perspective >= 0.5 {
+    if Perspective == 1u {
         let scale = tan(radians(clamp(Horizontal_FOV, 10.0, 160.0)) * 0.5);
         let centered = (uv - vec2f(0.5)) * 2.0;
         direction = normalize(vec3f(centered.x * scale, -centered.y * scale / outputAspect, 1.0));
@@ -77,7 +77,7 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
     direction = rotate_y(rotate_x(direction, -radians(Pitch)), radians(Yaw));
     let stabilization = clamp(Stabilization, 0.0, 1.0);
     let up = vec3f(GravityX, GravityY, GravityZ);
-    if Horizon_Lock >= 0.5 && length(up) > 0.5 {
+    if Horizon_Lock != 0u && length(up) > 0.5 {
         let vertical = normalize(up);
         let heading = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(vertical.z) > 0.999);
         let right = normalize(cross(vertical, heading));

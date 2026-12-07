@@ -14,10 +14,11 @@ import { writeHtmlReport } from './slint-ui-report.mjs';
 const args = process.argv.slice(2);
 const smoke = args.includes('--smoke');
 const stillOnly = args.includes('--still-only');
-const positional = args.filter(arg => !['--smoke', '--still-only'].includes(arg));
-assert(!smoke || !stillOnly, 'Choose either --smoke or --still-only');
-assert(positional.length <= 1 && positional.every(arg => !arg.startsWith('--')), 'Expected [binary] [--smoke|--still-only]');
-const tier = stillOnly ? 'still-only' : smoke ? 'smoke' : 'full';
+const parametersOnly = args.includes('--parameters-only');
+const positional = args.filter(arg => !['--smoke', '--still-only', '--parameters-only'].includes(arg));
+assert([smoke, stillOnly, parametersOnly].filter(Boolean).length <= 1, 'Choose one test tier');
+assert(positional.length <= 1 && positional.every(arg => !arg.startsWith('--')), 'Expected [binary] [--smoke|--still-only|--parameters-only]');
+const tier = parametersOnly ? 'parameters-only' : stillOnly ? 'still-only' : smoke ? 'smoke' : 'full';
 const output = resolve(process.env.VIDEO_EDITOR_NODES_TEST_OUTPUT || `test-results/clip-pipeline/nodes-ui-${tier}-${new Date().toISOString().replaceAll(/[:.]/g, '-')}`);
 const binary = resolve(positional[0] || 'apps/open_quartz_video_editor/target/debug/open_quartz_video_editor');
 const ffmpeg = resolve(process.env.OPEN_QUARTZ_FFMPEG_PATH || 'apps/open_quartz_slint/runtime/ffmpeg');
@@ -38,9 +39,9 @@ const state = async () => (await client.properties(client.rootHandle)).accessibl
 const waitState = fragment => client.waitFor(async () => (await state()).includes(fragment), { description: fragment });
 const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-async function launch(path) {
+async function launch(path, extraArgs = []) {
   stdout = ''; stderr = '';
-  child = spawn(binary, path ? ['--project', path] : [], {
+  child = spawn(binary, [...(path ? ['--project', path] : []), ...extraArgs], {
     env: { ...process.env, SLINT_MCP_PORT: String(serverPort), OPEN_QUARTZ_UI_CLOSE_STDIN: '1', OPEN_QUARTZ_EDITOR_RECOVERY_DIR: join(output, 'recovery'), OPEN_QUARTZ_RENDER_QUEUE_DIR: join(output, 'render-queue') },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -334,7 +335,7 @@ async function correctorValue(value) {
   await client.waitFor(async () => {
     try {
       const inputs = await client.byLabel(CORRECTOR_EXPOSURE, { role: 'TextInput', visible: false });
-      return inputs.length === 1 && inputs[0].accessibleValue === Number(value).toFixed(4);
+      return inputs.length === 1 && !!inputs[0].accessibleValue && Number(inputs[0].accessibleValue) === Number(value);
     } catch (error) { if (/destroyed|stale/i.test(error.message)) return false; throw error; }
   }, { description: `committed native Corrector exposure ${value}` });
 }
@@ -726,7 +727,7 @@ async function runVideoCases() {
     await waitColor('mixed-red'); await client.key('\n');
     await client.waitFor(async () => (await client.byLabel('Corrector Red output from red', {
       role: 'TextInput', enabled: true, visible: false,
-    })).some(field => field.accessibleValue === '0.0000'), { description: 'committed RGB mixer coefficient' });
+    })).some(field => field.accessibleValue && Number(field.accessibleValue) === 0), { description: 'committed RGB mixer coefficient' });
     await fileAction('SAVE AS', path, 'Save project'); await waitState('Project saved');
     const graph = JSON.parse(await readFile(path, 'utf8')).data.tracks[0].clips[0].pipeline.graph;
     assert.deepEqual(graph.nodes.find(node => node.id === corrector.id).data.colorCorrector.rgbMixer.red, [0, 0, 0]);
@@ -883,16 +884,16 @@ async function runVideoCases() {
     await edit(CORRECTOR_EXPOSURE, '-2'); await waitColor('dim-cyan');
     await client.activate(await revealInspector('Corrector palette Qualifier', 'Button'));
     await client.click(await revealInspector('Qualifier enabled', 'Checkbox'));
-    await edit('Corrector Hue half-width', '0.1'); await waitColor('cyan');
-    await edit('Corrector Qualifier matte output', '1'); await waitColor('black');
-    await edit('Corrector Hue center', '0.5'); await waitColor('white');
-    await edit('Corrector Qualifier matte output', '0'); await waitColor('dim-cyan');
+    await edit('Corrector Hue half-width', '36'); await waitColor('cyan');
+    await client.activate(await revealInspector('Corrector Output Matte', 'Button')); await waitColor('black');
+    await edit('Corrector Hue center', '180'); await waitColor('white');
+    await client.activate(await revealInspector('Corrector Output Image', 'Button')); await waitColor('dim-cyan');
     const project = join(output, 'qualifier.oqvideo.json');
     await fileAction('SAVE AS', project, 'Save project'); await waitState('Project saved');
     const graph = JSON.parse(await readFile(project, 'utf8')).data.tracks[0].clips[0].pipeline.graph;
     assert.equal(graph.nodes.find(node => node.id === corrector.id).data.colorCorrector.qualifier.hue, 0.5);
     await client.activate(await revealInspector('Reset Qualifier', 'Button'));
-    await edit('Corrector Qualifier matte output', '1'); await waitColor('white');
+    await client.activate(await revealInspector('Corrector Output Matte', 'Button')); await waitColor('white');
     await click('UNDO'); await waitColor('dim-cyan');
     await click('UNDO');
     await client.waitFor(async () => !(await button('SAVE')).accessibleEnabled,
@@ -951,8 +952,76 @@ async function runVideoCases() {
   }, { core: true });
 }
 
+async function parameterControls() {
+  await step('Client presentation override and typed Corrector controls preserve render values', async () => {
+    const display = join(output, 'parameter-presentation.json');
+    await writeFile(display, JSON.stringify({
+      corrector: { temperature: { label: 'Warmth override', description: 'Client white balance' } },
+    }));
+    const args = ['--parameter-presentation', display];
+    await launch(undefined, args);
+    await fileAction('IMPORT', generate('red.mp4', 'red'), 'Import media');
+    await waitState('assets 1');
+    await click('ADD CLIP'); await waitState('clips 1');
+    await click('Nodes workspace'); await selectClip('red.mp4'); await selectNode('video');
+    const corrector = await addEffect('Color Corrector'); await selectNode(corrector.id);
+    const edit = async (label, value) => {
+      const input = await revealInspector(label);
+      await client.click(input); await client.setValue(input, value); await client.key('\n');
+    };
+    await edit('Corrector Warmth override', '25');
+    await client.activate(await revealInspector('Corrector palette Qualifier', 'Button'));
+    await client.click(await revealInspector('Qualifier enabled', 'Checkbox'));
+    await client.activate(await revealInspector('Corrector Output Matte', 'Button'));
+    await waitColor('white');
+    await fileAction('SAVE AS', project, 'Save project');
+    await waitState('Project saved');
+    const saved = JSON.parse(await readFile(project, 'utf8')).data;
+    const config = correctorNode(saved, corrector.id).data.colorCorrector;
+    assert.deepEqual(config.primaries.whiteBalance, [0.25, 0]);
+    assert.equal(config.qualifier.matteOutput, 1);
+    await click('UNDO'); await waitColor('red');
+    await click('REDO'); await waitColor('white');
+    await close();
+    await launch(project, args); await waitState('clips 1');
+    await click('Nodes workspace'); await selectClip('red.mp4'); await waitColor('white');
+    await selectNode(corrector.id);
+    assert.equal(Number((await revealInspector('Corrector Warmth override')).accessibleValue), 25);
+    await close();
+  });
+  const panorama = process.env.VIDEO_EDITOR_X4_PARAMETER_PROJECT;
+  if (panorama) await step('X4 projection controls and monitor drag save typed values', async () => {
+    const source = JSON.parse(await readFile(panorama, 'utf8')).data;
+    const clip = source.tracks.flatMap(track => track.clips)[0];
+    const media = source.assets.find(asset => asset.id === clip.asset_id);
+    const x4 = clip.pipeline.graph.nodes.find(node => node.data.shaderCode?.startsWith('// OpenQuartz X4 calibrated preview'));
+    assert(x4);
+    await launch(panorama); await waitState('clips 1');
+    await click('Nodes workspace'); await selectClip(media.name); await selectNode(x4.id);
+    await client.activate(await revealInspector('Projection Perspective', 'Button'));
+    const fov = await revealInspector('Horizontal field of view');
+    await client.click(fov); await client.setValue(fov, '75'); await client.key('\n');
+    await client.waitFor(async () => (await revealInspector('Horizontal field of view')).accessibleEnabled,
+      { description: 'updated perspective field of view' });
+    const drag = await button('Drag panorama to reframe');
+    await client.drag(drag, { x: drag.absolutePosition.x + drag.size.width / 2 - 30, y: drag.absolutePosition.y + drag.size.height / 2 + 10 });
+    const savedPath = join(output, 'panorama-parameters.oqvideo.json');
+    await fileAction('SAVE AS', savedPath, 'Save project');
+    await waitState('Project saved');
+    const saved = JSON.parse(await readFile(savedPath, 'utf8')).data;
+    const uniforms = graphFor(saved, media.name).nodes.find(node => node.id === x4.id).data.uniforms;
+    assert.equal(uniforms.Perspective, 1);
+    assert.equal(uniforms.Horizon_Lock, false);
+    assert.equal(uniforms.Horizontal_FOV, 75);
+    assert.notEqual(uniforms.Yaw, 0);
+    assert.notEqual(uniforms.Pitch, 0);
+    await close();
+  });
+}
+
 try {
-  if (stillOnly) await stillImageRoundTrip();
+  if (parametersOnly) await parameterControls();
+  else if (stillOnly) await stillImageRoundTrip();
   else await runVideoCases();
   report.passed = true;
 } catch (error) {

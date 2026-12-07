@@ -2,9 +2,10 @@ import { SegmentedControl } from "segmented_control.slint";
 import { ActionIcon, ActionSymbol, ToolButton } from "action_button.slint";
 import { CheckBox } from "std-widgets.slint";
 import { LineEdit } from "compact_widgets.slint";
+import { ParameterControl, ParameterControlModel, ParameterRange } from "parameter_control.slint";
 import { Theme } from "../theme.slint";
 
-export struct CorrectorField { key: string, label: string, stage: string, tool: string, value: float, text: string, minimum: float, maximum: float, wheel-x: float, wheel-y: float }
+export struct CorrectorField { key: string, label: string, stage: string, tool: string, value: float, minimum: float, maximum: float, wheel-x: float, wheel-y: float, control: ParameterControlModel, pair-value: float, position: float, curve-path: string }
 export struct CorrectorStage { key: string, label: string, active: bool }
 
 // Pointer and keyboard share exactly the same transaction intents. RGB entries
@@ -68,12 +69,14 @@ export component CorrectorEditor inherits Rectangle {
     in property <[CorrectorStage]> stages;
     in property <bool> active;
     in property <bool> busy;
+    in property <bool> touch-layout;
     in property <string> error;
     in property <string> domain;
     callback edit(string, string, string, string);
     private property <string> curve-channel: "master";
     private property <string> palette: "primaries";
     private property <string> primary-tool: "basic";
+    private property <string> mix-output: "red";
     private property <string> hdr-tool: "shadows";
     background: Theme.panel;
     vertical-stretch: 0;
@@ -169,47 +172,142 @@ export component CorrectorEditor inherits Rectangle {
                 wrap: word-wrap; font-size: 10px; color: Theme.secondary; }
         }
         if root.palette == "hdr_zones": Text { text: "Scene-linear luminance zones · ranges and softness in stops. Overlapping zones combine in fixed order."; wrap: word-wrap; font-size: 10px; color: Theme.secondary; }
-        VerticalLayout {
-            spacing: 0px;
-            for field in root.fields: Rectangle {
-                height: field.stage == root.palette && field.tool == (root.palette == "primaries" ? root.primary-tool : root.palette == "rgb_mixer" ? "matrix" : root.palette == "curves" ? root.curve-channel : root.palette == "qualifier" ? "qualifier" : root.hdr-tool) ? 46px : 0px;
-                visible: self.height > 0px;
-                if field.stage == root.palette && field.tool == (root.palette == "primaries" ? root.primary-tool : root.palette == "rgb_mixer" ? "matrix" : root.palette == "curves" ? root.curve-channel : root.palette == "qualifier" ? "qualifier" : root.hdr-tool): VerticalLayout {
-                    spacing: 2px;
-                Text { text: field.label; color: Theme.secondary; font-size: 10px; overflow: elide; }
-                HorizontalLayout {
-                    value-focus := FocusScope {
-                        horizontal-stretch: 1; height: 22px;
-                        key-pressed(event) => { if event.text == Key.Escape { root.edit(root.target, "cancel", "", ""); return accept; } return reject; }
-                        LineEdit { width: parent.width; text <=> field.text; accessible-label: "Corrector " + field.label; enabled: !root.busy;
-                            edited => { root.edit(root.target, "preview", field.key, self.text); }
-                            accepted => { root.edit(root.target, "commit", field.key, self.text); } }
-                    }
-                    Rectangle {
-                        width: 64px; height: 22px; background: Theme.card; border-radius: 3px;
-                        ActionIcon {
-                            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                            width: 14px; height: 14px;
-                            symbol: ActionSymbol.slip; stroke: Theme.secondary;
-                        }
-                        drag := TouchArea {
-                            private property <float> baseline;
-                            private property <length> start;
-                            accessible-role: button; accessible-label: "Drag Corrector " + field.label;
-                            pointer-event(event) => {
-                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                                    self.baseline = field.value; self.start = self.mouse-x; root.edit(root.target, "begin", "", "");
-                                } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left { root.edit(root.target, "commit", "", ""); }
-                                else if event.kind == PointerEventKind.cancel { root.edit(root.target, "cancel", "", ""); }
+        if root.palette == "rgb_mixer" && root.touch-layout: SegmentedControl {
+            options: [
+                { key: "red", label: "Red", accessible-name: "Red output", symbol: ActionSymbol.channel },
+                { key: "green", label: "Green", accessible-name: "Green output", symbol: ActionSymbol.channel-green },
+                { key: "blue", label: "Blue", accessible-name: "Blue output", symbol: ActionSymbol.channel-blue },
+            ];
+            selected-key: root.mix-output;
+            selected(key) => { root.mix-output = key; }
+        }
+        if root.palette == "rgb_mixer": VerticalLayout {
+            for output in ["red", "green", "blue"]: VerticalLayout {
+                if !root.touch-layout || root.mix-output == output: VerticalLayout {
+                    Text { text: output + " output"; color: Theme.foreground; font-size: 11px; }
+                    HorizontalLayout {
+                        for field in root.fields: VerticalLayout {
+                            property <bool> is-cell: field.key == "mix_" + output + "_red" || field.key == "mix_" + output + "_green" || field.key == "mix_" + output + "_blue";
+                            horizontal-stretch: self.is-cell ? 1 : 0;
+                            padding-left: self.is-cell ? 3px : 0px;
+                            padding-right: self.is-cell ? 3px : 0px;
+                            if self.is-cell: ParameterControl {
+                                model: field.control;
+                                editable: !root.busy;
+                                touch-layout: root.touch-layout;
+                                accessible-prefix: "Corrector ";
+                                edit(action,value) => { root.edit(root.target, action == "text" ? "preview" : action, field.key, value); }
                             }
-                            moved => { if self.pressed { root.edit(root.target, "preview", field.key, clamp(self.baseline + (self.mouse-x - self.start) / 1px * (field.maximum - field.minimum) / 400, field.minimum, field.maximum) + ""); } }
                         }
                     }
                 }
             }
         }
+        if root.palette == "curves": Rectangle {
+            height: 126px; background: Theme.card; border-radius: 4px;
+            Rectangle { y: parent.height / 2; width: parent.width; height: 1px; background: Theme.secondary; }
+            for field in root.fields: Rectangle {
+                if field.stage == "curves" && field.tool == root.curve-channel && field.curve-path != "": Path {
+                    width: parent.width; height: parent.height;
+                    viewbox-width: 200; viewbox-height: 100;
+                    stroke: Theme.accent-text; stroke-width: 1.5px;
+                    commands: field.curve-path;
+                }
+            }
+            for field in root.fields: Rectangle {
+                if field.stage == "curves" && field.tool == root.curve-channel: Rectangle {
+                    x: parent.width * (0.04 + 0.92 * field.position) - self.width / 2;
+                    width: 24px; height: parent.height;
+                    Rectangle {
+                        width: 9px; height: 9px; border-radius: 5px; background: Theme.foreground;
+                        x: (parent.width - self.width) / 2;
+                        y: parent.height * (0.5 - field.value * 0.108) - self.height / 2;
+                    }
+                    TouchArea {
+                        enabled: !root.busy;
+                        accessible-role: slider; accessible-label: "Curve " + field.label;
+                        function sample() -> string {
+                            return clamp((0.5 - self.mouse-y / max(1px, self.height)) / 0.108, field.minimum, field.maximum) + "";
+                        }
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left { root.edit(root.target, "begin", "", ""); }
+                            else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left { root.edit(root.target, "commit", field.key, self.sample()); }
+                            else if event.kind == PointerEventKind.cancel { root.edit(root.target, "cancel", "", ""); }
+                        }
+                        moved => { if self.pressed { root.edit(root.target, "preview", field.key, self.sample()); } }
+                    }
+                }
+            }
         }
-        ToolButton { label: "Apply Color Corrector"; visible-label: "Apply grade"; symbol: ActionSymbol.check; show-label: true; active: !root.busy; clicked => { root.edit(root.target, "commit", "", ""); } }
+        VerticalLayout {
+        for field in root.fields: VerticalLayout {
+            if root.palette == "qualifier" && field.key == "qualifier_hue": HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 86px; height: 86px; border-radius: 43px;
+                    background: @conic-gradient(#db6262 0deg, #dfc551 60deg, #68bc73 120deg, #59bcc1 180deg, #6676db 240deg, #c464c3 300deg, #db6262 360deg);
+                    Rectangle {
+                        width: parent.width; height: parent.height; border-radius: 43px;
+                        property <angle> start: (field.value - field.pair-value) * 360deg;
+                        property <angle> extent: field.pair-value * 720deg;
+                        visible: field.pair-value < 0.5;
+                        background: @conic-gradient(from self.start, #0000 0deg, #0000 self.extent, #000a self.extent, #000a 360deg);
+                    }
+                    Rectangle {
+                        x: 12px; y: 12px; width: 62px; height: 62px; border-radius: 31px; background: Theme.panel;
+                    }
+                    Rectangle {
+                        x: 40px + 36px * sin(field.value * 360deg); y: 40px - 36px * cos(field.value * 360deg);
+                        width: 6px; height: 6px; border-radius: 3px; background: Theme.foreground;
+                    }
+                    TouchArea {
+                        enabled: !root.busy;
+                        accessible-role: slider; accessible-label: "Qualifier hue ring";
+                        function angle() -> string {
+                            return Math.mod(atan2((self.mouse-x - 43px) / 1px, (43px - self.mouse-y) / 1px) / 1deg + 360, 360) + "";
+                        }
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                root.edit(root.target, "begin", "", "");
+                                root.edit(root.target, "preview", field.key, self.angle());
+                            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                                root.edit(root.target, "commit", field.key, self.angle());
+                            } else if event.kind == PointerEventKind.cancel { root.edit(root.target, "cancel", "", ""); }
+                        }
+                        moved => { if self.pressed { root.edit(root.target, "preview", field.key, self.angle()); } }
+                    }
+                }
+            }
+            if root.palette == "qualifier" && (field.key == "qualifier_saturation_min" || field.key == "qualifier_lightness_min"): ParameterRange {
+                label: field.key == "qualifier_saturation_min" ? "Saturation range" : "Lightness range";
+                track: field.key == "qualifier_saturation_min" ? "saturation" : "lightness";
+                lower: field.value; upper: field.pair-value; minimum: 0; maximum: 1;
+                editable: !root.busy;
+                edit(action,lower,upper) => {
+                    root.edit(root.target, action, field.key == "qualifier_saturation_min" ? "qualifier-saturation" : "qualifier-lightness", lower + "," + upper);
+                }
+            }
+            if root.palette == "hdr_zones" && root.hdr-tool == "ranges" && field.key == "shadow_pivot": ParameterRange {
+                label: "Shadow and highlight centers (EV)"; track: "lightness";
+                lower: field.value; upper: field.pair-value; minimum: -12; maximum: 12; gap: 0.05;
+                editable: !root.busy;
+                edit(action,lower,upper) => { root.edit(root.target, action, "zone-centers", lower + "," + upper); }
+            }
+            if field.stage == root.palette
+                && field.tool == (root.palette == "primaries" ? root.primary-tool : root.palette == "curves" ? root.curve-channel : root.palette == "qualifier" ? "qualifier" : root.hdr-tool)
+                && root.palette != "rgb_mixer"
+                && field.key != "qualifier_saturation_min" && field.key != "qualifier_saturation_max"
+                && field.key != "qualifier_lightness_min" && field.key != "qualifier_lightness_max"
+                && field.key != "shadow_pivot" && field.key != "highlight_pivot": ParameterControl {
+                model: field.control;
+                editable: !root.busy;
+                touch-layout: root.touch-layout;
+                accessible-prefix: "Corrector ";
+                edit(action,value) => { root.edit(root.target, action == "text" ? "preview" : action, field.key, value); }
+            }
+        }
+        }
+        if !root.touch-layout: ToolButton { label: "Apply Color Corrector"; visible-label: "Apply grade"; symbol: ActionSymbol.check; show-label: true; active: !root.busy; clicked => { root.edit(root.target, "commit", "", ""); } }
         if root.error != "": Text { text: root.error; color: #d44747; wrap: word-wrap; font-size: 11px; }
         ToolButton { label: "Cancel Corrector gesture"; visible-label: "Cancel gesture"; symbol: ActionSymbol.close; show-label: true; active: !root.busy; clicked => { root.edit(root.target, "cancel", "", ""); } }
     }

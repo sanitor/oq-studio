@@ -1405,7 +1405,8 @@ async function openCorrector(name, total = 1) {
 
 const exposureLabel = 'Corrector Exposure (stops)';
 const exposureInput = () => revealNodeProperty(exposureLabel);
-const nodeProperty = (label, role = 'Button') => revealNodeProperty(label, role);
+const nodeProperty = (label, role = 'Button') => label === 'Apply Color Corrector'
+  ? control(label, role) : revealNodeProperty(label, role);
 
 async function editNodeProperty(label, value) {
   await waitForPipeline();
@@ -5576,7 +5577,7 @@ const cases = [
       await activate(() => nodeProperty('Apply Color Corrector'));
       await waitForPipeline();
     };
-    await setField('Corrector Hue half-width', 0.1);
+    await setField('Corrector Hue half-width', 36);
     await click('Close inspector');
     const draft = await saveProject('native-hue-qualifier-width');
     assert.equal(qualifier(draft.data).width, 0.1);
@@ -5594,23 +5595,29 @@ const cases = [
       await committed(label, value);
       await click('Close inspector');
     };
-    await change('Corrector Qualifier matte output', 1);
+    const setOutput = async choice => {
+      await click('Parameters');
+      await activate(() => nodeProperty(`Corrector Output ${choice}`, 'Button'));
+      await waitForPipeline();
+      await click('Close inspector');
+    };
+    await setOutput('Matte');
     await expectRgbWhere((r, g, b) => Math.max(r, g, b) < 12, 'nonqualifying hue produces an empty matte');
-    await change('Corrector Hue center', 0.5);
+    await change('Corrector Hue center', 180);
     await expectRgbWhere((r, g, b) => Math.min(r, g, b) > 240, 'matching cyan hue produces an opaque matte');
-    await change('Corrector Qualifier matte output', 0);
+    await setOutput('Image');
     await dimCyan();
     const { path, data } = await saveProject('native-hue-qualifier');
     assert.equal(clipsOf(data)[0].pipeline.graph.nodes.find(node => node.id === id).data.colorCorrector.qualifier.hue, 0.5);
     await click('Parameters');
     await client.activate(await nodeProperty('Reset Qualifier'));
-    await committed('Corrector Hue half-width', 0.5);
+    await committed('Corrector Hue half-width', 180);
     await click('Close inspector');
     const readQualifier = project => clipsOf(project)[0].pipeline.graph.nodes.find(node => node.id === id).data.colorCorrector.qualifier;
     const reset = readQualifier((await saveProject('native-qualifier-reset')).data);
     assert.equal(reset.width, 0.5);
     assert.equal(reset.hue, 0);
-    await change('Corrector Qualifier matte output', 1);
+    await setOutput('Matte');
     await expectRgbWhere((r, g, b) => Math.min(r, g, b) > 240, 'reset qualifier includes all hues');
     const white = readQualifier((await saveProject('native-qualifier-white-matte')).data);
     assert.equal(white.matteOutput, 1);

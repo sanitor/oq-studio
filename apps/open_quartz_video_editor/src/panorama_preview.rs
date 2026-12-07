@@ -97,10 +97,11 @@ pub(crate) fn prepare(source: &Path) -> Result<PathBuf, Box<dyn std::error::Erro
     node.data
         .uniforms
         .insert("Horizontal_FOV".into(), serde_json::json!(90.0));
-    for name in ["Stabilization", "Horizon_Lock"] {
-        node.data
-            .uniforms
-            .insert(name.into(), serde_json::json!(0.0));
+    node.data.uniforms.insert("Stabilization".into(), serde_json::json!(0.0));
+    node.data.uniforms.insert("Horizon_Lock".into(), serde_json::json!(false));
+    node.data.uniforms.insert("Perspective".into(), serde_json::json!(0));
+    for name in ["Yaw", "Pitch"] {
+        node.data.uniforms.insert(name.into(), serde_json::json!(0.0));
     }
     match crate::panorama_motion::read_poses(
         &mut std::fs::File::open(&original)?,

@@ -8,7 +8,42 @@ import { CorrectorField, CorrectorStage } from "../../open_quartz_slint/ui/compo
 import { Theme } from "../../open_quartz_slint/ui/theme.slint";
 import { MobileButton, MobileToolbarButton, MobileSheet, MobileCommands, MobileCommand, MobileToolGrid, MobileTool } from "mobile_controls.slint";
 import { CodeEditorBridge } from "code_editor.slint";
-export { CodeEditorBridge, GraphNode, GraphEdge, GraphPort, InspectorPort, InspectorUniform, InspectorFormField, InspectorFormGroup, CorrectorField, CorrectorStage }
+import { ParameterControlModel } from "../../open_quartz_slint/ui/components/parameter_control.slint";
+export { ParameterControlModel, CodeEditorBridge, GraphNode, GraphEdge, GraphPort, InspectorPort, InspectorUniform, InspectorFormField, InspectorFormGroup, CorrectorField, CorrectorStage }
+
+component PanoramaOrbit inherits TouchArea {
+    in property <string> target;
+    in property <float> yaw;
+    in property <float> pitch;
+    private property <string> active-target;
+    private property <length> start-x;
+    private property <length> start-y;
+    private property <float> start-yaw;
+    private property <float> start-pitch;
+    callback edit(string, string, string, string);
+    accessible-role: button;
+    accessible-label: "Drag panorama to reframe";
+    mouse-cursor: grab;
+    function send(action: string) {
+        let scale = 180 / max(1, self.width / 1px);
+        let y = start-yaw - (self.mouse-x - start-x) / 1px * scale;
+        let p = clamp(start-pitch + (self.mouse-y - start-y) / 1px * scale, -90, 90);
+        root.edit(active-target, action, "panorama-view", y + "," + p);
+    }
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+            active-target = root.target;
+            start-x = self.mouse-x; start-y = self.mouse-y;
+            start-yaw = root.yaw; start-pitch = root.pitch;
+            root.edit(active-target, "begin", "panorama-view", "");
+        } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+            if abs(self.mouse-x - start-x) > 1px || abs(self.mouse-y - start-y) > 1px { self.send("commit"); }
+            else { root.edit(active-target, "cancel", "panorama-view", ""); }
+        } else if event.kind == PointerEventKind.cancel { root.edit(active-target, "cancel", "panorama-view", ""); }
+    }
+    moved => { if self.pressed { self.send("preview"); } }
+}
+
 
 export struct PipelineEffect { label: string, index: int, thumbnail: image }
 export struct PipelineGroup { label: string, effects: [PipelineEffect] }
@@ -754,6 +789,10 @@ export component EditorWindow inherits Window {
     in property <bool> pipeline_uniforms_valid: true;
     in property <[InspectorPort]> pipeline_ports;
     in property <[InspectorUniform]> pipeline_uniforms;
+    in property <bool> pipeline_parameter_panel;
+    in property <string> pipeline_panorama_target;
+    in property <float> pipeline_panorama_yaw;
+    in property <float> pipeline_panorama_pitch;
     in property <[InspectorFormGroup]> pipeline_forms;
     in-out property <string> pipeline_node_label;
     in-out property <string> pipeline_shader_code;
@@ -783,6 +822,7 @@ export component EditorWindow inherits Window {
     callback pipeline_shader_draft_changed(string);
     callback pipeline_output_size_draft_changed(int, int, bool);
     callback pipeline_uniform_draft_changed(string, string);
+    callback pipeline_parameter_event(string, string, string, string);
     callback pipeline_form_draft_changed(string, string);
     callback pipeline_apply_form(string);
     callback pipeline_corrector_event(string, string, string, string);
@@ -1396,6 +1436,15 @@ export component EditorWindow inherits Window {
                             }
                             // Capture on the stationary viewport. The grips themselves
                             // move while the same pointer capture is active.
+                            if root.nodes_open && root.has_monitor_image && !root.reference_viewing && root.pipeline_panorama_target != "": PanoramaOrbit {
+                                x: monitor_surface.origin_x; y: monitor_surface.origin_y;
+                                width: root.project_data_width * monitor_surface.fit * 1px;
+                                height: root.project_data_height * monitor_surface.fit * 1px;
+                                enabled: !root.pipeline_busy;
+                                target: root.pipeline_panorama_target;
+                                yaw: root.pipeline_panorama_yaw; pitch: root.pipeline_panorama_pitch;
+                                edit(t,a,k,v) => { root.pipeline_parameter_event(t,a,k,v); }
+                            }
                             if !root.nodes_open && root.has_monitor_image: TouchArea {
                                 property <bool> armed: false;
                                 property <string> handle: "move";
@@ -2254,6 +2303,17 @@ export component EditorWindow inherits Window {
                         }
                         if root.nodes_open: VerticalLayout {
                             spacing: 0px;
+                            if root.mobile_ui && root.has_monitor_image && root.pipeline_has_selection: Rectangle {
+                                height: min(self.width * root.project_data_height / max(1, root.project_data_width), root.height * 0.29);
+                                background: #0a0b0c;
+                                Image { width: parent.width; height: parent.height; image-fit: contain; source: root.monitor_image; }
+                                if root.pipeline_panorama_target != "": PanoramaOrbit {
+                                    width: parent.width; height: parent.height; enabled: !root.pipeline_busy;
+                                    target: root.pipeline_panorama_target;
+                                    yaw: root.pipeline_panorama_yaw; pitch: root.pipeline_panorama_pitch;
+                                    edit(t,a,k,v) => { root.pipeline_parameter_event(t,a,k,v); }
+                                }
+                            }
                             if !root.mobile_ui: HorizontalLayout { height: 44px; padding-left: 14px; Text { text: "Node inspector"; color: root.text; font-size: 12px; font-weight: 600; vertical-alignment: center; } }
                             Inspector {
                                 horizontal-stretch: 1; vertical-stretch: 1;
@@ -2273,6 +2333,9 @@ export component EditorWindow inherits Window {
                                 label-draft-changed(value) => { root.pipeline_label_draft_changed(value); }
                                 shader-draft-changed(value) => { root.pipeline_shader_draft_changed(value); }
                                 output-size-draft-changed(w, h, auto) => { root.pipeline_output_size_draft_changed(w, h, auto); }
+                                touch-layout: root.mobile_ui;
+                                parameter-panel: root.pipeline_parameter_panel;
+                                parameter-event(target, action, key, value) => { root.pipeline_parameter_event(target, action, key, value); }
                                 uniform-draft-changed(name, value) => { root.pipeline_uniform_draft_changed(name, value); }
                                 form-draft-changed(key, value) => { root.pipeline_form_draft_changed(key, value); }
                                 apply-form(key) => { root.pipeline_apply_form(key); }

@@ -445,3 +445,43 @@ Corrector在共享Graph内是具有typed配置的原生节点；内部stage顺�
 [bt2408]: https://www.itu.int/dms_pub/itu-r/opb/rep/R-REP-BT.2408-9-2026-PDF-E.pdf
 [sony-gamut]: https://helpguide.sony.net/di/pp/v1/en/contents/TP1000756714.html
 [sony-gamma]: https://helpguide.sony.net/di/pp/v1/en/contents/TP0000909109.html
+
+## 节点参数与界面描述
+
+节点定义稳定的参数 ID、业务类型、合法值域、单位和渲染绑定。宿主选择控件、分组、滑杆色轨及常用拖动范围。共享 Slint 控件服务桌面和移动端，宿主仍可为复合参数提供专用布局。工程保存参数值与关键帧，渲染独立于控件描述。
+
+### 客户覆盖
+
+控件按 **节点默认 → 节点外观描述 → 客户外观描述** 生效。节点可在 `NodeData.extra.parameterPresentation` 按参数 ID 写外观描述。Studio 可通过 `--parameter-presentation FILE.json` 载入客户定义。将组件纳入 OpenQuartz 时保留宿主覆盖入口。可覆盖标签、帮助文字、枚举选项的显示名、分组、兼容控件、色轨、步长和合法范围内的拖动区间。类型、枚举编码、合法值域和渲染绑定由节点定义。
+
+```json
+{
+  "panorama": {
+    "Perspective": { "label": "Output projection", "widget": "dropdown", "optionLabels": { "0": "Equirectangular" } }
+  },
+  "corrector": {
+    "temperature": { "label": "Warmth", "track": "temperature", "dragMin": -0.5, "dragMax": 0.5 }
+  }
+}
+```
+
+自定义 Shader 的端口类型由 WGSL 提供。节点作者可在 `NodeData.extra.parameterDefinitions` 为浮点端口声明 `bounds`，为整数端口声明 `options`，例如 `[[0, "Normal"], [1, "Screen"]]`。枚举保存数值编码，列表顺序与翻译可独立调整。普通 Uniform 保留类型化文本编辑，布尔给出开关。底层 SDK 仍经现有浮点数组上传 Uniform，所以枚举仅接受能精确表达的整数编码。全精度整型传输属于 SDK 跨宿主改动。
+
+### 全景
+
+| 参数 | 类型与呈现 |
+|---|---|
+| 投影方式 | 整数枚举，360° 全景和透视用分段，客户可改为下拉 |
+| 水平视场角 | 透视时显示 10°–160° 滑杆和输入框，切换投影保留设置 |
+| 水平转向、俯仰 | 在监视器拖拽取景，度数输入框用于精调 |
+| 防抖强度 | 0–100% 连续滑杆 |
+| 地平线锁定 | 独立布尔开关，缺失姿态数据时禁用稳定参数 |
+| 标定、接缝权重与姿态 | 渲染侧数据，姿态 Uniform 隐藏于常规面板 |
+
+新全景 Shader 用整数缓冲区承载投影与锁平，工程分别保存整数和布尔。旧工程保留原 Shader、阈值和动画语义，新控件可编辑旧浮点绑定。浮点参数继续沿用片段关键帧时钟。新离散参数动画使用 Hold，并保留旧工程浮点轨跨阈值的时刻。
+
+### Corrector
+
+白平衡采用蓝至黄、绿至洋红两个色轨，中点为零。显示相对校正，原有线性算子参数保持不变。曝光带零点和 EV 输入，饱和度用灰至彩的刻度，其他连续参数按含义配置数值框或滑杆。RGB 色轮、混合矩阵和固定锚点曲线组合多个字段。Qualifier 的饱和度和明度用双端范围，色相中心和半宽保留环绕语义。图像与遮罩是两种离散输出，面板用分段切换，现有算子序列化沿用兼容字段。桌面显示矩阵各行，手机可逐输出通道编辑。
+
+拖动产生临时预览，松手生成一次工程事务。触屏 Inspector 保留一块实时监视器，文本草稿的应用和丢弃固定在滚动区上方。取消、换选区和项目版本变更会让临时值失效。连线参数显示来源状态，上游继续驱动渲染。 [Adobe Premiere 基础调色](https://helpx.adobe.com/ca/premiere/desktop/correct-color/color-correction-fundamentals/basic-color-correction-options.html) · [Adobe Lightroom 白平衡色轨](https://helpx.adobe.com/si/lightroom-cc/how-to/adjust-image-lighting-color-lightroom-cc.html)

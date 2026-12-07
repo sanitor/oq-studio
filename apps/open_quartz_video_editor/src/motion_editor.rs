@@ -37,11 +37,15 @@ impl Controller {
             } else {
                 value.trim().parse::<f32>().map_err(|_| "Enter a finite effect value")?
             };
+            let discrete = clip.effect_is_discrete(&node, &parameter);
+            if discrete && value != 0.0 && value != 1.0 {
+                return Err("Choose 0 or 1 for this parameter".into());
+            }
             if let Some(index) = existing {
                 let MotionPoint::Effect(key) = &mut keys[index] else { unreachable!(); };
                 key.value = value;
             } else {
-                keys.push(MotionPoint::Effect(crate::animation_key::Keyframe { time, value, curve: Curve::Linear }));
+                keys.push(MotionPoint::Effect(crate::animation_key::Keyframe { time, value, curve: if discrete { Curve::Hold } else { Curve::Linear } }));
             }
             Ok(())
         });
@@ -54,6 +58,9 @@ impl Controller {
             || self.motion.revision != self.document.revision || self.motion.selection.len() != 1
         {
             return None;
+        }
+        if let MotionChannel::Effect { node, parameter } = &self.motion.channel {
+            if clip.effect_is_discrete(node, parameter) { return None; }
         }
         let index = *self.motion.selection.first()?;
         let keys = clip.motion_keys(&self.motion.channel);

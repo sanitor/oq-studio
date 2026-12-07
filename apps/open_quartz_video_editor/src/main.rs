@@ -60,6 +60,9 @@ mod inspector_forms;
 mod shader_catalog;
 #[path = "../../open_quartz_slint/src/uniform_literals.rs"]
 mod uniform_literals;
+#[path = "../../open_quartz_slint/src/parameter_presentation.rs"]
+mod parameter_presentation;
+mod node_parameters;
 #[path = "../../open_quartz_slint/src/corrector_editor.rs"]
 mod corrector_editor;
 
@@ -84,11 +87,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             return Err(format!("INSV preview is unavailable for {:?}", source).into());
+        } else if arg == "--parameter-presentation" {
+            let path = args.next().ok_or("--parameter-presentation requires a JSON file path")?;
+            parameter_presentation::load_client_overrides(std::path::Path::new(&path))?;
         } else if arg == "--mobile-ui" {
             mobile_ui = true;
         } else if arg == "--help" {
             println!(
-                "OpenQuartz Studio\nUsage: open_quartz_video_editor [--project FILE.oqvideo.json] [--mobile-ui]"
+                "OpenQuartz Studio\nUsage: open_quartz_video_editor [--project FILE.oqvideo.json] [--mobile-ui] [--parameter-presentation FILE.json]"
             );
             return Ok(());
         } else {

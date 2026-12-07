@@ -16,6 +16,7 @@ pub(super) enum PipelineCommand {
     Edge(String), Add(i32), Action(String), Label(String), Shader(String),
     Size(i32, i32, bool), Uniform(String, String), Form(String, String), ApplyForm(String),
     Corrector(String, String, String, String),
+    Parameter(String, String, String, String),
     CompareSplit(f32),
 }
 
@@ -80,6 +81,7 @@ pub(super) struct PipelineEditor {
     effects: Vec<&'static crate::shader_catalog::ShaderPreset>,
     revision: Option<u64>,
     corrector: Option<CorrectorState>,
+    parameter_preview: Option<(String, String, u64, ClipPipeline)>,
 }
 impl PipelineEditor {
     pub(super) fn reset(&mut self) {
@@ -141,6 +143,7 @@ impl Controller {
         bind!(on_pipeline_uniform_draft_changed, |name,value| PipelineCommand::Uniform(name.to_string(),value.to_string()));
         bind!(on_pipeline_form_draft_changed, |key,value| PipelineCommand::Form(key.to_string(),value.to_string()));
         bind!(on_pipeline_apply_form, |key| PipelineCommand::ApplyForm(key.to_string()));
+        bind!(on_pipeline_parameter_event, |target,action,key,value| PipelineCommand::Parameter(target.to_string(),action.to_string(),key.to_string(),value.to_string()));
         bind!(on_pipeline_corrector_event, |target,action,key,value| PipelineCommand::Corrector(target.to_string(),action.to_string(),key.to_string(),value.to_string()));
         let mut this=this.borrow_mut();
         this.pipeline_editor.effects=crate::shader_catalog::presets().iter().filter(|preset|matches!(preset.category,"COLOR"|"FILTER"|"DISTORTION"|"BLEND")).collect::<Vec<_>>();
@@ -320,6 +323,7 @@ impl Controller {
             PipelineCommand::Uniform(name,value)=>{if let Some(d)=self.pipeline_draft(){d.uniforms.insert(name,value);}self.publish_pipeline_inspector();}
             PipelineCommand::Form(key,value)=>{if let Some(d)=self.pipeline_draft(){d.forms.change(&key,&value);}self.publish_pipeline_inspector();}
             PipelineCommand::ApplyForm(key)=>self.apply_pipeline_inspector(&format!("form:{key}")),
+            PipelineCommand::Parameter(target,action,key,value)=>self.pipeline_parameter_event(&target,&action,&key,&value),
             PipelineCommand::Corrector(target,action,key,value)=>self.pipeline_corrector_event(&target,&action,&key,&value),
             PipelineCommand::CompareSplit(split) => {
                 if split.is_finite() && self.pipeline_editor.comparison.is_some() {
@@ -431,6 +435,78 @@ impl Controller {
         self.request_preview();
     }
 
+    fn pipeline_parameter_event(&mut self, target: &str, action: &str, key: &str, value: &str) {
+        let Some(node) = self.selected_pipeline_node() else { return; };
+        let Some(clip_id) = self.pipeline_editor.clip.clone() else { return; };
+        let revision = self.document.revision;
+        if target != format!("{clip_id}/{}/{revision}", node.id)
+            || self.pipeline_editor.candidate.is_some() || self.pipeline_editor.selected.len() != 1
+        {
+            return;
+        }
+        if action == "begin" {
+            return;
+        }
+        if action == "cancel" {
+            self.pipeline_editor.parameter_preview = None;
+            self.pipeline_editor.error.clear();
+            self.requested = None;
+            self.request_preview();
+            self.publish_pipeline_inspector();
+            return;
+        }
+        let Some(clip) = self.document.clip(&clip_id) else { return; };
+        let mut data = node.data.clone();
+        let change = |name: &str, text: &str| -> Result<serde_json::Value, String> {
+            let port = node.data.inputs.iter().find(|port| port.label == name)
+                .ok_or("Unknown parameter")?;
+            if clip.pipeline.graph().edges.iter().any(|edge| edge.target == node.id && edge.target_handle == port.id) {
+                return Err("Parameter is connected".into());
+            }
+            if ClipPipeline::is_panorama_preview(&node)
+                && (crate::panorama_motion::INTERNAL.contains(&name)
+                    || (matches!(name, "Stabilization" | "Horizon_Lock") && !node.data.extra.contains_key(crate::panorama_motion::POSE_KEY)))
+            {
+                return Err("Parameter is supplied by the source".into());
+            }
+            crate::node_parameters::edit_value(&node, port, text)
+        };
+        let result = if key == "panorama-view" && ClipPipeline::is_panorama_preview(&node) {
+            value.split_once(',').ok_or_else(|| "Enter yaw and pitch".to_owned())
+                .and_then(|(yaw, pitch)| Ok(vec![("Yaw", change("Yaw", yaw)?), ("Pitch", change("Pitch", pitch)?)]))
+        } else {
+            change(key, value).map(|value| vec![(key, value)])
+        };
+        match result {
+            Ok(values) => data.uniforms.extend(values.into_iter().map(|(key, value)| (key.to_owned(), value))),
+            Err(_) if action == "text" => return,
+            Err(error) => { self.pipeline_error(error); return; }
+        }
+        if action == "commit" && data == node.data {
+            self.pipeline_editor.parameter_preview = None;
+            self.requested = None;
+            self.request_preview();
+            self.publish_pipeline_inspector();
+            return;
+        }
+        let mut pipeline = clip.pipeline.clone();
+        if let Err(error) = pipeline.apply_command(GraphCommand::UpdateNodeData { node_id: NodeId::new(&node.id), data }) {
+            self.pipeline_error(error);
+            return;
+        }
+        self.pause();
+        if action == "commit" {
+            self.pipeline_editor.parameter_preview = None;
+            self.prepare_pipeline(pipeline, self.pipeline_editor.selected.clone());
+        } else {
+            self.pipeline_editor.parameter_preview = Some((clip_id, node.id, revision, pipeline));
+            self.pipeline_editor.error.clear();
+            self.requested = None;
+            self.request_preview();
+            self.publish_pipeline_inspector();
+        }
+    }
+
     fn apply_pipeline_inspector(&mut self,action:&str){
         let Some(node)=self.selected_pipeline_node()else{return;};
         if ClipPipeline::is_protected(&node.id){self.pipeline_error("Clip source and output are managed by the timeline".into());return;}
@@ -446,7 +522,7 @@ impl Controller {
                 "apply-shader"=>{}
                 "apply-uniforms"=>{
                     for port in &node.data.inputs {
-                        if let Some(literal)=draft.uniforms.get(&port.label){updated.data.uniforms.insert(port.label.clone(),parse_uniform_literal(port.data_type,literal)?);}
+                        if let Some(literal)=draft.uniforms.get(&port.label){updated.data.uniforms.insert(port.label.clone(),crate::node_parameters::edit_value(&node, port, literal)?);}
                     }
                 }
                 "apply-output-size"=>{if draft.width<=0||draft.height<=0{return Err("Output dimensions must be positive".into());}updated.data.width=Some(draft.width as u32);updated.data.height=Some(draft.height as u32);updated.data.auto_size=Some(draft.auto_size);}
@@ -579,23 +655,72 @@ impl Controller {
         let graph=self.pipeline_editor.clip.as_deref().and_then(|id|self.document.clip(id)).map(|c|c.pipeline.graph().clone()).unwrap_or_default();
         self.publish_pipeline_corrector(node.as_ref());
         let Some(node)=node else {
+            window.set_pipeline_panorama_target("".into());
             window.set_pipeline_inspector_dirty(false);return;
         };
         let error=self.pipeline_editor.error.clone();
         let corrector_dirty=self.pipeline_editor.corrector.as_ref().is_some_and(|state|state.draft.dirty());
+        let revision_for_parameters = self.document.revision;
+        let clip_id_for_parameters = self.pipeline_editor.clip.clone();
+        let preview_node_for_parameters = self.pipeline_editor.parameter_preview.as_ref()
+            .filter(|(clip_id, id, revision, _)| Some(clip_id) == clip_id_for_parameters.as_ref()
+                && id == &node.id && *revision == revision_for_parameters)
+            .and_then(|(_, _, _, pipeline)| pipeline.graph().nodes.iter().find(|item| item.id == node.id).cloned());
         let Some(draft)=self.pipeline_draft()else{return;};
         if window.get_pipeline_node_label()!=draft.label.as_str(){window.set_pipeline_node_label(draft.label.clone().into());}
         if can_edit_shader && window.get_pipeline_shader_code()!=draft.code.as_str(){window.set_pipeline_shader_code(draft.code.clone().into());}
         window.set_pipeline_auto_size(draft.auto_size);window.set_pipeline_output_width(draft.width);window.set_pipeline_output_height(draft.height);
         window.set_pipeline_label_dirty(draft.label!=node.data.label);window.set_pipeline_shader_dirty(draft.code!=node.data.shader_code);
         window.set_pipeline_output_size_dirty(draft.width!=node.data.width.unwrap_or(512) as i32||draft.height!=node.data.height.unwrap_or(512) as i32||draft.auto_size!=node.data.auto_size.unwrap_or(true));
-        let uniforms=node.data.inputs.iter().filter(|p|uniform_shape(p.data_type).is_some()
-            && (!ClipPipeline::is_panorama_preview(&node) || !crate::panorama_motion::INTERNAL.contains(&p.label.as_str()))).map(|port|{
+        let clip_id = clip_id_for_parameters.unwrap_or_default();
+        let panorama = ClipPipeline::is_panorama_preview(&node);
+        let current = preview_node_for_parameters.as_ref().unwrap_or(&node);
+        let target = format!("{clip_id}/{}/{}", node.id, revision_for_parameters);
+        let can_orbit = panorama && ["Yaw", "Pitch"].iter().all(|key| {
+            node.data.inputs.iter().find(|port| port.label == *key).is_some_and(|port| {
+                !graph.edges.iter().any(|edge| edge.target == node.id && edge.target_handle == port.id)
+            })
+        });
+        window.set_pipeline_panorama_target(if can_orbit { target.clone().into() } else { "".into() });
+        let angle = |key: &str| node.data.inputs.iter().find(|port| port.label == key)
+            .map_or(0.0, |port| crate::node_parameters::logical_number(&node, port));
+        window.set_pipeline_panorama_yaw(angle("Yaw"));
+        window.set_pipeline_panorama_pitch(angle("Pitch"));
+        let perspective = node.data.inputs.iter().find(|port| port.label == "Perspective")
+            .is_some_and(|port| crate::node_parameters::logical_number(current, port) >= 0.5);
+        let mut uniforms = Vec::new();
+        let mut last_group = String::new();
+        for port in &node.data.inputs {
+            if uniform_shape(port.data_type).is_none()
+                || (panorama && crate::panorama_motion::INTERNAL.contains(&port.label.as_str()))
+            {
+                continue;
+            }
             let literal=draft.uniforms.get(&port.label).cloned().unwrap_or_else(||format_uniform_literal(&effective_uniform_value(&node,port)));
             let connected=graph.edges.iter().any(|e|e.target==node.id&&e.target_handle==port.id);
-            let error=if connected{String::new()}else{parse_uniform_literal(port.data_type,&literal).err().unwrap_or_default()};
-            crate::InspectorUniform{name:port.label.clone().into(),data_type:format!("{:?}",port.data_type).into(),value:literal.into(),connected,valid:error.is_empty(),error:error.into()}
-        }).collect::<Vec<_>>();
+            let presentation = crate::node_parameters::presentation(&node, port);
+            let use_control = panorama || presentation.widget != crate::parameter_presentation::Widget::Number
+                || presentation.label != port.label || !presentation.group.is_empty();
+            let current_literal = format_uniform_literal(&effective_uniform_value(current, port));
+            let current_number = crate::node_parameters::logical_number(current, port);
+            let error=if connected || use_control {String::new()}else{parse_uniform_literal(port.data_type,&literal).err().unwrap_or_default()};
+            let hidden = panorama && port.label == "Horizontal_FOV" && !perspective;
+            let mut control = presentation.ui(&crate::node_parameters::control_text(&presentation, &current_literal), current_number);
+            if hidden || control.group.as_str() == last_group {
+                control.group = "".into();
+            } else {
+                last_group = control.group.to_string();
+            }
+            uniforms.push(crate::InspectorUniform {
+                name:port.label.clone().into(), data_type:format!("{:?}",port.data_type).into(),
+                value:literal.into(), connected,valid:error.is_empty(),error:error.into(),
+                typed: use_control, control, hidden,
+                target: target.clone().into(),
+                unavailable: panorama && matches!(port.label.as_str(), "Stabilization" | "Horizon_Lock")
+                    && !node.data.extra.contains_key(crate::panorama_motion::POSE_KEY),
+            });
+        }
+        window.set_pipeline_parameter_panel(panorama);
         window.set_pipeline_uniforms_valid(uniforms.iter().all(|u|u.valid));
         window.set_pipeline_uniform_dirty(draft.uniforms.iter().any(|(name,value)|node.data.inputs.iter().find(|p|&p.label==name).is_some_and(|p|*value!=format_uniform_literal(&effective_uniform_value(&node,p)))));
         window.set_pipeline_inspector_dirty(editable&&(draft.dirty()||corrector_dirty));
