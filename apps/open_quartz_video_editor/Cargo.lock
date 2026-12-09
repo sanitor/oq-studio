@@ -4073,7 +4073,6 @@ dependencies = [
 [[package]]
 name = "open_quartz"
 version = "0.20.0"
-source = "git+https://github.com/sanitor/open_quartz.git?rev=1dc9acd11e4494801460c4ec88fff9aa8c81e777#1dc9acd11e4494801460c4ec88fff9aa8c81e777"
 dependencies = [
  "ffmpeg-next",
  "futures-channel",
@@ -4159,7 +4158,6 @@ dependencies = [
 [[package]]
 name = "oq-media"
 version = "0.1.0"
-source = "git+https://github.com/sanitor/oq-media.git?rev=91cb49f3e3cd29dbce5dc72533d205323ccfc779#91cb49f3e3cd29dbce5dc72533d205323ccfc779"
 dependencies = [
  "ffmpeg-next",
  "windows",

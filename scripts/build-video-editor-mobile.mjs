@@ -88,7 +88,7 @@ try {
   mkdirSync(buildApp, { recursive: true });
   for (const file of ['Cargo.toml', 'Cargo.lock']) copyFileSync(join(app, file), join(buildApp, file));
   symlinkSync(join(root, 'apps/open_quartz_slint'), join(apps, 'open_quartz_slint'), 'dir');
-  for (const directory of ['src', 'ui', 'assets', 'platform'])
+  for (const directory of ['src', 'ui', 'assets', 'platform', 'vendor'])
     symlinkSync(join(app, directory), join(buildApp, directory), 'dir');
   symlinkSync(join(app, 'build.rs'), join(buildApp, 'build.rs'), 'file');
   const override = `patch.${JSON.stringify(repository)}.open_quartz.path=${JSON.stringify(join(sdk, 'crates/open_quartz'))}`;

@@ -8,10 +8,14 @@ license = "MIT"
 description = "Native non-destructive video editor for OpenQuartz"
 
 [workspace]
+exclude = ["vendor/open_quartz", "vendor/oq-media"]
 
 [patch.crates-io]
-# Keep one oq-media instance for Studio and open_quartz until the encoder fix ships in a release.
-oq-media = { git = "https://github.com/sanitor/oq-media.git", rev = "91cb49f3e3cd29dbce5dc72533d205323ccfc779" }
+# Keep Studio and OpenQuartz on the same stream-selectable decoder.
+oq-media = { path = "vendor/oq-media" }
+
+[patch."https://github.com/sanitor/open_quartz.git"]
+open_quartz = { path = "vendor/open_quartz" }
 
 [features]
 ui-automation = ["slint/mcp"]
