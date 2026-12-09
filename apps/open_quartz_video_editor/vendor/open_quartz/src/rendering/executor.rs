@@ -102,7 +102,7 @@ pub struct GpuExecutor {
     textures: HashMap<String, TextureHandle>,
     sampling: HashMap<String, (TextureFilter, TextureWrap, Arc<wgpu::Sampler>)>,
     output_domains: HashMap<String, crate::operators::ColorDomain>,
-    #[cfg(any(all(target_os = "macos", feature = "native-video"), all(windows, feature = "native-video-precise-d3d12")))]
+    #[cfg(any(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"), all(windows, feature = "native-video-precise-d3d12")))]
     camera_logs: HashMap<String, crate::operators::CameraLog>,
 }
 
@@ -115,7 +115,7 @@ impl GpuExecutor {
             textures: HashMap::new(),
             sampling: HashMap::new(),
             output_domains: HashMap::new(),
-            #[cfg(any(all(target_os = "macos", feature = "native-video"), all(windows, feature = "native-video-precise-d3d12")))]
+            #[cfg(any(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"), all(windows, feature = "native-video-precise-d3d12")))]
             camera_logs: HashMap::new(),
         }
     }
@@ -219,7 +219,7 @@ impl GpuExecutor {
             .map_err(|message| GpuExecutionError::for_node(node_id, message))
     }
 
-    #[cfg(all(target_os = "macos", feature = "native-video"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
     pub fn upload_videotoolbox(
         &mut self,
         node_id: &str,
@@ -229,7 +229,7 @@ impl GpuExecutor {
         else { Err(GpuExecutionError::for_node(node_id, "VideoToolbox import credits exhausted")) }
     }
 
-    #[cfg(all(target_os = "macos", feature = "native-video"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
     pub(crate) fn prepare_video_texture(&mut self, node_id: &str, width: u32, height: u32) -> Result<bool, GpuExecutionError> {
         if self.video_texture_matches(node_id, width, height) { return Ok(true); }
         let Some(texture) = self.backend.try_create_video_texture(width, height, self.video_texture_format(node_id))
@@ -238,7 +238,7 @@ impl GpuExecutor {
         Ok(true)
     }
 
-    #[cfg(all(target_os = "macos", feature = "native-video"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
     fn video_texture_matches(&self, node_id: &str, width: u32, height: u32) -> bool {
         self.textures.get(node_id).is_some_and(|texture| {
             texture.width == width && texture.height == height && texture.format == self.video_texture_format(node_id)
@@ -246,7 +246,7 @@ impl GpuExecutor {
         })
     }
 
-    #[cfg(all(target_os = "macos", feature = "native-video"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
     pub(crate) fn try_upload_videotoolbox(
         &mut self,
         node_id: &str,
@@ -275,7 +275,7 @@ impl GpuExecutor {
         }
     }
 
-    #[cfg(any(all(target_os = "macos", feature = "native-video"), all(windows, feature = "native-video-precise-d3d12")))]
+    #[cfg(any(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"), all(windows, feature = "native-video-precise-d3d12")))]
     fn video_texture_format(&self, node_id: &str) -> TextureFormat {
         match self.output_domains.get(node_id) {
             Some(crate::operators::ColorDomain::AcesCgLinear) => TextureFormat::Rgba16Float,
@@ -518,7 +518,7 @@ impl GpuExecutor {
             textures: self.textures.clone(),
             sampling: self.sampling.clone(),
             output_domains: self.output_domains.clone(),
-            #[cfg(any(all(target_os = "macos", feature = "native-video"), all(windows, feature = "native-video-precise-d3d12")))]
+            #[cfg(any(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"), all(windows, feature = "native-video-precise-d3d12")))]
             camera_logs: self.camera_logs.clone(),
         };
         if !staged.sync_plan_in_place(plan, source_sizes)? { return Ok(None); }
@@ -531,7 +531,7 @@ impl GpuExecutor {
         source_sizes: &HashMap<String, (u32, u32)>,
     ) -> Result<bool, GpuExecutionError> {
         self.output_domains = plan.nodes.iter().map(|node| (node.id.clone(), node.output_domain)).collect();
-        #[cfg(any(all(target_os = "macos", feature = "native-video"), all(windows, feature = "native-video-precise-d3d12")))]
+        #[cfg(any(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"), all(windows, feature = "native-video-precise-d3d12")))]
         { self.camera_logs = plan.nodes.iter().filter_map(|node| node.camera_log.map(|profile| (node.id.clone(), profile))).collect(); }
         let mut sizes = source_sizes.clone();
         let mut descriptors = HashMap::new();

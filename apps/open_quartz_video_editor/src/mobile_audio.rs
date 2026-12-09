@@ -216,7 +216,7 @@ impl AudioReader {
 
     pub fn open(path: &Path, stream: usize, cancel: Arc<AtomicBool>) -> Result<Self, String> {
         if !is_wav(path) {
-            return Self::open_aac(path, stream, cancel);
+            return Self::open_aac(path, stream, cancel, None);
         }
         if stream != 0 {
             return Err("The selected WAVE audio stream is unavailable".into());
@@ -232,7 +232,11 @@ impl AudioReader {
         })
     }
 
-    fn open_aac(path: &Path, stream: usize, cancel: Arc<AtomicBool>) -> Result<Self, String> {
+    pub(crate) fn open_prefix(path: &Path, stream: usize, cancel: Arc<AtomicBool>, seconds: u32) -> Result<Self, String> {
+        Self::open_aac(path, stream, cancel, Some(seconds))
+    }
+
+    fn open_aac(path: &Path, stream: usize, cancel: Arc<AtomicBool>, seconds: Option<u32>) -> Result<Self, String> {
         let audio = platform::probe(path)?
             .audio
             .filter(|audio| audio.stream == stream)
@@ -243,7 +247,8 @@ impl AudioReader {
         let stride = usize::from(audio.channels) * 2;
         let mut bytes = vec![0; 128 * 1024];
         let mut frames = 0i64;
-        while !cancel.load(Ordering::Acquire) {
+        let limit = seconds.map(|seconds| i64::from(seconds) * i64::from(audio.rate));
+        while !cancel.load(Ordering::Acquire) && limit.is_none_or(|limit| frames < limit) {
             let (length, pts) = decoder.read(&mut bytes)?;
             if length == 0 {
                 break;

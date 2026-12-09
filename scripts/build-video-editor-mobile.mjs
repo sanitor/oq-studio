@@ -91,7 +91,10 @@ try {
   for (const directory of ['src', 'ui', 'assets', 'platform', 'vendor'])
     symlinkSync(join(app, directory), join(buildApp, directory), 'dir');
   symlinkSync(join(app, 'build.rs'), join(buildApp, 'build.rs'), 'file');
-  const override = `patch.${JSON.stringify(repository)}.open_quartz.path=${JSON.stringify(join(sdk, 'crates/open_quartz'))}`;
+  const [name, cratePath] = platform === 'android'
+    ? ['open_quartz', 'crates/open_quartz']
+    : ['oq-inference', 'crates/oq-inference'];
+  const override = `patch.${JSON.stringify(repository)}.${name}.path=${JSON.stringify(join(sdk, cratePath))}`;
   const manifest = ['--config', override, '--manifest-path', join(buildApp, 'Cargo.toml')];
   run('cargo', ['metadata', '--format-version', '1', '--filter-platform', target, ...manifest], { stdio: ['ignore', 'ignore', 'inherit'] });
   const features = [platform === 'android' ? 'android-app' : '', native ? '' : 'ui-automation'].filter(Boolean);

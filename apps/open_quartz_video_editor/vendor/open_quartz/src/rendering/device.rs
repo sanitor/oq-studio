@@ -333,7 +333,7 @@ impl RenderDevice {
         self.executor.upload_rgba(node_id, rgba, width, height)
     }
 
-    #[cfg(all(target_os = "macos", feature = "native-video"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
     pub fn upload_videotoolbox(
         &mut self,
         node_id: &str,
@@ -342,33 +342,33 @@ impl RenderDevice {
         self.executor.upload_videotoolbox(node_id, frame)
     }
 
-    #[cfg(all(target_os = "macos", feature = "native-video"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
     pub(crate) fn prepare_video_texture(&mut self, node_id: &str, width: u32, height: u32) -> Result<bool, GpuExecutionError> {
         self.executor.prepare_video_texture(node_id, width, height)
     }
 
-    #[cfg(all(target_os = "macos", feature = "native-video"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
     pub(crate) fn configure_videotoolbox_imports(&self, max_surfaces: usize, max_bytes: usize) -> Result<(), String> {
         self.executor.backend().configure_videotoolbox_imports(max_surfaces, max_bytes)
     }
 
-    #[cfg(all(target_os = "macos", feature = "native-video"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
     pub(crate) fn set_videotoolbox_budget(&self, budget: Arc<crate::resources::FrameBudget>) -> Result<(), String> {
         self.executor.backend().set_videotoolbox_budget(budget)
     }
 
-    #[cfg(all(target_os = "macos", feature = "native-video"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
     pub(crate) fn set_videotoolbox_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) -> Result<(), String> {
         self.executor.backend().set_videotoolbox_waker(waker)
     }
 
 
-    #[cfg(all(target_os = "macos", feature = "native-video"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
     pub(crate) fn videotoolbox_pending(&self) -> (usize, usize) {
         self.executor.backend().videotoolbox_pending()
     }
 
-    #[cfg(all(target_os = "macos", feature = "native-video"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
     pub(crate) fn try_upload_videotoolbox(
         &mut self,
         node_id: &str,

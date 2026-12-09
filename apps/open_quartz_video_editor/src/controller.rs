@@ -102,7 +102,7 @@ pub struct Controller {
     pub document: EditorDocument,
     preview: PreviewBridge,
     backend: Arc<GpuBackend>,
-    #[cfg(any(target_os = "android", all(target_os = "ios", target_abi = "sim")))]
+    #[cfg(target_os = "android")]
     monitor_readback: open_quartz::rendering::GpuPreviewReader,
     io_send: mpsc::Sender<IoResult>,
     io_receive: mpsc::Receiver<IoResult>,
@@ -194,7 +194,7 @@ impl Controller {
             delivery_queue: OutputQueue::open(),
             delivery_model,
             preview,
-            #[cfg(any(target_os = "android", all(target_os = "ios", target_abi = "sim")))]
+            #[cfg(target_os = "android")]
             monitor_readback: open_quartz::rendering::GpuPreviewReader::new(backend.clone()),
             backend,
             io_send,
@@ -1189,7 +1189,7 @@ impl Controller {
         let weak_window = state.window.clone();
         let selected = run_reentrant_native_dialog(state, || {
             const MEDIA_EXTENSIONS: &[&str] = &[
-                "mp4", "mov", "m4v", "mkv", "insv", "lrv", "wav", "m4a", "aac", "png", "jpg", "jpeg",
+                "mp4", "mov", "m4v", "mkv", "insv", "lrv", "osv", "lrf", "wav", "m4a", "aac", "png", "jpg", "jpeg",
             ];
             if kind == "import-files" {
                 return rfd::FileDialog::new()
@@ -2614,17 +2614,16 @@ impl Controller {
                             Err(error) => { self.pause(); self.status(error); return; }
                         };
                         let cpu_copy_bytes = update.cpu_copy_bytes;
-                        #[cfg(any(target_os = "android", all(target_os = "ios", target_abi = "sim")))]
+                        #[cfg(target_os = "android")]
                         let mut cpu_copy_bytes = cpu_copy_bytes;
                         if let Some(window) = self.window.upgrade() {
-                            #[cfg(not(any(target_os = "android", all(target_os = "ios", target_abi = "sim"))))]
+                            #[cfg(not(target_os = "android"))]
                             let image = slint::Image::try_from((*frame.output().texture).clone())
                                 .map_err(|error| format!("{error:?}"));
-                            #[cfg(any(target_os = "android", all(target_os = "ios", target_abi = "sim")))]
+                            #[cfg(target_os = "android")]
                             let image = pollster::block_on(self.monitor_readback.read(frame.output(), 1024))
                                 .map(|preview| {
-                                    // Native preview texture imports can show black on
-                                    // these backends when the pool reuses an image.
+                                    // The Android preview backend consumes owned CPU pixels.
                                     cpu_copy_bytes += preview.rgba.len() as u64;
                                     slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
                                         &preview.rgba, preview.width, preview.height,
@@ -3329,7 +3328,7 @@ mod native_dialog_tests {
         let (ui_send, ui_receive) = mpsc::channel();
         let mut controller = Controller {
             window: slint::Weak::default(), document, preview,
-            #[cfg(any(target_os = "android", all(target_os = "ios", target_abi = "sim")))]
+            #[cfg(target_os = "android")]
             monitor_readback: open_quartz::rendering::GpuPreviewReader::new(backend.clone()),
             backend, delivery_queue: Default::default(),
             delivery_model: Rc::new(VecModel::default()),

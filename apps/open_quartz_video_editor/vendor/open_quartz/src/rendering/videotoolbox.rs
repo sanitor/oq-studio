@@ -6,7 +6,10 @@ use super::video_color::Conversion;
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLTexture, MTLTextureType};
-use oq_media::{PixelFormat, VideoToolboxFrame};
+use oq_media::PixelFormat;
+pub use oq_media::VideoToolboxFrame;
+#[cfg(target_os = "ios")]
+pub use oq_media::{ColorInfo, ColorMatrix, ColorPrimaries, TransferFunction};
 
 use super::{GpuBackend, TextureFormat, TextureHandle};
 use crate::resources::{FrameBudget, FrameCredit};
@@ -287,7 +290,7 @@ fn videotoolbox_bytes(frame: &VideoToolboxFrame) -> Result<usize, String> {
     Ok(bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

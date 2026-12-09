@@ -270,7 +270,12 @@ async function waitForDecodedFirstFrame() {
   await client.waitFor(async () => {
     const current = await state();
     if (videoDecodeError.test(current)) throw Error(current);
-    return /source PTS 0 ns · CPU image bytes \d+/.test(current);
+    const firstFrame = /source PTS 0 ns · CPU image bytes (\d+)/.exec(current);
+    if (!firstFrame) return false;
+    if (platform === 'ios') {
+      assert.equal(Number(firstFrame[1]), 0, 'iOS preview must keep decoded pixels on the GPU');
+    }
+    return true;
   }, { description: 'decoded first video frame' });
 }
 

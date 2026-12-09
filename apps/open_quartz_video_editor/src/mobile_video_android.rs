@@ -137,12 +137,22 @@ pub(super) struct Decoder {
 
 impl Decoder {
     pub(super) fn open(path: &Path) -> std::result::Result<Self, String> {
+        Self::open_track(path, None)
+    }
+
+    pub(super) fn open_track(path: &Path, track_id: Option<u32>) -> std::result::Result<Self, String> {
+        let ordinal = match track_id {
+            Some(track_id) => crate::panorama_container::video_tracks(path).map_err(|error| error.to_string())?
+                .iter().position(|track| track.id == track_id)
+                .and_then(|index| i32::try_from(index).ok()).ok_or("Missing Android camera video track")?,
+            None => -1,
+        };
         let path = path.to_str().ok_or("Invalid Android video path")?;
         with_jni(|env, activity| {
             let class = load_class(env, activity, "org.openquartz.studio.HardwareVideoDecoder")?;
             let path = env.new_string(path)?;
             let object =
-                env.new_object(class, "(Ljava/lang/String;)V", &[JValue::Object(&path)])?;
+                env.new_object(class, "(Ljava/lang/String;I)V", &[JValue::Object(&path), JValue::Int(ordinal)])?;
             let instance = env.new_global_ref(&object)?;
             let width = env.get_field(&object, "width", "I")?.i()? as u32;
             let height = env.get_field(&object, "height", "I")?.i()? as u32;

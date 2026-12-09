@@ -3974,6 +3974,7 @@ async function panoramaImportRoundTrip() {
   const proxy = join(output, 'dual-lens.LRV');
   const malformed = join(output, 'malformed.insv');
   const regular = join(output, 'regular.png');
+  const orphanDji = join(output, 'missing-original.LRF');
   fixtureCommand(['-f', 'lavfi', '-i', 'color=red:s=64x64:r=30:d=1',
     '-f', 'lavfi', '-i', 'color=blue:s=64x64:r=30:d=1',
     '-map', '0:v', '-map', '1:v', '-c:v', 'libx264', '-f', 'mp4', '-y', original]);
@@ -3982,6 +3983,7 @@ async function panoramaImportRoundTrip() {
   fixtureCommand(['-f', 'lavfi', '-i', 'color=green:s=64x64', '-frames:v', '1',
     '-threads', '1', '-y', regular]);
   await writeFile(malformed, Buffer.from([0, 0, 0, 16, 0x6d, 0x6f, 0x6f, 0x76]));
+  await writeFile(orphanDji, Buffer.alloc(0));
   await launch();
   await step('Panoramic original cannot become a one-lens media card', async () => {
     await fileAction('IMPORT', original, 'Import media');
@@ -3991,6 +3993,8 @@ async function panoramaImportRoundTrip() {
   await step('Standalone proxy cannot become a packed dual-fisheye clip', async () => {
     await fileAction('IMPORT', proxy, 'Import media');
     await waitState('An LRV is a camera proxy');
+    await fileAction('IMPORT', orphanDji, 'Import media');
+    await waitState('matching DJI OSV');
     await waitState('assets 0; clips 0');
   }, { core: true });
   await step('Malformed camera media leaves the normal import and timeline intact', async () => {
@@ -4008,6 +4012,7 @@ async function panoramaImportRoundTrip() {
     await close();
   }, { core: true });
 
+  await djiPanoramaRoundTrip();
   const x4Fixture = process.env.OPEN_QUARTZ_X4_MOTION_FIXTURE;
   if (!x4Fixture) return;
   const source = await realpath(resolve(x4Fixture));
@@ -4146,6 +4151,144 @@ async function panoramaImportRoundTrip() {
     { description: 'camera proxy plays when the original is offline' });
     await click('PAUSE');
     await fileAction('EXPORT', join(output, 'x4-offline-export.mp4'), 'Export MP4');
+    await waitState(`Media offline: ${name}`);
+    await close();
+  }, { core: true });
+}
+
+async function djiPanoramaRoundTrip() {
+  const unpaired = process.env.OPEN_QUARTZ_DJI_UNPAIRED_OSV_FIXTURE;
+  if (unpaired) await step('DJI OSV plays on its own without an LRF', async () => {
+    const source = await realpath(resolve(unpaired));
+    const name = basename(source);
+    const saved = join(output, 'dji-unpaired.oqvideo.json');
+    await launch();
+    await fileAction('IMPORT', source, 'Import media');
+    await waitState(`Imported ${name}`, { timeoutMs: 90_000 });
+    await waitState('source PTS 0 ns · CPU image bytes 0');
+    await click(`Add ${name} to timeline`);
+    await waitState('assets 1; clips 1');
+    await fileAction('SAVE AS', saved, 'Save project');
+    await waitState('Project saved');
+    const asset = JSON.parse(await readFile(saved, 'utf8')).data.assets[0];
+    assert.deepEqual(asset.panorama.original_tracks, [1, 2]);
+    assert.equal(asset.panorama.camera_proxy, undefined);
+    await click('PLAY');
+    await client.waitFor(async () => /source PTS [1-9]\d* ns · CPU image bytes 0/.test(await state()),
+      { description: 'both original DJI lens tracks advance' });
+    await click('PAUSE');
+    await snapshot('dji-unpaired-osv');
+    await close();
+  }, { core: true });
+
+  const main = process.env.OPEN_QUARTZ_DJI_OSV_FIXTURE;
+  const proxy = process.env.OPEN_QUARTZ_DJI_LRF_FIXTURE;
+  if (!main && !proxy) return;
+  assert(main && proxy, 'Provide the matched DJI OSV and LRF fixtures');
+  const source = await realpath(resolve(main));
+  const low = await realpath(resolve(proxy));
+  const name = basename(source);
+  const saved = join(output, 'dji-osv.oqvideo.json');
+  const movie = join(output, 'dji-osv-export.mp4');
+  const waitForHardware = (description) => waitState('CPU image bytes 0', { description, timeoutMs: 90_000 });
+  const monitorPts = async () => Number(/source PTS (\d+) ns/.exec(await state())?.[1]);
+  const seekSource = async (frame) => {
+    const previous = await monitorPts();
+    const field = await client.find({ label: 'Source monitor frame', role: 'TextInput' });
+    await enter(field, frame);
+    await client.waitFor(async () => {
+      const pts = await monitorPts();
+      return Number.isFinite(pts) && pts !== previous;
+    },
+      { description: `DJI source monitor frame ${frame}` });
+    // The status is published before the screen compositor paints the texture.
+    await delay(250);
+    return monitorPts();
+  };
+  await step('DJI OSV stitches both lens tracks and switches to its camera proxy', async () => {
+    await launch();
+    await fileAction('IMPORT', source, 'Import media');
+    await waitState(`Imported ${name}`, { timeoutMs: 90_000 });
+    await waitForHardware('native DJI lens frames');
+    await seekSource(3);
+    const original = decodePng(await snapshot('dji-osv-original'));
+    await fileAction('IMPORT', low, 'Import media');
+    await waitState('Camera proxy preview enabled', { timeoutMs: 90_000 });
+    await waitState('assets 1; clips 0');
+    await waitForHardware('native packed DJI proxy');
+    await seekSource(15);
+    const proxyPts = await seekSource(3);
+    const packed = decodePng(await snapshot('dji-lrf-proxy'));
+    const region = await client.find({ label: 'Video preview', role: 'Image' });
+    const window = await client.windowProperties();
+    const sx = packed.width / (window.size.width / (window.scaleFactor || 1));
+    const sy = packed.height / (window.size.height / (window.scaleFactor || 1));
+    assert.equal(original.width, packed.width);
+    let error = 0;
+    let count = 0;
+    for (let row = 3; row <= 7; row++) {
+      for (let col = 2; col <= 8; col++) {
+        const x = Math.floor((region.absolutePosition.x + region.size.width * col / 10) * sx);
+        const y = Math.floor((region.absolutePosition.y + region.size.height * row / 10) * sy);
+        for (let c = 0; c < 3; c++) {
+          error += Math.abs(original.pixels[(y * original.width + x) * original.channels + c]
+            - packed.pixels[(y * packed.width + x) * packed.channels + c]);
+          count++;
+        }
+      }
+    }
+    assert.ok(error / count < 26, `DJI proxy differs in framing or lens order (mean RGB difference ${error / count})`);
+    await click(`Add ${name} to timeline`);
+    await waitState('assets 1; clips 1');
+    await fileAction('SAVE AS', saved, 'Save project');
+    await waitState('Project saved');
+    const asset = JSON.parse(await readFile(saved, 'utf8')).data.assets[0];
+    assert.deepEqual(asset.panorama.original_tracks, [1, 2]);
+    assert.equal(asset.panorama.camera_proxy.left_is_first, true);
+    assert.equal(await realpath(resolve(output, asset.panorama.camera_proxy.path)), low);
+    const { fps, last_frame, source_offset_ns } = asset.panorama.camera_proxy.timing;
+    const proxyFrame = Math.min(last_frame, Math.floor((Math.max(0, 100_000_000 + source_offset_ns) + 1)
+      * fps.numerator / (1_000_000_000 * fps.denominator)));
+    assert.ok(Math.abs(proxyPts - Math.round(proxyFrame * 1_000_000_000 * fps.denominator / fps.numerator)) < 2_000,
+      `Unexpected DJI proxy PTS ${proxyPts}`);
+    assert.ok(Number.isSafeInteger(asset.panorama.camera_proxy.audio_offset_samples));
+    await click('PLAY');
+    await client.waitFor(async () => /source PTS [1-9]\d* ns · CPU image bytes 0/.test(await state()),
+      {description: 'native DJI proxy advances on the original timeline'});
+    await click('PAUSE');
+    await click('EXPORT');
+    await client.setValue(await client.find({ label: 'Export end frame (exclusive)', role: 'TextInput' }), '9');
+    await client.setValue(await client.find({ label: 'File path', role: 'TextInput' }), movie);
+    await click('Export MP4', true);
+    await waitState('Export complete', { timeoutMs: 90_000 });
+    assert.ok((await stat(movie)).size > 1000);
+    await close();
+  }, { core: true });
+
+  await step('DJI LRF can be imported first and remains playable with its saved OSV offline', async () => {
+    await launch();
+    await fileAction('IMPORT', low, 'Import media');
+    await waitState(`Imported ${name}`, { timeoutMs: 90_000 });
+    await waitState('Camera proxy preview enabled');
+    await waitForHardware('matched DJI LRF preview');
+    await fileAction('SAVE AS', join(output, 'dji-lrf-first.oqvideo.json'), 'Save project');
+    await waitState('Project saved');
+    await close();
+
+    const offline = join(output, 'dji-offline-osv.oqvideo.json');
+    const data = JSON.parse(await readFile(saved, 'utf8'));
+    data.data.assets[0].path = 'missing-original.osv';
+    await writeFile(offline, JSON.stringify(data));
+    await launch(offline);
+    await waitState('assets 1; clips 1');
+    await waitForHardware('offline OSV with an available camera proxy');
+    await click('PLAY');
+    await client.waitFor(async () => /source PTS [1-9]\d* ns · CPU image bytes 0/.test(await state()),
+      {description: 'DJI proxy plays with original offline'});
+    await client.waitFor(async () => /Audio output [1-9][0-9]*%/.test(await state()),
+      {description: 'time-aligned DJI proxy audio plays with original offline'});
+    await click('PAUSE');
+    await fileAction('EXPORT', join(output, 'dji-offline-export.mp4'), 'Export MP4');
     await waitState(`Media offline: ${name}`);
     await close();
   }, { core: true });

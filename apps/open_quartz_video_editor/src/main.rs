@@ -33,12 +33,12 @@ mod clip_pipeline;
 #[cfg(test)]
 mod panorama;
 mod panorama_calibration;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod panorama_preview;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod panorama_dji;
 mod panorama_alignment;
 mod panorama_attitude;
 mod panorama_input;
+mod panorama_media;
 mod panorama_motion;
 mod output_queue;
 mod timeline_viewport;
@@ -170,6 +170,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let landscape = active && window.get_project_data_width() > window.get_project_data_height();
             apply_ios_orientation(window.window(), landscape);
         });
+    }
+    #[cfg(all(target_os = "ios", feature = "ui-automation"))]
+    if std::env::var_os("OPEN_QUARTZ_UI_DEVICE_RUN").is_some() {
+        window.set_expose_mobile_playback_metrics(true);
     }
     window.set_window_controls_on_left(controls_on_left);
     window.set_mac_style_controls(cfg!(target_os = "macos"));

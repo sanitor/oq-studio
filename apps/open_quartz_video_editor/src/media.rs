@@ -1,5 +1,4 @@
 use crate::document::{fingerprint, new_id, MediaAsset, Rational};
-#[cfg(any(target_os = "macos", windows))]
 use crate::document::AudioAsset;
 #[cfg(any(target_os = "macos", windows))]
 use crate::document::HdrTransfer;
@@ -11,12 +10,13 @@ use std::path::PathBuf;
 const MAX_STILL_EDGE: u32 = 8192;
 
 pub fn import(path: &Path) -> Result<MediaAsset, String> {
-    #[cfg(any(target_os = "macos", windows))]
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("osv") || ext.eq_ignore_ascii_case("lrf")) {
+        return crate::panorama_dji::import(path).map_err(|error| format!("Cannot import DJI panorama: {error}"));
+    }
     if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("lrv")) {
         return crate::panorama_preview::import_proxy(path)
             .map_err(|error| format!("Cannot import camera proxy: {error}"));
     }
-    #[cfg(any(target_os = "macos", windows))]
     if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("insv")) {
         let original = path.canonicalize().map_err(|error| format!("Cannot access media: {error}"))?;
         let tracks = crate::panorama_container::video_tracks(&original)
@@ -218,6 +218,11 @@ fn audio_asset(info: oq_media::AudioSourceInfo) -> Result<AudioAsset, String> {
 #[cfg(any(target_os = "macos", windows))]
 pub fn audio_metadata(path: &Path) -> Result<Option<AudioAsset>, String> {
     oq_media::probe_audio(path).map_err(|error| error.to_string())?.audio.map(audio_asset).transpose()
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn audio_metadata(path: &Path) -> Result<Option<AudioAsset>, String> {
+    Ok(crate::mobile_audio::probe(path)?.audio)
 }
 
 #[cfg(target_os = "macos")]

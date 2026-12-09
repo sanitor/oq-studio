@@ -1,4 +1,4 @@
-#import <AVFoundation/AVFoundation.h>
+#import "media_asset.h"
 #import <AudioToolbox/AudioToolbox.h>
 
 typedef struct {
@@ -23,8 +23,7 @@ static void AudioError(char *error, size_t size, NSString *message) {
 }
 
 static AVURLAsset *AudioAsset(const char *path) {
-    NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
-    return [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+    return OQMediaAsset(path);
 }
 
 static bool SupportedAAC(AudioFormatID format) {

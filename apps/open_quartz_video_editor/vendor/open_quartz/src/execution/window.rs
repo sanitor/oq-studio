@@ -134,7 +134,7 @@ impl super::FramePipeline {
             config.max_surfaces,
             config.max_bytes / 2,
         )?;
-        #[cfg(all(target_os = "macos", feature = "native-video"))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
         self.render_device
             .configure_videotoolbox_imports(config.max_surfaces, (config.max_bytes / 2) as usize)?;
         self.window.config = config;
@@ -406,9 +406,9 @@ impl super::FramePipeline {
         let sources = self.videos.prefetch_pending_requests();
         #[cfg(not(feature = "native-video"))]
         let sources = 0;
-        #[cfg(all(target_os = "macos", feature = "native-video"))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
         let (gpu_surfaces, gpu_bytes) = self.render_device.videotoolbox_pending();
-        #[cfg(not(all(target_os = "macos", feature = "native-video")))]
+        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "native-video")))]
         let (gpu_surfaces, gpu_bytes) = (0, 0);
         (sources, gpu_surfaces, gpu_bytes as u64)
     }

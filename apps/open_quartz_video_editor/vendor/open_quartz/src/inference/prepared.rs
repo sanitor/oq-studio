@@ -82,7 +82,7 @@ impl PreparedInferenceModel {
     }
     pub fn open_with_policy(path: &Path, config: InferenceConfig) -> Result<Self, String> {
         validate_resident_config(&config)?;
-        if !cfg!(any(target_os = "macos", windows)) {
+        if !cfg!(any(target_os = "macos", target_os = "ios", windows)) {
             return Err("Resident GPU inference backend unavailable on this platform; CPU fallback forbidden".to_owned());
         }
         let bytes = fs::read(path)

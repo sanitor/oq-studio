@@ -370,6 +370,9 @@ fn insert_source_time(times: &mut BTreeMap<String, u64>, node: String, asset: &M
         });
         last.map_or(time, |last| last.min(time))
     } else { time };
+    let time = crate::panorama_input::preview_proxy(asset)
+        .and_then(|proxy| proxy.timing.as_ref()?.map_source_time(time).ok())
+        .unwrap_or(time);
     if crate::panorama_input::original_tracks(asset).is_some() {
         times.insert(crate::panorama_input::rear_source(&node), time);
     }
@@ -735,7 +738,7 @@ mod mobile_color;
 
 fn graph(request: &PreviewRequest) -> Result<open_quartz::Graph, String> {
     let mut graph = build_graph(request)?;
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(target_os = "android")]
     mobile_color::convert_sources(&mut graph, request.sources(), request.managed_output)?;
     crate::color_lut::add_texture_inputs(&mut graph)?;
     Ok(graph)

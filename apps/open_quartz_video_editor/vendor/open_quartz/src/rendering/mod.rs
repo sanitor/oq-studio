@@ -23,9 +23,9 @@ mod pipeline_cache;
 pub use pipeline_cache::GpuRuntimeStats;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod stable_frame;
-#[cfg(all(target_os = "macos", feature = "native-video"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
 pub mod videotoolbox;
-#[cfg(any(all(target_os = "macos", feature = "native-video"), all(windows, feature = "native-video-precise-d3d12")))]
+#[cfg(any(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"), all(windows, feature = "native-video-precise-d3d12")))]
 mod video_color;
 #[cfg(all(target_os = "macos", feature = "native-video"))]
 pub mod encode_surface;

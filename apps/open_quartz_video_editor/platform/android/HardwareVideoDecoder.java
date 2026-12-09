@@ -38,7 +38,7 @@ public final class HardwareVideoDecoder implements AutoCloseable {
     private Frame next;
     private long lastTargetUs = Long.MIN_VALUE;
 
-    public HardwareVideoDecoder(String path) throws IOException {
+    public HardwareVideoDecoder(String path, int videoOrdinal) throws IOException {
         if (Build.VERSION.SDK_INT < 29) {
             throw new IOException("Verified hardware decoding requires Android 10 (API 29)");
         }
@@ -48,14 +48,19 @@ public final class HardwareVideoDecoder implements AutoCloseable {
         try {
             extractor.setDataSource(path);
             MediaFormat selected = null;
+            int ordinal = 0;
             for (int i = 0; i < extractor.getTrackCount(); i++) {
                 MediaFormat track = extractor.getTrackFormat(i);
                 String mime = track.getString(MediaFormat.KEY_MIME);
+                if (videoOrdinal >= 0 && (mime == null || !mime.startsWith("video/") || ordinal++ != videoOrdinal)) {
+                    continue;
+                }
                 if ("video/avc".equals(mime) || "video/hevc".equals(mime)) {
                     extractor.selectTrack(i);
                     selected = track;
                     break;
                 }
+                if (videoOrdinal >= 0) break;
             }
             if (selected == null) throw new IOException("No H.264 or HEVC video track");
             format = selected;

@@ -22,9 +22,9 @@ impl VideoInfo {
     }
 }
 
-struct VideoFrame {
-    pts_ns: i64,
-    rgba: Vec<u8>,
+pub(crate) struct VideoFrame {
+    pub(crate) pts_ns: i64,
+    pub(crate) rgba: Vec<u8>,
 }
 
 #[cfg(target_os = "ios")]
@@ -48,6 +48,12 @@ pub(crate) fn probe(path: &Path) -> Result<VideoInfo, String> {
     let mut session = platform::Decoder::open(path)?;
     session.frame_at(0)?;
     Ok(session.info)
+}
+
+pub(crate) fn probe_track(path: &Path, track: u32) -> Result<(VideoInfo, VideoFrame), String> {
+    let mut session = platform::Decoder::open_track(path, Some(track))?;
+    let frame = session.frame_at(0)?;
+    Ok((session.info, frame))
 }
 
 pub(crate) fn transcode_proxy(
@@ -151,6 +157,7 @@ pub(crate) fn verify_proxy(path: &Path, proxy: &Path, cancel: &AtomicBool) -> Re
 struct Source {
     path: String,
     fingerprint: String,
+    track: Option<u32>,
     decoder: platform::Decoder,
     uploaded_target: Option<(u64, i64)>,
 }
@@ -166,20 +173,39 @@ impl PreviewSources {
         pipeline: &mut FramePipeline,
         inputs: impl Iterator<Item = (String, &'a MediaAsset, u64)>,
     ) -> Result<(Vec<(String, Option<i64>)>, u64), String> {
-        let inputs = inputs.collect::<Vec<_>>();
+        let inputs: Vec<_> = inputs.flat_map(|(node, asset, target)| {
+            let mut rear = None;
+            let (path, fingerprint, track) = if let Some(proxy) = crate::panorama_input::preview_proxy(asset) {
+                (&proxy.path, &proxy.fingerprint, Some(proxy.track))
+            } else if let Some([front, second]) = crate::panorama_input::original_tracks(asset) {
+                rear = Some((crate::panorama_input::rear_source(&node), asset, &asset.path, &asset.fingerprint, Some(second), target));
+                (&asset.path, &asset.fingerprint, Some(front))
+            } else {
+                (&asset.path, &asset.fingerprint, None)
+            };
+            std::iter::once((node, asset, path, fingerprint, track, target)).chain(rear)
+        }).collect();
         self.sources
-            .retain(|node, _| inputs.iter().any(|(id, _, _)| id == node));
+            .retain(|node, _| inputs.iter().any(|(id, ..)| id == node));
         let mut timestamps = Vec::with_capacity(inputs.len());
+        #[cfg(target_os = "android")]
         let mut uploaded = 0;
-        for (node, asset, target) in inputs {
+        #[cfg(target_os = "ios")]
+        let uploaded = 0;
+        for (node, asset, path, fingerprint, track, target) in inputs {
             if !self.sources.get(&node).is_some_and(|source| {
-                source.path == asset.path && source.fingerprint == asset.fingerprint
+                &source.path == path && &source.fingerprint == fingerprint && source.track == track
             }) {
-                let decoder = platform::Decoder::open(Path::new(&asset.path))?;
-                if decoder.info.hdr_transfer != asset.hdr_transfer {
+                #[cfg(target_os = "android")]
+                let decoder = platform::Decoder::open_track(Path::new(path), track)?;
+                #[cfg(target_os = "ios")]
+                let decoder = platform::Decoder::open_surface(Path::new(path), track)?;
+                let transfer = crate::panorama_input::preview_proxy(asset)
+                    .map_or(asset.hdr_transfer, |proxy| proxy.hdr_transfer);
+                if decoder.info.hdr_transfer != transfer {
                     return Err(format!("{} color transfer changed since import", asset.name));
                 }
-                if (decoder.info.width, decoder.info.height) != (asset.width, asset.height) {
+                if track.is_none() && (decoder.info.width, decoder.info.height) != (asset.width, asset.height) {
                     return Err(format!(
                         "{} video dimensions changed since import",
                         asset.name
@@ -188,24 +214,45 @@ impl PreviewSources {
                 self.sources.insert(
                     node.clone(),
                     Source {
-                        path: asset.path.clone(),
-                        fingerprint: asset.fingerprint.clone(),
+                        path: path.clone(),
+                        fingerprint: fingerprint.clone(),
+                        track,
                         decoder,
                         uploaded_target: None,
                     },
                 );
             }
             let source = self.sources.get_mut(&node).unwrap();
+            #[cfg(target_os = "android")]
+            let (width, height) = (source.decoder.info.width, source.decoder.info.height);
             let pts = match source.uploaded_target {
                 Some((last, pts)) if last == target && pipeline.has_output_texture(&node) => pts,
                 _ => {
-                    let frame = source.decoder.frame_at(target)?;
-                    pipeline.upload_image(&node, &frame.rgba, asset.width, asset.height)?;
-                    source.uploaded_target = Some((target, frame.pts_ns));
-                    frame.pts_ns
+                    #[cfg(target_os = "android")]
+                    let pts = {
+                        let frame = source.decoder.frame_at(target)?;
+                        pipeline.upload_image(&node, &frame.rgba, width, height)?;
+                        frame.pts_ns
+                    };
+                    #[cfg(target_os = "ios")]
+                    let pts = {
+                        let (pts, surface) = source.decoder.surface_at(target)?;
+                        pipeline.upload_videotoolbox_input(&node, &surface, pts)?;
+                        pts
+                    };
+                    source.uploaded_target = Some((target, pts));
+                    pts
                 }
             };
-            uploaded += u64::from(asset.width) * u64::from(asset.height) * 4;
+            #[cfg(target_os = "android")]
+            { uploaded += u64::from(width) * u64::from(height) * 4; }
+            if let Some(front) = crate::panorama_input::primary_source(&node) {
+                let first = self.sources.get(front).and_then(|source| source.uploaded_target)
+                    .ok_or("Missing the matching front lens frame")?;
+                if first.1.abs_diff(pts) > crate::panorama_input::LENS_SYNC_TOLERANCE_NS {
+                    return Err(format!("Camera lens timestamps differ · {} ns and {pts} ns", first.1));
+                }
+            }
             timestamps.push((node, Some(pts)));
         }
         Ok((timestamps, uploaded))

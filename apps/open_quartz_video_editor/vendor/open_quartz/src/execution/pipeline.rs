@@ -256,6 +256,8 @@ pub struct FramePipeline {
     last_key: Option<(u64, u64)>,
     inference_ready: HashMap<String, FrameStamp>,
     input_versions: HashMap<String, u64>,
+    #[cfg(all(target_os = "ios", feature = "native-video"))]
+    external_video_pts: std::collections::BTreeMap<String, i64>,
     window: FrameWindow,
     frame_budget: Arc<crate::resources::FrameBudget>,
     budget_wake: Option<crate::resources::FrameWakeRegistration>,
@@ -267,7 +269,7 @@ impl FramePipeline {
         capabilities: PlaybackCapabilities,
     ) -> Self {
         let inference_available =
-            (cfg!(target_os = "macos") && render_device.info().backend == "Metal")
+            (cfg!(any(target_os = "macos", target_os = "ios")) && render_device.info().backend == "Metal")
                 || (cfg!(windows) && render_device.info().backend == "Dx12");
         let inference_sampler =
             Arc::new(render_device.device().create_sampler(&Default::default()));
@@ -282,7 +284,7 @@ impl FramePipeline {
         let mut videos = VideoSources::new();
         #[cfg(feature = "native-video")]
         videos.set_frame_budget(frame_budget.clone()).expect("new source set is empty");
-        #[cfg(all(target_os = "macos", feature = "native-video"))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
         render_device.set_videotoolbox_budget(frame_budget.clone()).expect("backend coordinator is shared");
         Self {
             render_device,
@@ -300,6 +302,8 @@ impl FramePipeline {
             last_key: None,
             inference_ready: HashMap::new(),
             input_versions: HashMap::new(),
+            #[cfg(all(target_os = "ios", feature = "native-video"))]
+            external_video_pts: std::collections::BTreeMap::new(),
             window: FrameWindow::default(),
             frame_budget,
             budget_wake: None,
@@ -323,7 +327,7 @@ impl FramePipeline {
         self.stable_previews.set_waker(waker.clone());
         self.selected_previews.set_waker(waker.clone());
         self.budget_wake = Some(self.frame_budget.register_waker(waker.clone()));
-        #[cfg(all(target_os = "macos", feature = "native-video"))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
         self.render_device.set_videotoolbox_waker(waker)?;
         Ok(())
     }
@@ -463,6 +467,32 @@ impl FramePipeline {
         })
     }
 
+    /// Imports an externally decoded CoreVideo surface into a graph input.
+    #[cfg(all(target_os = "ios", feature = "native-video"))]
+    pub fn upload_videotoolbox_input(
+        &mut self,
+        node_id: &str,
+        frame: &oq_media::VideoToolboxFrame,
+        pts_ns: i64,
+    ) -> Result<(), String> {
+        self.session.node_generation(node_id).map_err(runtime_error)?;
+        self.render_device.device().poll(wgpu::PollType::Poll).map_err(|error| error.to_string())?;
+        if !self.render_device.try_upload_videotoolbox(node_id, frame).map_err(|error| error.to_string())? {
+            // Import credits are held by GPU submissions. Wait only when the bounded
+            // import window fills, then retry against the current shared budget.
+            self.render_device.device().poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(1)),
+            }).map_err(|error| error.to_string())?;
+            self.render_device.upload_videotoolbox(node_id, frame).map_err(|error| error.to_string())?;
+        }
+        self.cancel_pending();
+        self.latest = None;
+        self.bump_input(node_id);
+        self.external_video_pts.insert(node_id.to_owned(), pts_ns);
+        self.session.mark_dirty(node_id).map_err(runtime_error)
+    }
+
     pub fn upload_image(
         &mut self,
         node_id: &str,
@@ -479,6 +509,8 @@ impl FramePipeline {
         self.render_device
             .upload_rgba(node_id, rgba, width, height)
             .map_err(|error| error.to_string())?;
+        #[cfg(all(target_os = "ios", feature = "native-video"))]
+        self.external_video_pts.remove(node_id);
         self.session.mark_dirty(node_id).map_err(runtime_error)
     }
 
@@ -487,6 +519,8 @@ impl FramePipeline {
         self.latest = None;
         self.bump_input(node_id);
         self.render_device.remove_texture(node_id);
+        #[cfg(all(target_os = "ios", feature = "native-video"))]
+        self.external_video_pts.remove(node_id);
         if self.session.node_generation(node_id).is_ok() {
             self.session
                 .mark_dirty(node_id)
@@ -849,6 +883,8 @@ impl FramePipeline {
             self.sync_video_nodes()?;
         }
         self.input_versions.clear();
+        #[cfg(all(target_os = "ios", feature = "native-video"))]
+        self.external_video_pts.clear();
         Ok(revision)
     }
 
@@ -1161,6 +1197,11 @@ impl FramePipeline {
                         #[cfg(all(windows, feature = "native-video-d3d12"))]
                         NativeVideoFrame::D3d12(frame) => render_device.upload_d3d12_yuv(node_id, frame).map(|_| true).map_err(|e| e.to_string()),
                     })? else { return Ok(None); };
+                #[cfg(target_os = "ios")]
+                let selected_pts = selected_pts.into_iter().chain(
+                    self.external_video_pts.iter().filter(|(id, _)| !excluded.contains(id))
+                        .map(|(id, pts)| (id.clone(), Some(*pts)))
+                ).collect::<Vec<_>>();
                 let mut paired = 0;
                 if let Some(graph) = self.session.graph.active_graph() {
                     for node in &graph.nodes {

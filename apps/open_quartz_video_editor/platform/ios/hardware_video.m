@@ -1,4 +1,4 @@
-#import <AVFoundation/AVFoundation.h>
+#import "media_asset.h"
 #import <TargetConditionals.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <stdint.h>
@@ -35,6 +35,27 @@ static int32_t HdrTransfer(CMFormatDescriptionRef format) {
     return 0;
 }
 
+typedef struct {
+    int32_t matrix, transfer, primaries;
+} VideoColor;
+
+static bool UsesHighBitDepth(CMFormatDescriptionRef format) {
+    NSDictionary *extensions = (__bridge NSDictionary *)CMFormatDescriptionGetExtensions(format);
+    NSNumber *depth = extensions[(__bridge NSString *)kCMFormatDescriptionExtension_BitsPerComponent];
+    NSDictionary *atoms = extensions[(__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms];
+    NSData *hevc = atoms[@"hvcC"];
+    // HEVCDecoderConfigurationRecord carries luma depth even on SDR Main 10.
+    return depth.intValue > 8 || HdrTransfer(format) != 0 ||
+        (hevc.length >= 18 && (((const uint8_t *)hevc.bytes)[17] & 7) != 0);
+}
+
+static CFStringRef BufferColor(CVPixelBufferRef pixel, CFStringRef key,
+                               CMFormatDescriptionRef format, CFStringRef extension) {
+    CFTypeRef value = CMFormatDescriptionGetExtension(format, extension);
+    if (!value) value = CVBufferGetAttachment(pixel, key, NULL);
+    return value && CFGetTypeID(value) == CFStringGetTypeID() ? (CFStringRef)value : NULL;
+}
+
 static int64_t TimeToNanoseconds(CMTime time) {
     return CMTimeConvertScale(time, 1000000000, kCMTimeRoundingMethod_RoundTowardZero).value;
 }
@@ -68,6 +89,7 @@ static void Decoded(void *context, void *frameContext, OSStatus status, VTDecode
     CMFormatDescriptionRef activeFormat;
     CVPixelBufferRef cached;
     VideoInfo info;
+    bool nativeSurface;
 }
 - (void)reset;
 - (BOOL)configure:(CMFormatDescriptionRef)format error:(char *)buffer size:(size_t)length;
@@ -108,7 +130,20 @@ static void Decoded(void *context, void *frameContext, OSStatus status, VTDecode
     NSDictionary *specification = requireHardware
         ? @{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES}
         : nil;
-    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(target)};
+    const bool full = fullRange && CFEqual(fullRange, kCFBooleanTrue);
+    NSDictionary *attributes;
+    if (nativeSurface) {
+        target = UsesHighBitDepth(format)
+            ? (full ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+            : (full ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        attributes = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(target),
+            (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
+        };
+    } else {
+        attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(target)};
+    }
     VTDecompressionOutputCallbackRecord callback = { .decompressionOutputCallback = Decoded };
     OSStatus status = VTDecompressionSessionCreate(kCFAllocatorDefault, format,
         (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, &callback, &session);
@@ -134,13 +169,23 @@ static void Decoded(void *context, void *frameContext, OSStatus status, VTDecode
 }
 @end
 
-void *oq_ios_video_open(const char *path, VideoInfo *info, char *buffer, size_t length) {
+void *oq_ios_video_open(const char *path, uint32_t track_id, bool nativeSurface, VideoInfo *info, char *buffer, size_t length) {
     @autoreleasepool {
         if (@available(iOS 17.0, *)) {
-            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithFileSystemRepresentation:path
-                isDirectory:NO relativeToURL:nil] options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+            AVURLAsset *asset = OQMediaAsset(path);
             OQHardwareVideo *video = [OQHardwareVideo new];
-            video->track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+            video->nativeSurface = nativeSurface;
+            NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+            if (track_id == 0) {
+                video->track = tracks.firstObject;
+            } else {
+                for (AVAssetTrack *track in tracks) {
+                    if ((uint32_t)track.trackID == track_id) {
+                        video->track = track;
+                        break;
+                    }
+                }
+            }
             AVSampleCursor *first = [video->track makeSampleCursorAtFirstSampleInDecodeOrder];
             if (!first) {
                 Error(buffer, length, @"No seekable video track");
@@ -198,8 +243,8 @@ static bool copy10Bit(CVPixelBufferRef image, uint8_t *rgba, size_t width, size_
     return true;
 }
 
-bool oq_ios_video_frame(void *handle, int64_t target_ns, uint8_t *rgba, size_t capacity,
-                        int64_t *pts_ns, char *buffer, size_t length) {
+static bool VideoFrameAt(void *handle, int64_t target_ns, uint8_t *rgba, size_t capacity,
+                         CVPixelBufferRef *surface, VideoColor *color, int64_t *pts_ns, char *buffer, size_t length) {
     @autoreleasepool {
         if (@available(iOS 17.0, *)) {
             OQHardwareVideo *video = (__bridge OQHardwareVideo *)handle;
@@ -283,6 +328,22 @@ bool oq_ios_video_frame(void *handle, int64_t target_ns, uint8_t *rgba, size_t c
             CVPixelBufferRef pixel = video->cached;
             size_t width = CVPixelBufferGetWidth(pixel), height = CVPixelBufferGetHeight(pixel);
             if (!rgba && width == video->info.width && height == video->info.height) {
+                if (surface) {
+                    if (!CVPixelBufferGetIOSurface(pixel)) {
+                        Error(buffer, length, @"VideoToolbox returned a surface that Metal cannot import");
+                        return false;
+                    }
+                    CMFormatDescriptionRef format = video->activeFormat;
+                    *color = (VideoColor) {
+                        CVYCbCrMatrixGetIntegerCodePointForString(BufferColor(pixel,
+                            kCVImageBufferYCbCrMatrixKey, format, kCMFormatDescriptionExtension_YCbCrMatrix)),
+                        CVTransferFunctionGetIntegerCodePointForString(BufferColor(pixel,
+                            kCVImageBufferTransferFunctionKey, format, kCMFormatDescriptionExtension_TransferFunction)),
+                        CVColorPrimariesGetIntegerCodePointForString(BufferColor(pixel,
+                            kCVImageBufferColorPrimariesKey, format, kCMFormatDescriptionExtension_ColorPrimaries))
+                    };
+                    *surface = CVPixelBufferRetain(pixel);
+                }
                 *pts_ns = TimeToNanoseconds(CMTimeSubtract(target.presentationTimeStamp, video->origin));
                 return true;
             }
@@ -321,6 +382,16 @@ bool oq_ios_video_frame(void *handle, int64_t target_ns, uint8_t *rgba, size_t c
         Error(buffer, length, @"Verified hardware decoding requires iOS 17");
         return false;
     }
+}
+
+bool oq_ios_video_frame(void *handle, int64_t target_ns, uint8_t *rgba, size_t capacity,
+                        int64_t *pts_ns, char *error, size_t size) {
+    return VideoFrameAt(handle, target_ns, rgba, capacity, NULL, NULL, pts_ns, error, size);
+}
+
+bool oq_ios_video_surface(void *handle, int64_t target_ns, CVPixelBufferRef *surface,
+                          VideoColor *color, int64_t *pts_ns, char *error, size_t size) {
+    return VideoFrameAt(handle, target_ns, NULL, 0, surface, color, pts_ns, error, size);
 }
 
 int32_t oq_ios_video_next_frame(void *handle, uint8_t *rgba, size_t capacity,

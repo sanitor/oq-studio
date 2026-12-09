@@ -37,7 +37,7 @@ pub struct GpuBackend {
     pub(crate) d3d12_yuv_converter: Arc<OnceLock<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>>,
     #[cfg(all(windows, feature = "native-video-precise-d3d12"))]
     pub(crate) d3d12_color_pipelines: std::sync::Mutex<std::collections::HashMap<u16, (wgpu::BindGroupLayout, wgpu::RenderPipeline)>>,
-    #[cfg(all(target_os = "macos", feature = "native-video"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
     pub(crate) videotoolbox_importer: OnceLock<Result<super::videotoolbox::VideoToolboxImporter, String>>,
 }
 
@@ -56,7 +56,7 @@ impl GpuBackend {
             d3d12_yuv_converter: Arc::new(OnceLock::new()),
             #[cfg(all(windows, feature = "native-video-precise-d3d12"))]
             d3d12_color_pipelines: Default::default(),
-            #[cfg(all(target_os = "macos", feature = "native-video"))]
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
             videotoolbox_importer: OnceLock::new(),
         }
     }
@@ -75,7 +75,7 @@ impl GpuBackend {
             d3d12_yuv_converter: Arc::new(OnceLock::new()),
             #[cfg(all(windows, feature = "native-video-precise-d3d12"))]
             d3d12_color_pipelines: Default::default(),
-            #[cfg(all(target_os = "macos", feature = "native-video"))]
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-video"))]
             videotoolbox_importer: OnceLock::new(),
         }
     }
@@ -108,7 +108,7 @@ impl GpuBackend {
 
     /// Attach external ownership to the actual native resource, not just the
     /// executor handle. wgpu queue/bind-group retention then retains the owner.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub(crate) fn leased_metal_texture(
         &self,
         texture: Arc<wgpu::Texture>,
@@ -155,7 +155,7 @@ impl GpuBackend {
         self.runtime_counters.target_allocations.fetch_add(1, Ordering::Relaxed);
         let mut target = self.create_target(width, height, format);
         let lease: Arc<dyn std::any::Any + Send + Sync> = Arc::new(credit);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             target.texture = self.leased_metal_texture(target.texture, lease.clone())?;
             target.view = Arc::new(target.texture.create_view(&Default::default()));

@@ -19,8 +19,9 @@ fn request_limits(request: &PreviewRequest, fps: Rational) -> Result<(FrameWindo
         let (width, height) = if crate::panorama_input::original_tracks(asset).is_some() {
             dual_lens = true;
             (3840, 3840)
-        } else if crate::panorama_input::preview_proxy(asset).is_some() {
-            (1664, 832)
+        } else if let Some(proxy) = crate::panorama_input::preview_proxy(asset) {
+            let [width, height] = proxy.size.unwrap_or([1664, 832]);
+            (width, height)
         } else { (asset.width, asset.height) };
         (w.max(width), h.max(height))
     });
@@ -247,7 +248,10 @@ fn publish(updates: &Mutex<Option<PreviewUpdate>>, wake: &FrameWake, request: &P
     let actual_pts_ns = image.as_ref().ok().and_then(|frame| frame.identity.content_stamp.as_ref().and_then(|stamp| stamp.media_pts_ns));
     #[cfg(any(target_os = "ios", target_os = "android"))]
     let actual_pts_ns = actual_pts_ns.or_else(|| {
-        if image.is_ok() && source_pts_ns.len() == 1 { source_pts_ns[0].1 } else { None }
+        let mut primary = source_pts_ns.iter()
+            .filter(|(node, _)| crate::panorama_input::primary_source(node).is_none());
+        let (_, pts) = primary.next()?;
+        if image.is_ok() && primary.next().is_none() { *pts } else { None }
     });
     if let Ok(mut slot) = updates.lock() {
         let replaced = slot.is_some();

@@ -208,6 +208,11 @@ pub use video_session::{ActualPipeline, FrameLease, HardwareFrame, Session};
 #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
 pub use video_session::HardwareFrame as VideoToolboxFrame;
 
+#[cfg(target_os = "ios")]
+mod ios_surface;
+#[cfg(target_os = "ios")]
+pub use ios_surface::VideoToolboxFrame;
+
 #[cfg(all(windows, feature = "d3d12"))]
 pub mod d3d12_encoder;
 

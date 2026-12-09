@@ -3,6 +3,7 @@ use crate::document::MediaAsset;
 use open_quartz::project::{Edge, Graph};
 
 pub(crate) const REAR_SOURCE: &str = "panorama-rear-video";
+pub(crate) const LENS_SYNC_TOLERANCE_NS: u64 = 1_000_000;
 
 pub(crate) fn original_tracks(asset: &MediaAsset) -> Option<[u32; 2]> {
     let panorama = asset.panorama.as_ref()?;
@@ -21,23 +22,29 @@ pub(crate) fn rear_source(front: &str) -> String {
     format!("{front}:{REAR_SOURCE}")
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn primary_source(rear: &str) -> Option<&str> {
+    let (front, suffix) = rear.rsplit_once(':')?;
+    (suffix == REAR_SOURCE).then_some(front)
+}
+
 pub(crate) fn configure(asset: &MediaAsset, graph: &mut Graph) -> Result<(), String> {
     let separate = original_tracks(asset).is_some();
-    if !separate && preview_proxy(asset).is_none() {
+    let proxy = preview_proxy(asset);
+    if !separate && proxy.is_none() {
         return Ok(());
     }
-    if cfg!(any(target_os = "ios", target_os = "android")) {
-        return Err("X4 source tracks are currently available in desktop Studio".into());
-    }
     let stitch = graph.nodes.iter_mut().find(|node| ClipPipeline::is_panorama_preview(node))
-        .ok_or("X4 footage requires its 360 Stitch node")?;
+        .ok_or("Panoramic footage requires its 360 Stitch node")?;
     let sample = "let color = textureSampleLevel(image, imageSampler, vec2f((local.x + side) * 0.5, local.y), 0.0);";
     if !stitch.data.shader_code.contains(sample) {
         return Err("360 Stitch is missing its calibrated lens sampling expression".into());
     }
     if !separate {
-        stitch.data.shader_code = stitch.data.shader_code.replace(sample,
-            "let color = textureSampleLevel(image, imageSampler, vec2f((local.x + 1.0 - side) * 0.5, local.y), 0.0);");
+        if proxy.is_some_and(|proxy| !proxy.left_is_first) {
+            stitch.data.shader_code = stitch.data.shader_code.replace(sample,
+                "let color = textureSampleLevel(image, imageSampler, vec2f((local.x + 1.0 - side) * 0.5, local.y), 0.0);");
+        }
         return Ok(());
     }
 
@@ -47,7 +54,7 @@ pub(crate) fn configure(asset: &MediaAsset, graph: &mut Graph) -> Result<(), Str
     if !graph.edges.iter().any(|edge| {
         edge.source == SOURCE_ID && edge.target == stitch_id && edge.target_handle == rear_port.id
     }) {
-        return Err("Connect the X4 source directly to 360 Stitch".into());
+        return Err("Connect the camera source directly to 360 Stitch".into());
     }
     rear_port.id = format!("{stitch_id}:rear-image");
     rear_port.label = "rearImage".into();
@@ -55,13 +62,17 @@ pub(crate) fn configure(asset: &MediaAsset, graph: &mut Graph) -> Result<(), Str
         "var color = textureSampleLevel(image, imageSampler, local, 0.0);\n         if side > 0.5 { color = textureSampleLevel(rearImage, rearImageSampler, local, 0.0); }");
     stitch.data.shader_code.push_str(
         "\n@group(0) @binding(18) var rearImage: texture_2d<f32>;\n         @group(0) @binding(19) var rearImageSampler: sampler;\n");
-    stitch.data.extra.insert("videoSyncToleranceNs".into(), serde_json::json!(1_000_000));
+    stitch.data.extra.insert("videoSyncToleranceNs".into(), serde_json::json!(LENS_SYNC_TOLERANCE_NS));
     stitch.data.inputs.push(rear_port.clone());
 
     let mut rear = graph.nodes.iter().find(|node| node.id == SOURCE_ID)
-        .ok_or("X4 clip source is missing")?.clone();
+        .ok_or("Panoramic clip source is missing")?.clone();
     rear.id = rear_source(SOURCE_ID);
-    let output = rear.data.outputs.first_mut().ok_or("X4 source has no texture output")?;
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        rear.data.input_mode = Some(open_quartz::project::InputMode::Image);
+    }
+    let output = rear.data.outputs.first_mut().ok_or("Panoramic source has no texture output")?;
     output.id = format!("{}:texture", rear.id);
     graph.edges.push(Edge {
         id: format!("{stitch_id}:rear-video"),

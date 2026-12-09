@@ -434,7 +434,7 @@ impl StableFramePool {
             drop(producer_lease);
             if let Some(waker) = waker { waker(); }
         });
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         let (texture, view) = {
             drop(view);
             leased_metal_texture(&self.backend, texture, lease.clone())?
@@ -469,7 +469,7 @@ impl StableFramePool {
 /// Slint Image clones only the wgpu texture, not GpuOutputHandle::lease. A native
 /// alias attaches that lease to the resource Slint really retains, including
 /// offscreen snapshots where a window's rendering notifier may not be invoked.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn leased_metal_texture(
     backend: &GpuBackend,
     texture: Arc<wgpu::Texture>,

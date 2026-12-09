@@ -1,10 +1,14 @@
 use crate::clip_pipeline::{ClipPipeline, SOURCE_ID};
-use crate::document::{EditorDocument, MediaAsset, PanoramaAsset, PanoramaProxy, Rational};
+#[cfg(any(windows, target_os = "macos"))]
+use crate::document::EditorDocument;
+use crate::document::{MediaAsset, PanoramaAsset, PanoramaProxy, Rational};
+use crate::panorama_media::{hardware_probe, CameraFrame, ImportError, TrackInfo};
 use crate::panorama_container::{video_tracks, VideoTrack};
 use crate::panorama_alignment::{estimate_roll, LENS_PREVIEW_SIZE};
 use crate::panorama_calibration::{read_x4_calibration, read_x4_record, LensCalibration};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn prepare(source: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let original = source.canonicalize()?;
     let tracks = crate::panorama_container::video_tracks(&original)?;
@@ -25,8 +29,6 @@ pub(crate) fn prepare(source: &Path) -> Result<PathBuf, Box<dyn std::error::Erro
     let _ = workspace.keep();
     Ok(path)
 }
-
-type ImportError = Box<dyn std::error::Error>;
 
 pub(crate) fn supports_tracks(tracks: &[VideoTrack]) -> bool {
     matches!(tracks, [front, rear] if [front.id, rear.id] == [1, 2])
@@ -55,7 +57,7 @@ pub(crate) fn import(
     if front.codec != "hevc" || rear.codec != "hevc"
         || front.time_base != rear.time_base || front.start_pts != rear.start_pts
         || front.average_frame_rate != rear.average_frame_rate
-        || front_frame.frame.pts_ns() != rear_frame.frame.pts_ns()
+        || front_frame.pts_ns() != rear_frame.pts_ns()
     {
         return Err("X4 lens tracks must share a HEVC picture clock and first timestamp".into());
     }
@@ -77,7 +79,7 @@ pub(crate) fn import(
         })
     };
     let fingerprint = crate::document::fingerprint(original)?;
-    let rear_roll = estimate_first_pair_roll(&lenses, &front_frame.frame, &rear_frame.frame)
+    let rear_roll = estimate_first_pair_roll(&lenses, &front_frame, &rear_frame)
         .unwrap_or(0.0);
     let pipeline = stitch_pipeline(original, &lenses, rear_roll)?;
     Ok(MediaAsset {
@@ -109,7 +111,7 @@ pub(crate) fn import(
 }
 
 fn estimate_first_pair_roll(
-    lenses: &[LensCalibration; 2], front: &oq_media::HardwareFrame, rear: &oq_media::HardwareFrame,
+    lenses: &[LensCalibration; 2], front: &CameraFrame, rear: &CameraFrame,
 ) -> Option<f64> {
     if !lenses.iter().all(|lens| lens.lens_type == 71) {
         return None;
@@ -123,19 +125,6 @@ fn estimate_first_pair_roll(
         pair.extend_from_slice(rear);
     }
     estimate_roll(lenses, &pair)
-}
-
-fn hardware_probe(path: &Path, track: u32) -> Result<(oq_media::SourceInfo, oq_media::FrameLease), ImportError> {
-    use std::sync::{atomic::AtomicBool, Arc};
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut session = oq_media::Session::open_track(path, track, cancel.clone())?;
-    let info = session.source_info().clone();
-    if !info.seekable || info.start_pts.is_none() || info.duration_pts.is_none_or(|duration| duration <= 0) {
-        return Err("Camera video requires seekable tracks with known timestamps and duration".into());
-    }
-    let frame = session.frame_at_ns_for_editing(0, 1, cancel)?
-        .ok_or("Camera track has no first hardware frame")?.frame;
-    Ok((info, frame))
 }
 
 fn matching_file(path: &Path, find_original: bool) -> Option<PathBuf> {
@@ -182,7 +171,7 @@ fn recording_identity(path: &Path) -> Result<RecordingIdentity, ImportError> {
 }
 
 fn validate_proxy(
-    path: &Path, identity: &RecordingIdentity, original: &oq_media::SourceInfo, duration: i64,
+    path: &Path, identity: &RecordingIdentity, original: &TrackInfo, duration: i64,
     original_audio: Option<&crate::document::AudioAsset>,
 ) -> Result<PanoramaProxy, ImportError> {
     if recording_identity(path)? != *identity {
@@ -196,7 +185,7 @@ fn validate_proxy(
     let (info, frame) = hardware_probe(path, track.id)?;
     if info.codec != "h264" || info.time_base != original.time_base
         || info.start_pts != original.start_pts || info.average_frame_rate != original.average_frame_rate
-        || info.duration_pts != Some(duration) || frame.frame.pts_ns() != Some(0)
+        || info.duration_pts != Some(duration) || frame.pts_ns() != Some(0)
     {
         return Err("LRV origin, frame rate or coverage differs from its X4 original".into());
     }
@@ -209,6 +198,11 @@ fn validate_proxy(
         path: path.to_string_lossy().into_owned(),
         fingerprint: crate::document::fingerprint(path)?,
         track: track.id,
+        left_is_first: false,
+        size: None,
+        hdr_transfer: frame.hdr_transfer(),
+        timing: None,
+        audio_offset_samples: None,
         audio_stream,
         online: true,
     })

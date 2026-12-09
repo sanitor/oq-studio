@@ -286,6 +286,7 @@ impl ClipPipeline {
 
     pub(crate) fn is_panorama_preview(node: &ProjectNode) -> bool {
         node.data.shader_code.starts_with("// OpenQuartz X4 calibrated preview\n")
+            || node.data.shader_code.starts_with("// OpenQuartz DJI calibrated preview\n")
     }
 
     pub(crate) fn set_panorama_output(node: &mut ProjectNode, width: u32, height: u32) {

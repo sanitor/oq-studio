@@ -159,10 +159,36 @@ pub struct PanoramaProxy {
     pub path: String,
     pub fingerprint: String,
     pub track: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_is_first: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_transfer: Option<HdrTransfer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<PanoramaProxyTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_offset_samples: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_stream: Option<usize>,
     #[serde(skip)]
     pub online: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PanoramaProxyTiming {
+    pub fps: Rational,
+    pub source_offset_ns: i64,
+    pub last_frame: u64,
+}
+
+impl PanoramaProxyTiming {
+    pub(crate) fn map_source_time(&self, source_ns: u64) -> Result<u64, String> {
+        let time = source_ns.saturating_add_signed(self.source_offset_ns);
+        let frame = self.fps.ns_to_frames_floor(time.saturating_add(1))?;
+        self.fps.frames_to_ns(frame.min(self.last_frame))
+    }
 }
 
 impl MediaAsset {
@@ -555,7 +581,7 @@ impl EditorDocument {
         if asset.camera_proxy() != Some(proxy) {
             self.transact(|data| {
                 let target = data.assets.iter_mut().find(|asset| asset.id == id)
-                    .and_then(|asset| asset.panorama.as_mut()).ok_or("X4 asset no longer exists")?;
+                    .and_then(|asset| asset.panorama.as_mut()).ok_or("Panoramic asset no longer exists")?;
                 target.camera_proxy = Some(proxy.clone());
                 Ok(())
             })?;
@@ -1223,6 +1249,8 @@ fn validate_timeline(data: &ProjectData) -> Result<(), String> {
                 front == 0 || rear == 0 || front == rear || source.original_fingerprint != asset.fingerprint
             }) || source.camera_proxy.as_ref().is_some_and(|proxy| {
                 source.original_tracks.is_none() || proxy.path.is_empty() || proxy.fingerprint.is_empty() || proxy.track == 0
+                    || proxy.size.is_some_and(|[width, height]| height == 0 || height.checked_mul(2) != Some(width))
+                    || proxy.timing.as_ref().is_some_and(|timing| timing.fps.frames_to_ns(timing.last_frame).is_err())
             }) {
                 return Err("Invalid panorama video tracks or camera proxy".into());
             }
@@ -1571,6 +1599,20 @@ pub fn new_id(kind: &str, revision: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panorama_proxy_maps_source_time_to_its_own_clock_and_holds_the_tail() {
+        let mut timing = PanoramaProxyTiming {
+            fps: Rational::new(25, 1).unwrap(),
+            source_offset_ns: 30_000_000,
+            last_frame: 10,
+        };
+        assert_eq!(timing.map_source_time(0).unwrap(), 0);
+        assert_eq!(timing.map_source_time(100_000_000).unwrap(), 120_000_000);
+        assert_eq!(timing.map_source_time(600_000_000).unwrap(), 400_000_000);
+        timing.source_offset_ns = -30_000_000;
+        assert_eq!(timing.map_source_time(20_000_000).unwrap(), 0);
+    }
     #[test]
     fn still_image_edits_only_affect_sequence_time() {
         let mut doc = EditorDocument::default();

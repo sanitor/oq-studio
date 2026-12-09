@@ -118,11 +118,11 @@ impl AudioMix {
                     .iter()
                     .find(|asset| asset.id == clip.asset_id)
                     .ok_or("Audio asset is missing")?;
-                let (path, stream) = if asset.online {
-                    (&asset.path, asset.audio.as_ref().ok_or("Audio stream is missing")?.stream)
+                let (path, stream, offset) = if asset.online {
+                    (&asset.path, asset.audio.as_ref().ok_or("Audio stream is missing")?.stream, 0)
                 } else if let Some(proxy) = asset.camera_proxy().filter(|_| allow_camera_proxy) {
                     let Some(stream) = proxy.audio_stream else { continue; };
-                    (&proxy.path, stream)
+                    (&proxy.path, stream, proxy.audio_offset_samples.unwrap_or(0))
                 } else {
                     return Err(format!("Audio media offline: {} — use Relink", asset.name));
                 };
@@ -137,6 +137,7 @@ impl AudioMix {
                                 "Audio crossfade start is outside the supported range"
                             })?,
                         )
+                        .and_then(|source| source.checked_add(offset))
                         .ok_or("Audio crossfade source sample overflow")?,
                     speed_percent: interval.speed_percent,
                     path: PathBuf::from(path),

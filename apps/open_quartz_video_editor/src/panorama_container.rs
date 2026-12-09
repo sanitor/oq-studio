@@ -127,19 +127,51 @@ fn video_track(reader: &mut (impl Read + Seek), track: &Atom) -> io::Result<Opti
 
 /// Read just the movie and track headers. Large video payloads are skipped.
 pub(crate) fn video_tracks(path: &Path) -> io::Result<Vec<VideoTrack>> {
+    let (mut file, boxes) = movie_boxes(path)?;
+    boxes.iter().filter(|atom| &atom.kind == b"trak")
+        .filter_map(|track| video_track(&mut file, track).transpose())
+        .collect()
+}
+
+fn movie_boxes(path: &Path) -> io::Result<(File, Vec<Atom>)> {
     let mut file = File::open(path)?;
     let end = file.metadata()?.len();
     while let Some(atom) = read_atom(&mut file, end)? {
         if &atom.kind == b"moov" {
-            return children(&mut file, &atom)?
-                .iter()
-                .filter(|atom| &atom.kind == b"trak")
-                .filter_map(|track| video_track(&mut file, track).transpose())
-                .collect();
+            let boxes = children(&mut file, &atom)?;
+            return Ok((file, boxes));
         }
         file.seek(SeekFrom::Start(atom.end))?;
     }
     Err(invalid("Missing MP4 movie metadata"))
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn camera_track_format(path: &Path, id: u32) -> io::Result<(VideoTrack, &'static str, u32)> {
+    let (mut file, movie) = movie_boxes(path)?;
+    for track in movie.iter().filter(|atom| &atom.kind == b"trak") {
+        let Some(video) = video_track(&mut file, track)? else { continue };
+        if video.id != id { continue; }
+        let child = |file: &mut File, atom, kind: &[u8; 4]| -> io::Result<Atom> {
+            children(file, atom)?.into_iter().find(|child| &child.kind == kind)
+                .ok_or_else(|| invalid("Missing camera sample table"))
+        };
+        let media = child(&mut file, track, b"mdia")?;
+        let information = child(&mut file, &media, b"minf")?;
+        let table = child(&mut file, &information, b"stbl")?;
+        let entries = children(&mut file, &table)?;
+        let description = entries.iter().find(|atom| &atom.kind == b"stsd")
+            .ok_or_else(|| invalid("Missing camera sample description"))?;
+        let codec = match &description.read::<4>(&mut file, 12)? {
+            b"hvc1" | b"hev1" => "hevc",
+            b"avc1" | b"avc3" => "h264",
+            _ => return Err(invalid("Unsupported panorama codec")),
+        };
+        let samples = entries.iter().find(|atom| &atom.kind == b"stsz" || &atom.kind == b"stz2")
+            .ok_or_else(|| invalid("Missing camera sample count"))?;
+        return Ok((video, codec, u32::from_be_bytes(samples.read(&mut file, 8)?)));
+    }
+    Err(invalid("Missing camera video track"))
 }
 
 pub(crate) fn check_import(path: &Path) -> Result<(), String> {

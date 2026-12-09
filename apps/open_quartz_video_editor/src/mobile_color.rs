@@ -1,15 +1,24 @@
+#[cfg(target_os = "android")]
 use crate::document::{HdrTransfer, MediaAsset};
 use crate::delivery::ExportColor;
+#[cfg(target_os = "android")]
 use open_quartz::operators::CameraLog;
 use open_quartz::project::{Edge, Graph, NodeFactoryRequest};
 
+#[cfg(target_os = "android")]
 pub(super) fn convert_sources<'a>(
     graph: &mut Graph,
     sources: impl Iterator<Item = (String, &'a MediaAsset, u64)>,
     managed: bool,
 ) -> Result<(), String> {
-    for (source, asset, _) in sources {
-        let code = match asset.hdr_transfer {
+    for (source, asset) in sources.flat_map(|(source, asset, _)| {
+        let rear = crate::panorama_input::original_tracks(asset)
+            .map(|_| (crate::panorama_input::rear_source(&source), asset));
+        std::iter::once((source, asset)).chain(rear)
+    }) {
+        let transfer = crate::panorama_input::preview_proxy(asset)
+            .map_or(asset.hdr_transfer, |proxy| proxy.hdr_transfer);
+        let code = match transfer {
             Some(transfer) => conversion(transfer, managed),
             None if asset.camera_log.is_some() => camera_source(asset.camera_log.unwrap(), managed),
             None if managed => managed_sdr_source(),
@@ -42,6 +51,7 @@ pub(super) fn convert_sources<'a>(
     Ok(())
 }
 
+#[cfg(target_os = "android")]
 fn camera_source(profile: CameraLog, managed: bool) -> String {
     // The platform video decoder supplies range-expanded RGB. Reconstitute the
     // 10-bit legal-range code used by the Sony S-Log3 inverse transfer.
@@ -93,6 +103,7 @@ fn camera_source(profile: CameraLog, managed: bool) -> String {
     "#, open_quartz::operators::WGSL_COLOR_TRANSFORMS)
 }
 
+#[cfg(target_os = "android")]
 fn managed_sdr_source() -> String {
     format!("{}{}", open_quartz::operators::WGSL_COLOR_TRANSFORMS, r#"
         @group(0) @binding(0) var pixels: texture_2d<f32>;
@@ -168,6 +179,7 @@ fn delivery_shader(color: ExportColor) -> String {
     "#)
 }
 
+#[cfg(target_os = "android")]
 fn conversion(transfer: HdrTransfer, managed: bool) -> String {
     let decode = match transfer {
         HdrTransfer::Pq => r#"

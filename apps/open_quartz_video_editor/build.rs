@@ -2,6 +2,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
         let source = "platform/ios/hardware_video.m";
         println!("cargo:rerun-if-changed={source}");
+        println!("cargo:rerun-if-changed=platform/ios/media_asset.h");
         let titles = "platform/ios/title_raster.m";
         println!("cargo:rerun-if-changed={titles}");
         println!("cargo:rustc-link-lib=framework=CoreText");
