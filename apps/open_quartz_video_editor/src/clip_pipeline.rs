@@ -153,6 +153,12 @@ impl ClipPipeline {
                     return Err(format!("Node {} has invalid input ports", node.id));
                 }
                 let is_connected = self.graph.edges.iter().any(|edge| edge.target == node.id && edge.target_handle == port.id);
+                if is_connected && crate::panorama_motion::uses_attitude(node)
+                    && (crate::panorama_motion::is_motion_control(&port.label)
+                        || crate::panorama_motion::is_internal(&port.label))
+                {
+                    return Err("Panorama motion is driven by the clip and its keyframes".into());
+                }
                 if crate::color_lut::is_embedded(node) && port.label == crate::color_lut::DATA_PORT {
                     if is_connected {
                         return Err("The embedded LUT data port cannot be connected manually".into());

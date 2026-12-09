@@ -14,15 +14,40 @@ fn playback_limits(width: u32, height: u32, fps: Rational) -> Result<(FrameWindo
     }, StableFrameBudget { max_frames: high + 2, max_bytes: stable_bytes }))
 }
 fn request_limits(request: &PreviewRequest, fps: Rational) -> Result<(FrameWindowConfig, StableFrameBudget), String> {
+    let mut dual_lens = false;
     let (width, height) = request.sources().fold((request.width, request.height), |(w, h), (_, asset, _)| {
-        (w.max(asset.width), h.max(asset.height))
+        let (width, height) = if crate::panorama_input::original_tracks(asset).is_some() {
+            dual_lens = true;
+            (3840, 3840)
+        } else if crate::panorama_input::preview_proxy(asset).is_some() {
+            (1664, 832)
+        } else { (asset.width, asset.height) };
+        (w.max(width), h.max(height))
     });
-    let (window, mut stable) = playback_limits(width, height, fps)?;
-    if request.managed_output && !request.managed_view {
+    let (mut window, mut stable) = playback_limits(width, height, fps)?;
+    let hdr = request.managed_output && !request.managed_view;
+    let output_bytes = u64::from(request.width) * u64::from(request.height) * 4;
+    let preview_bytes = output_bytes * if hdr { 2 } else { 1 };
+    let lens_slots = (1024_u64 * 1024 * 1024).checked_div(preview_bytes).unwrap_or(0).min(8) as usize;
+    if dual_lens && lens_slots >= 5 {
+        // Absorb short decoder stalls in both eyes. Keep the display pool
+        // sized to the stitched output rather than the individual lens size.
+        window.high_water = lens_slots - 2;
+        window.low_water = window.high_water - 2;
+        window.prefill = window.high_water.min(4);
+        window.max_span_ns = fps.frames_to_ns(window.high_water as u64 + 1)?.max(1);
+        window.max_bytes = 1024 * 1024 * 1024;
+        window.max_surfaces = 18;
+        stable = StableFrameBudget {
+            max_frames: lens_slots,
+            max_bytes: output_bytes * lens_slots as u64,
+        };
+    }
+    if hdr {
         stable.max_bytes *= 2;
-        if stable.max_bytes > 1024 * 1024 * 1024 {
-            return Err("Full-resolution HDR outputs exceed the bounded 1 GiB preview pool".into());
-        }
+    }
+    if stable.max_bytes > 1024 * 1024 * 1024 {
+        return Err("Full-resolution outputs exceed the bounded 1 GiB preview pool".into());
     }
     Ok((window, stable))
 }
@@ -97,8 +122,7 @@ impl PlaybackSession {
     }
     fn source_times(&self, frame: u64) -> Result<(u64, BTreeMap<String, u64>), String> {
         let Some(project) = &self.project else {
-            return Ok((self.request.source_ns, self.request.sources()
-                .map(|(node, _, time)| (node, time)).collect()));
+            return Ok((self.request.source_ns, self.request.media_times()));
         };
         sequence_source_times(project, &self.request, frame)
     }
@@ -124,13 +148,22 @@ impl PlaybackSession {
 pub(super) fn configuration(request: &PreviewRequest) -> Result<PreviewConfiguration, String> {
     let mut sources = BTreeMap::new();
     for (node, asset, _) in request.sources() {
+        if let Some(proxy) = crate::panorama_input::preview_proxy(asset) {
+            sources.insert(node, (proxy.path.clone(), proxy.fingerprint.clone(), Some(proxy.track)));
+            continue;
+        }
         if !asset.online {
             let track = request.layers.iter().find(|layer| composition::source_id(&layer.clip_id) == node)
                 .map_or("", |layer| layer.track_name.as_str());
             return Err(format!("{track} Media offline: {} — use Relink", asset.name));
         }
         let interpretation = asset.camera_log.map_or(0, |profile| profile.index());
-        sources.insert(node, (asset.path.clone(), format!("{}:{interpretation}", asset.fingerprint)));
+        let signature = format!("{}:{interpretation}", asset.fingerprint);
+        let front = if let Some([front, rear]) = crate::panorama_input::original_tracks(asset) {
+            sources.insert(crate::panorama_input::rear_source(&node), (asset.path.clone(), signature.clone(), Some(rear)));
+            Some(front)
+        } else { None };
+        sources.insert(node, (asset.path.clone(), signature, front));
     }
     let mut images = BTreeMap::new();
     collect_images(request, "", &mut images)?;
@@ -193,11 +226,11 @@ pub(super) fn prepare_region(
         }
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    for (node, (path, _)) in &key.sources {
+    for (node, (path, _, track)) in &key.sources {
         if (_discontinuity && node == SOURCE_ID)
             || configured.as_ref().and_then(|previous| previous.sources.get(node)) != key.sources.get(node) {
-            prepared.stage_video(node, NativeVideoConfig { kind: NativeVideoSourceKind::File,
-                source: path.clone(), looping: false, playback_rate: 1.0 }, false)?;
+            prepared.stage_video_track(node, NativeVideoConfig { kind: NativeVideoSourceKind::File,
+                source: path.clone(), looping: false, playback_rate: 1.0 }, false, *track)?;
             opened += 1;
         }
     }
@@ -205,12 +238,12 @@ pub(super) fn prepare_region(
 }
 
 fn prewarm(graph: &mut PreparedNativeGraph, request: &PreviewRequest, epoch: u64) -> Result<(), String> {
-    let times = request.sources().map(|(node, _, time)| (node, time)).collect();
+    let times = request.media_times();
     graph.prewarm_videos_with_source_times(request.source_ns, epoch, &times)?;
     Ok(())
 }
 
-fn publish(updates: &Mutex<Option<PreviewUpdate>>, request: &PreviewRequest, epoch: u64, frame: u64, image: Result<StableFrame, String>, source_pts_ns: Vec<(String, Option<i64>)>, cpu_copy_bytes: u64) -> bool {
+fn publish(updates: &Mutex<Option<PreviewUpdate>>, wake: &FrameWake, request: &PreviewRequest, epoch: u64, frame: u64, image: Result<StableFrame, String>, source_pts_ns: Vec<(String, Option<i64>)>, cpu_copy_bytes: u64) -> bool {
     let actual_pts_ns = image.as_ref().ok().and_then(|frame| frame.identity.content_stamp.as_ref().and_then(|stamp| stamp.media_pts_ns));
     #[cfg(any(target_os = "ios", target_os = "android"))]
     let actual_pts_ns = actual_pts_ns.or_else(|| {
@@ -224,12 +257,18 @@ fn publish(updates: &Mutex<Option<PreviewUpdate>>, request: &PreviewRequest, epo
             (layer.track_name.clone(), pts)
         }).collect();
         *slot = Some(PreviewUpdate { ticket: request.ticket, revision: request.revision, epoch, frame, image, actual_pts_ns, layer_pts_ns, cpu_copy_bytes });
+        drop(slot);
+        if !replaced {
+            if let Ok(callback) = wake.lock() {
+                if let Some(callback) = callback.as_ref() { callback(); }
+            }
+        }
         return replaced;
     }
     false
 }
 fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, configured: &mut Option<PreviewConfiguration>,
-    epoch: &mut u64, sequence: &mut u64, stats: &mut PreviewProgress, updates: &Mutex<Option<PreviewUpdate>>,
+    epoch: &mut u64, sequence: &mut u64, stats: &mut PreviewProgress, updates: &Mutex<Option<PreviewUpdate>>, wake: &FrameWake,
     #[cfg(any(target_os = "ios", target_os = "android"))] mobile_video: &mut crate::mobile_video::PreviewSources,
 ) -> Result<bool, String> {
     // Preparation/prewarm cannot commit or mutate the current clip's graph.
@@ -323,12 +362,17 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
     }
     let elapsed = session.elapsed_ns();
     stats.frame = session.position_at(elapsed); stats.preparing = session.clock.is_none();
-    if session.clock.is_some() {
+    // The wider dual-lens window can absorb a short event-loop stall. Keep
+    // due frames in order until the monitor takes the in-flight output.
+    let preserve_due_frames = session.config.high_water > 3;
+    let display_pending = preserve_due_frames && updates.lock().map_or(true, |slot| slot.is_some());
+    if session.clock.is_some() && !display_pending {
         let mut selected: Option<ReadyFrame> = None;
         // Only ready/due frames in this clip epoch coalesce, never future work.
         while session.ready.front().is_some_and(|frame| frame.image.ready.is_ready() && frame.metadata.is_due(elapsed)) {
             if selected.is_some() { stats.dropped += 1; }
             selected = session.ready.pop_front();
+            if preserve_due_frames { break; }
         }
         if let Some(selected) = selected {
             if stats.frame >= session.end && session.end < session.duration {
@@ -337,7 +381,7 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
                 if elapsed.saturating_sub(selected.metadata.deadline_ns) >= session.fps.frames_to_ns(1)? { stats.late += 1; }
                 stats.presented += 1;
                 let copied = if selected.metadata.mobile_upload_bytes > 0 { selected.metadata.mobile_upload_bytes } else { stats.cpu_copy_bytes };
-                if publish(updates, &session.request, *epoch, selected.metadata.frame, Ok(selected.image), selected.source_pts_ns, copied) { stats.coalesced += 1; }
+                if publish(updates, wake, &session.request, *epoch, selected.metadata.frame, Ok(selected.image), selected.source_pts_ns, copied) { stats.coalesced += 1; }
             }
         }
     }
@@ -351,6 +395,9 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
             return Ok(true);
         }
         if session.elapsed_ns() < session.fps.frames_to_ns(session.end.saturating_sub(session.start_frame))? { return Ok(false); }
+        if preserve_due_frames && updates.lock().map_or(true, |slot| slot.is_some()) {
+            return Ok(false);
+        }
         if let Some(error) = session.warm_error.take() { return Err(error); }
         if let Some(warm) = session.warm.take() {
             if let Ok(mut slot) = updates.lock() { slot.take(); }
@@ -365,7 +412,7 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
     Ok(false)
 }
 pub(super) fn run(render: RenderDevice, validation_receiver: mpsc::Receiver<PipelineValidation>, updates: Arc<Mutex<Option<PreviewUpdate>>>,
-    latest: Arc<Mutex<Option<PreviewCommand>>>, closed: Arc<AtomicBool>, progress: Arc<Mutex<PreviewProgress>>,
+    wake: FrameWake, latest: Arc<Mutex<Option<PreviewCommand>>>, closed: Arc<AtomicBool>, progress: Arc<Mutex<PreviewProgress>>,
     delivered: Arc<AtomicU64>, coalesced: Arc<AtomicU64>) {
     let mut pipeline = FramePipeline::from_render_device(render, PlaybackCapabilities { data_paths: vec![] });
     let owner = thread::current();
@@ -421,14 +468,14 @@ pub(super) fn run(render: RenderDevice, validation_receiver: mpsc::Receiver<Pipe
             }
         }
         if let Some(session) = &mut current {
-            match worker_step(&mut pipeline, session, &mut configured, &mut epoch, &mut sequence, &mut stats, &updates,
+            match worker_step(&mut pipeline, session, &mut configured, &mut epoch, &mut sequence, &mut stats, &updates, &wake,
                 #[cfg(any(target_os = "ios", target_os = "android"))]
                 &mut mobile_video,
             ) {
                 Ok(true) => { current = None; }
                 Ok(false) => {}
                 Err(error) => {
-                    publish(&updates, &session.request, epoch, stats.frame, Err(error), Vec::new(), stats.cpu_copy_bytes);
+                    publish(&updates, &wake, &session.request, epoch, stats.frame, Err(error), Vec::new(), stats.cpu_copy_bytes);
                     pipeline.cancel_pending(); while pipeline.poll_completion().is_some() {}
                     current = None; stats.playing = false; stats.preparing = false;
                 }
@@ -457,7 +504,8 @@ pub(super) fn run(render: RenderDevice, validation_receiver: mpsc::Receiver<Pipe
         if let Ok(mut progress) = progress.lock() { *progress = published; }
         // Commands and native/GPU/budget callbacks wake this same parked owner.
         let wait = current.as_ref().map_or(Duration::from_millis(50), |session| {
-            if session.pending.is_empty() {
+            if session.pending.is_empty()
+                && (session.config.high_water <= 3 || updates.lock().is_ok_and(|slot| slot.is_none())) {
                 if let Some(frame) = session.ready.front().filter(|frame| frame.image.ready.is_ready()) {
                     return Duration::from_nanos(frame.metadata.deadline_ns.saturating_sub(session.elapsed_ns()))
                         .clamp(Duration::from_micros(100), Duration::from_millis(50));

@@ -1005,13 +1005,26 @@ async function parameterControls() {
       { description: 'updated perspective field of view' });
     const drag = await button('Drag panorama to reframe');
     await client.drag(drag, { x: drag.absolutePosition.x + drag.size.width / 2 - 30, y: drag.absolutePosition.y + drag.size.height / 2 + 10 });
+    if (Object.hasOwn(x4.data.uniforms, 'Heading_Lock')) {
+      await client.activate(await revealInspector('Heading lock', 'Switch'));
+      const horizon = await client.waitFor(async () => {
+        const control = await revealInspector('Horizon lock', 'Switch');
+        return control.accessibleEnabled ? control : false;
+      }, { description: 'independent horizon switch' });
+      await client.activate(horizon);
+    }
     const savedPath = join(output, 'panorama-parameters.oqvideo.json');
     await fileAction('SAVE AS', savedPath, 'Save project');
     await waitState('Project saved');
     const saved = JSON.parse(await readFile(savedPath, 'utf8')).data;
     const uniforms = graphFor(saved, media.name).nodes.find(node => node.id === x4.id).data.uniforms;
     assert.equal(uniforms.Perspective, 1);
-    assert.equal(uniforms.Horizon_Lock, false);
+    if (Object.hasOwn(x4.data.uniforms, 'Heading_Lock')) {
+      assert.equal(uniforms.Heading_Lock, true);
+      assert.equal(uniforms.Horizon_Lock, true);
+    } else {
+      assert.equal(uniforms.Horizon_Lock, false);
+    }
     assert.equal(uniforms.Horizontal_FOV, 75);
     assert.notEqual(uniforms.Yaw, 0);
     assert.notEqual(uniforms.Pitch, 0);

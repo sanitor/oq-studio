@@ -10,12 +10,11 @@ const blendBelt: f32 = STITCH_BLEND_BELT;
 @group(0) @binding(5) var<uniform> Pitch: f32;
 @group(0) @binding(6) var<uniform> Stabilization: f32;
 @group(0) @binding(7) var<uniform> Horizon_Lock: u32;
-@group(0) @binding(8) var<uniform> MotionX: f32;
-@group(0) @binding(9) var<uniform> MotionY: f32;
-@group(0) @binding(10) var<uniform> MotionZ: f32;
-@group(0) @binding(11) var<uniform> GravityX: f32;
-@group(0) @binding(12) var<uniform> GravityY: f32;
-@group(0) @binding(13) var<uniform> GravityZ: f32;
+@group(0) @binding(8) var<uniform> Heading_Lock: u32;
+@group(0) @binding(9) var<uniform> AttitudeX: f32;
+@group(0) @binding(10) var<uniform> AttitudeY: f32;
+@group(0) @binding(11) var<uniform> AttitudeZ: f32;
+@group(0) @binding(12) var<uniform> AttitudeW: f32;
 
 fn rotate_x(direction: vec3f, a: f32) -> vec3f {
     return vec3f(direction.x, cos(a)*direction.y - sin(a)*direction.z, sin(a)*direction.y + cos(a)*direction.z);
@@ -75,17 +74,14 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
         direction = normalize(vec3f(centered.x * scale, -centered.y * scale / outputAspect, 1.0));
     }
     direction = rotate_y(rotate_x(direction, -radians(Pitch)), radians(Yaw));
-    let stabilization = clamp(Stabilization, 0.0, 1.0);
-    let up = vec3f(GravityX, GravityY, GravityZ);
-    if Horizon_Lock != 0u && length(up) > 0.5 {
-        let vertical = normalize(up);
-        let heading = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(vertical.z) > 0.999);
-        let right = normalize(cross(vertical, heading));
-        direction = mat3x3f(right, vertical, cross(right, vertical))
-            * rotate_y(direction, -MotionY * stabilization);
-    } else {
-        direction = rotate_z(rotate_y(rotate_x(direction, -MotionX * stabilization),
-            -MotionY * stabilization), -MotionZ * stabilization);
+    // The clip clock bakes the three motion controls into a single attitude
+    // track. Normalize the interpolated components before sampling both eyes.
+    let attitude = vec4f(AttitudeX, AttitudeY, AttitudeZ, AttitudeW);
+    if (Heading_Lock != 0u || Horizon_Lock != 0u || Stabilization > 0.0)
+        && dot(attitude, attitude) > 0.25 {
+        let q = normalize(attitude);
+        let swing = 2.0 * cross(q.xyz, direction);
+        direction += q.w * swing + cross(q.xyz, swing);
     }
     // Keep zero yaw facing the front lens, then express the ray in the rig basis.
     let body = vec3f(-direction.z, -direction.x, -direction.y);

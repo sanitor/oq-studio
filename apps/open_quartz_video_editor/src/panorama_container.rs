@@ -154,7 +154,7 @@ pub(crate) fn check_import(path: &Path) -> Result<(), String> {
         let tracks = video_tracks(path)
             .map_err(|error| format!("Cannot read camera video tracks: {error}"))?;
         if tracks.len() > 1 {
-            return Err("This panoramic original has multiple lens tracks. Studio does not yet import them as a stitched clip.".into());
+            return Err("This panoramic original has multiple lens tracks in an unsupported camera format or recording mode.".into());
         }
     }
     Ok(())

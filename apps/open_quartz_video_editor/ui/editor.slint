@@ -600,6 +600,7 @@ export component EditorWindow inherits Window {
     in property <bool> proxy_building;
     in property <bool> proxy_can_prepare_batch;
     in property <bool> proxy_can_prepare;
+    in property <bool> camera_proxy_available;
     in property <string> proxy_status;
     in property <bool> recovery_available;
     in property <bool> previous_available;
@@ -828,6 +829,7 @@ export component EditorWindow inherits Window {
     callback pipeline_corrector_event(string, string, string, string);
     callback project_action(string);
     callback import_media(); callback asset_select(string); callback add_to_timeline();
+    callback preview_frame_available();
     in property <int> selection_size;
     private property <int> group_preview_delta;
     in property <[MarkerRow]> markers;
@@ -963,7 +965,7 @@ export component EditorWindow inherits Window {
             { label: "Prepare proxy", key: "prepare-proxy", enabled: root.proxy_can_prepare && !root.proxy_building },
             { label: "Prepare all proxies", key: "prepare-proxy-batch", enabled: root.proxy_can_prepare_batch && !root.proxy_building },
             { label: "Cancel proxy", key: "cancel-proxy", enabled: root.proxy_building },
-            { label: "Toggle original / proxy preview", key: "toggle-proxies", enabled: root.proxy_mode || root.proxy_can_prepare },
+            { label: "Toggle original / proxy preview", key: "toggle-proxies", enabled: root.proxy_mode || root.proxy_can_prepare || root.camera_proxy_available },
         ]; }
         return [];
     }
@@ -2197,7 +2199,7 @@ export component EditorWindow inherits Window {
                                 ToolButton { label: "Import files"; symbol: ActionSymbol.track-add; clicked => { root.project_action("import-files"); } }
                                 ToolButton { label: "IMPORT"; symbol: ActionSymbol.import-file; tooltip-text: "Import media"; clicked => { root.project_action("import"); } }
                             }
-                            if !root.mobile_ui && (root.proxy_can_prepare || root.proxy_building || root.proxy_mode): VerticalLayout {
+                            if !root.mobile_ui && (root.proxy_can_prepare || root.proxy_building || root.proxy_mode || root.camera_proxy_available): VerticalLayout {
                                 padding-left: 8px; padding-right: 8px; spacing: 4px;
                                 HorizontalLayout {
                                     spacing: 4px;

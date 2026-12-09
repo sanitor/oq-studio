@@ -195,6 +195,10 @@ impl Proxies {
     }
 
     pub fn apply(&self, asset: &mut MediaAsset) {
+        if let Some(panorama) = &mut asset.panorama {
+            panorama.preview_proxy = self.enabled || !asset.online;
+            return;
+        }
         if !asset.proxy_eligible() { return; }
         if let Some(entry) = self.entry(asset) {
             asset.path = entry.path.to_string_lossy().into_owned();
@@ -207,12 +211,7 @@ impl Proxies {
 
     pub fn project(&self, project: &ProjectData) -> ProjectData {
         let mut project = project.clone();
-        if self.enabled {
-            project
-                .assets
-                .iter_mut()
-                .for_each(|asset| self.apply(asset));
-        }
+        project.assets.iter_mut().for_each(|asset| self.apply(asset));
         project
     }
 }
@@ -333,7 +332,7 @@ fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Res
 
 #[cfg(any(target_os = "macos", windows))]
 fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Result<(), String> {
-    let encoder = crate::media::proxy_encoder_path()?;
+    let encoder = crate::media::hardware_encoder_path()?;
     let (width, height) = proxy_extent(asset);
     #[cfg(windows)]
     if width > 640 || height > 360 {

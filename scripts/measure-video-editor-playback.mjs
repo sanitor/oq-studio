@@ -14,6 +14,8 @@ const [binaryArg, projectArg, outputArg, secondsArg = '6'] = process.argv.slice(
 assert(binaryArg && projectArg && outputArg, 'Usage: node scripts/measure-video-editor-playback.mjs <ui-automation-binary> <project.oqvideo.json> <output-dir> [seconds]');
 const seconds = Number(secondsArg);
 assert(Number.isFinite(seconds) && seconds >= 1 && seconds <= 120, 'Measure 1–120 seconds');
+const pollMs = Number(process.env.VIDEO_EDITOR_PLAYBACK_POLL_MS ?? 8);
+assert(Number.isFinite(pollMs) && pollMs >= 1 && pollMs <= 1000, 'Set VIDEO_EDITOR_PLAYBACK_POLL_MS to 1–1000');
 const binary = resolve(binaryArg), project = resolve(projectArg), output = resolve(outputArg);
 const file = JSON.parse(await readFile(project, 'utf8'));
 await mkdir(output, { recursive: true });
@@ -35,7 +37,7 @@ const exited = new Promise((accept, reject) => {
 const client = new SlintUiClient(`http://127.0.0.1:${port}/mcp`, { timeoutMs: 30_000 });
 const launchedAt = performance.now();
 const report = {
-  binary, project, requestedSeconds: seconds,
+  binary, project, requestedSeconds: seconds, pollMs,
   sequence: { width: file.data.width, height: file.data.height, fps: file.data.fps },
   videoTracks: file.data.tracks?.length ?? 1,
   videoClips: file.data.tracks?.reduce((count, track) => count + track.clips.length, 0) ?? file.data.clips.length,
@@ -85,11 +87,25 @@ try {
       if (metrics) report.metrics.push({ ms: performance.now() - started, ...metrics });
       nextMetricMs += 100;
     }
-    await delay(8);
+    await delay(pollMs);
   }
   const firstRunning = report.metrics.find(metrics => metrics.playing && !metrics.preparing);
   report.sampledPrefillMs = firstRunning?.ms ?? null;
   report.finalMetrics = await readMetrics();
+  const steady = report.metrics.filter(metrics =>
+    metrics.ticket === firstRunning?.ticket && metrics.playing && !metrics.preparing &&
+    metrics.ms >= firstRunning.ms + 1000);
+  if (steady.length > 1) {
+    const first = steady[0], last = steady.at(-1);
+    const elapsed = (last.ms - first.ms) / 1000;
+    const displayed = last.displayed - first.displayed;
+    report.steady = {
+      seconds: elapsed, displayed, fps: displayed / elapsed,
+      published: last.presented - first.presented,
+      late: last.late - first.late, dropped: last.dropped - first.dropped,
+      coalesced: last.coalesced - first.coalesced,
+    };
+  }
   const pause = await client.byLabel('PAUSE', { role: 'Button' });
   if (pause.length) await client.click(pause[0]);
   report.finalStatus = await state();
@@ -144,5 +160,5 @@ try {
   await writeFile(join(output, 'application.log'), stdout + stderr);
   await writeFile(join(output, 'measurement.json'), JSON.stringify(report, null, 2));
 }
-console.log(JSON.stringify({ passed: report.passed, ...report.summary, finalMetrics: report.finalMetrics, error: report.error, finalStatus: report.finalStatus, output }, null, 2));
+console.log(JSON.stringify({ passed: report.passed, ...report.summary, steady: report.steady, finalMetrics: report.finalMetrics, error: report.error, finalStatus: report.finalStatus, output }, null, 2));
 if (!report.passed || report.forcedShutdown || report.exit?.code !== 0) process.exitCode = 1;

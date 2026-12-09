@@ -1,18 +1,45 @@
 #[cfg(any(windows, target_os = "macos"))]
+use crate::panorama_attitude::{cross, track_heading};
+use crate::panorama_attitude::{heading_only, stabilized_view, Rotation};
+#[cfg(any(windows, target_os = "macos"))]
 use crate::panorama_calibration::{read_x4_record, varint};
+use open_quartz::project::{Curve, ProjectNode, UniformAnimationKey};
 #[cfg(any(windows, target_os = "macos"))]
 use std::io::{self, Read, Seek};
 
 pub(crate) const POSE_KEY: &str = "x4PreviewAttitude";
-pub(crate) const INTERNAL: [&str; 6] = [
+const LEGACY_INTERNAL: [&str; 6] = [
     "MotionX", "MotionY", "MotionZ", "GravityX", "GravityY", "GravityZ",
 ];
+const ATTITUDE: [&str; 4] = ["AttitudeX", "AttitudeY", "AttitudeZ", "AttitudeW"];
+const CONTROLS: [&str; 3] = ["Stabilization", "Horizon_Lock", "Heading_Lock"];
+
+pub(crate) fn is_internal(name: &str) -> bool {
+    LEGACY_INTERNAL.contains(&name) || ATTITUDE.contains(&name)
+}
+
+pub(crate) fn is_motion_control(name: &str) -> bool {
+    CONTROLS.contains(&name)
+}
+
+pub(crate) fn uses_attitude(node: &ProjectNode) -> bool {
+    node.data
+        .inputs
+        .iter()
+        .any(|port| port.label == "AttitudeW")
+        && node
+            .data
+            .shader_code
+            .starts_with("// OpenQuartz X4 calibrated preview\n")
+}
 
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Pose {
     pub time: f64,
     pub shake: [f32; 3],
     pub up: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<[f32; 4]>,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -21,7 +48,7 @@ fn invalid() -> io::Error {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn fields(mut data: &[u8], mut visit: impl FnMut(u64, u64, &[u8])) -> io::Result<()> {
+pub(crate) fn fields(mut data: &[u8], mut visit: impl FnMut(u64, u64, &[u8])) -> io::Result<()> {
     while !data.is_empty() {
         let tag = varint(&mut data).ok_or_else(invalid)?;
         let (number, length) = match tag & 7 {
@@ -45,11 +72,6 @@ fn fields(mut data: &[u8], mut visit: impl FnMut(u64, u64, &[u8])) -> io::Result
 fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
     let length = v.iter().map(|x| x * x).sum::<f64>().sqrt();
     (length > 1e-6 && length.is_finite()).then(|| v.map(|x| x / length))
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-fn cross([x, y, z]: [f64; 3], [a, b, c]: [f64; 3]) -> [f64; 3] {
-    [y * c - z * b, z * a - x * c, x * b - y * a]
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -103,6 +125,8 @@ pub(crate) fn read_poses(reader: &mut (impl Read + Seek), path: &str) -> io::Res
     let mut last = None;
     let mut up = None;
     let mut shake = [0.0; 3];
+    let mut heading = None;
+    let mut previous_heading = None;
     for reading in readings {
         let (Some(accel), Some(gyro)) = (reading.accl, reading.gyro) else {
             continue;
@@ -139,6 +163,15 @@ pub(crate) fn read_poses(reader: &mut (impl Read + Seek), path: &str) -> io::Res
                 prediction + weight * (measured_up.unwrap_or(reference)[i] - prediction)
             }));
         }
+        if let Some(up) = up {
+            // A telemetry gap has no angular measurements to integrate.
+            heading = Some(track_heading(
+                heading,
+                velocity,
+                if dt > 0.050 { 0.0 } else { dt },
+                up,
+            ));
+        }
         shake = std::array::from_fn(|i| (shake[i] + velocity[i] * dt) * (-dt / 0.22).exp());
         while let Some(exposure) = exposure_times.next_if(|value| *value <= time) {
             if let Some(up) = up {
@@ -148,10 +181,12 @@ pub(crate) fn read_poses(reader: &mut (impl Read + Seek), path: &str) -> io::Res
                 {
                     continue;
                 }
+                previous_heading = heading.map(|value| value.packed(previous_heading));
                 poses.push(Pose {
                     time: exposure,
                     shake: shake.map(|x| x as f32),
                     up: up.map(|x| x as f32),
+                    heading: previous_heading,
                 });
             }
         }
@@ -174,19 +209,174 @@ pub(crate) fn apply_clock(
     let Ok(poses) = serde_json::from_value::<Vec<Pose>>(data.clone()) else {
         return;
     };
-    for (index, name) in INTERNAL.into_iter().enumerate() {
+    let to_timeline = |time| timeline_start + (time - source_start) / speed;
+    if uses_attitude(node) {
+        bake_attitude(node, &poses, to_timeline);
+        return;
+    }
+    for (index, name) in LEGACY_INTERNAL.into_iter().enumerate() {
         let keys = poses
             .iter()
-            .map(|pose| open_quartz::project::UniformAnimationKey {
-                time: timeline_start + (pose.time - source_start) / speed,
+            .map(|pose| UniformAnimationKey {
+                time: to_timeline(pose.time),
                 value: if index < 3 {
                     pose.shake[index]
                 } else {
                     pose.up[index - 3]
                 },
-                curve: open_quartz::project::Curve::Linear,
+                curve: Curve::Linear,
             })
             .collect();
+        node.data.uniform_animations.insert(name.to_owned(), keys);
+    }
+}
+
+fn scalar_at(keys: &[UniformAnimationKey], fallback: f32, time: f64) -> f64 {
+    let next = keys.partition_point(|key| key.time <= time);
+    match (
+        next.checked_sub(1).and_then(|left| keys.get(left)),
+        keys.get(next),
+    ) {
+        (Some(left), Some(right)) => {
+            let t = left
+                .curve
+                .apply((time - left.time) / (right.time - left.time));
+            f64::from(left.value) * (1.0 - t) + f64::from(right.value) * t
+        }
+        (Some(key), None) | (None, Some(key)) => f64::from(key.value),
+        (None, None) => f64::from(fallback),
+    }
+}
+
+fn sample_pose(poses: &[Pose], time: f64) -> Pose {
+    let right = poses.partition_point(|pose| pose.time <= time);
+    match (
+        right.checked_sub(1).and_then(|left| poses.get(left)),
+        poses.get(right),
+    ) {
+        (Some(a), Some(b)) => {
+            let t = ((time - a.time) / (b.time - a.time)) as f32;
+            let lerp = |a, b| a + (b - a) * t;
+            Pose {
+                time,
+                shake: std::array::from_fn(|i| lerp(a.shake[i], b.shake[i])),
+                up: std::array::from_fn(|i| lerp(a.up[i], b.up[i])),
+                heading: a
+                    .heading
+                    .zip(b.heading)
+                    .map(|(a, b)| std::array::from_fn(|i| lerp(a[i], b[i]))),
+            }
+        }
+        (Some(pose), None) | (None, Some(pose)) => pose.clone(),
+        (None, None) => Pose::default(),
+    }
+}
+
+fn bake_attitude(node: &mut ProjectNode, poses: &[Pose], to_timeline: impl Fn(f64) -> f64) {
+    let (Some(first), Some(last)) = (poses.first(), poses.last()) else {
+        return;
+    };
+    let reference = poses
+        .iter()
+        .find_map(|pose| pose.heading.and_then(Rotation::from_packed));
+    let [strength, horizon, heading] = CONTROLS.map(|name| {
+        let default = node
+            .data
+            .uniforms
+            .get(name)
+            .and_then(|value| {
+                value
+                    .as_f64()
+                    .or_else(|| value.as_bool().map(|v| f64::from(v)))
+            })
+            .unwrap_or_default() as f32;
+        let keys = node
+            .data
+            .uniform_animations
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        (default, keys)
+    });
+    if [strength, horizon, heading]
+        .iter()
+        .all(|(value, keys)| *value == 0.0 && keys.is_empty())
+    {
+        for name in ATTITUDE {
+            node.data.uniform_animations.remove(name);
+        }
+        return;
+    }
+    let heading_used = heading.0 >= 0.5 || heading.1.iter().any(|key| key.value >= 0.5);
+    let start = to_timeline(first.time);
+    let end = to_timeline(last.time);
+    let source_span = last.time - first.time;
+    let mut extra_times = Vec::new();
+    // Preserve Hold transitions exactly, even between two camera exposures.
+    for (default, keys) in [strength, horizon, heading] {
+        for key in keys.iter().skip(1) {
+            let before = key.time.next_down();
+            if before.is_finite()
+                && (scalar_at(keys, default, before) - f64::from(key.value)).abs() > 1e-6
+            {
+                extra_times.push((before, true));
+            }
+            extra_times.push((key.time, false));
+        }
+    }
+    let mut sample_times: Vec<_> = poses
+        .iter()
+        .map(|pose| (to_timeline(pose.time), false))
+        .collect();
+    sample_times.extend(extra_times);
+    sample_times.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    sample_times.dedup_by(|a, b| a.0 == b.0);
+
+    let mut previous = None;
+    let mut last_twist = 0.0;
+    let mut channels: [Vec<UniformAnimationKey>; 4] =
+        std::array::from_fn(|_| Vec::with_capacity(sample_times.len()));
+    for (time, cut_after) in sample_times {
+        // Use the clip's source clock, including retimes and trim offsets.
+        let source_time = if end > start {
+            first.time + (time - start) / (end - start) * source_span
+        } else {
+            first.time
+        };
+        let pose = sample_pose(poses, source_time);
+        let amount = scalar_at(strength.1, strength.0, time).clamp(0.0, 1.0);
+        let level = scalar_at(horizon.1, horizon.0, time) >= 0.5;
+        let lock_heading = scalar_at(heading.1, heading.0, time) >= 0.5;
+        let shake = pose.shake.map(f64::from);
+        // Track the twist even when the user animates the heading switch off,
+        // keeping the inversion fallback continuous across the split.
+        let fixed = pose
+            .heading
+            .filter(|_| heading_used)
+            .and_then(Rotation::from_packed)
+            .zip(reference)
+            .map(|(current, reference)| {
+                let correction = heading_only(current, reference, shake, amount, &mut last_twist);
+                if level {
+                    current
+                } else {
+                    correction
+                }
+            });
+        let rotation = if lock_heading { fixed } else { None }
+            .unwrap_or_else(|| stabilized_view(shake, pose.up.map(f64::from), amount, level));
+        let packed = rotation.normalized().packed(previous);
+        previous = Some(packed);
+        let curve = if cut_after {
+            Curve::Hold
+        } else {
+            Curve::Linear
+        };
+        for (channel, value) in channels.iter_mut().zip(packed) {
+            channel.push(UniformAnimationKey { time, value, curve });
+        }
+    }
+    for (name, keys) in ATTITUDE.into_iter().zip(channels) {
         node.data.uniform_animations.insert(name.to_owned(), keys);
     }
 }
@@ -198,6 +388,76 @@ mod tests {
         assert_eq!(super::x4_imu_to_view([1.0, 0.0, 0.0]), [0.0, -1.0, 0.0]);
         assert_eq!(super::x4_imu_to_view([0.0, 1.0, 0.0]), [1.0, 0.0, 0.0]);
         assert_eq!(super::x4_imu_to_view([0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn the_attitude_track_holds_an_animated_heading_switch_at_the_clip_clock() {
+        use super::*;
+        use crate::clip_pipeline::{ClipPipeline, SOURCE_ID};
+
+        let mut pipeline = ClipPipeline::default();
+        let node_id = pipeline
+            .add_serial(
+                SOURCE_ID,
+                r#"// OpenQuartz X4 calibrated preview
+@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var imageSampler: sampler;
+@group(0) @binding(2) var<uniform> Heading_Lock: u32;
+@group(0) @binding(3) var<uniform> AttitudeW: f32;
+@fragment fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
+    return textureSample(image, imageSampler, uv);
+}"#,
+                "test",
+            )
+            .unwrap();
+        let mut node = pipeline
+            .graph()
+            .nodes
+            .iter()
+            .find(|node| node.id == node_id)
+            .unwrap()
+            .clone();
+        let up = [0.0, 1.0, 0.0];
+        let first = Rotation::IDENTITY;
+        let last = Rotation::from_rotation_vector([0.0, -1.0, 0.0]);
+        let poses = [(0.0, first), (1.0, last)].map(|(time, value)| Pose {
+            time,
+            up,
+            shake: [0.0; 3],
+            heading: Some(value.packed(None)),
+        });
+        node.data
+            .extra
+            .insert(POSE_KEY.into(), serde_json::to_value(poses).unwrap());
+        node.data.uniform_animations.insert(
+            "Heading_Lock".into(),
+            vec![
+                UniformAnimationKey {
+                    time: 10.0,
+                    value: 0.0,
+                    curve: Curve::Hold,
+                },
+                UniformAnimationKey {
+                    time: 10.2,
+                    value: 1.0,
+                    curve: Curve::Hold,
+                },
+                UniformAnimationKey {
+                    time: 10.45,
+                    value: 0.0,
+                    curve: Curve::Hold,
+                },
+            ],
+        );
+        // Source frame zero maps to 9.9 on a clip trimmed by 0.2s at 200%.
+        apply_clock(&mut node, 10.0, 0.2, 2.0);
+        let y = &node.data.uniform_animations["AttitudeY"];
+        assert!((y[0].time - 9.9).abs() < 1e-10);
+        assert_eq!(scalar_at(y, 0.0, 10.199), 0.0);
+        assert!(scalar_at(y, 0.0, 10.2) < -0.29);
+        assert!(scalar_at(y, 0.0, 10.44) < -0.47);
+        assert_eq!(scalar_at(y, 0.0, 10.45), 0.0);
+        assert!(!node.data.uniform_animations.contains_key("MotionY"));
     }
 
     #[test]

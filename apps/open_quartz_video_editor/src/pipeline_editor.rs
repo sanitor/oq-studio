@@ -464,8 +464,8 @@ impl Controller {
                 return Err("Parameter is connected".into());
             }
             if ClipPipeline::is_panorama_preview(&node)
-                && (crate::panorama_motion::INTERNAL.contains(&name)
-                    || (matches!(name, "Stabilization" | "Horizon_Lock") && !node.data.extra.contains_key(crate::panorama_motion::POSE_KEY)))
+                && (crate::panorama_motion::is_internal(name)
+                    || (crate::panorama_motion::is_motion_control(name) && !node.data.extra.contains_key(crate::panorama_motion::POSE_KEY)))
             {
                 return Err("Parameter is supplied by the source".into());
             }
@@ -692,7 +692,7 @@ impl Controller {
         let mut last_group = String::new();
         for port in &node.data.inputs {
             if uniform_shape(port.data_type).is_none()
-                || (panorama && crate::panorama_motion::INTERNAL.contains(&port.label.as_str()))
+                || (panorama && crate::panorama_motion::is_internal(&port.label))
             {
                 continue;
             }
@@ -716,7 +716,7 @@ impl Controller {
                 value:literal.into(), connected,valid:error.is_empty(),error:error.into(),
                 typed: use_control, control, hidden,
                 target: target.clone().into(),
-                unavailable: panorama && matches!(port.label.as_str(), "Stabilization" | "Horizon_Lock")
+                unavailable: panorama && crate::panorama_motion::is_motion_control(&port.label)
                     && !node.data.extra.contains_key(crate::panorama_motion::POSE_KEY),
             });
         }

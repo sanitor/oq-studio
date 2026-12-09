@@ -115,7 +115,15 @@ fn composition(request: &PreviewRequest, clock: Option<NodeClock>) -> Result<Gra
         bindings.push_str(&format!("@group(0) @binding({}) var<uniform> iTime:f32;\n", slots.len() * 4));
     }
     for (index, layer) in slots.iter().enumerate() {
-        let clip = layer.pipeline.graph();
+        let mut converted;
+        let clip = match &layer.source {
+            LayerSource::Video { asset, .. } if asset.panorama.is_some() => {
+                converted = layer.pipeline.graph().clone();
+                crate::panorama_input::configure(asset, &mut converted)?;
+                &converted
+            }
+            _ => layer.pipeline.graph(),
+        };
         let namespace = |id: &str| namespace(&layer.clip_id, id);
         let nested = if let LayerSource::Nested { request, clock: step, .. } = &layer.source {
             let mut child_clock = clock.clone().unwrap_or(NodeClock {
@@ -161,13 +169,8 @@ fn composition(request: &PreviewRequest, clock: Option<NodeClock>) -> Result<Gra
             if node.id == SOURCE_ID && nested.is_some() { continue; }
             let mut node = node.clone();
             crate::clip_pipeline::ClipPipeline::set_panorama_output(&mut node, request.width, request.height);
-            if let Some((start, source_start)) = layer.panorama_clock {
-                crate::panorama_motion::apply_clock(&mut node,
-                    (i128::from(start) - i128::from(origin)) as f64 / 1e9,
-                    source_start as f64 / 1e9, f64::from(layer.speed_percent) / 100.0);
-            }
             node.data.clock = clock.clone();
-            if node.id == SOURCE_ID {
+            if node.id == SOURCE_ID || node.id == crate::panorama_input::rear_source(SOURCE_ID) {
                 if let LayerSource::Video { asset, .. } = &layer.source {
                     node.data.managed_color = request.managed_output;
                     node.data.camera_log = asset.camera_log;
@@ -195,6 +198,11 @@ fn composition(request: &PreviewRequest, clock: Option<NodeClock>) -> Result<Gra
                         }
                     }).collect());
                 }
+            }
+            if let Some((start, source_start)) = layer.panorama_clock {
+                crate::panorama_motion::apply_clock(&mut node,
+                    (i128::from(start) - i128::from(origin)) as f64 / 1e9,
+                    source_start as f64 / 1e9, f64::from(layer.speed_percent) / 100.0);
             }
             if node.id == SOURCE_ID && (cfg!(any(target_os = "ios", target_os = "android"))
                 || !matches!(layer.source, LayerSource::Video { .. })) {

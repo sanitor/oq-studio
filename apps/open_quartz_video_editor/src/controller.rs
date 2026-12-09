@@ -253,6 +253,21 @@ impl Controller {
         window.set_project_status(description.into());
         Self::connect(&this, window);
         Self::connect_pipeline(&this, window);
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let controller = Rc::downgrade(&this);
+            window.on_preview_frame_available(move || {
+                if let Some(controller) = controller.upgrade() {
+                    if let Ok(mut controller) = controller.try_borrow_mut() {
+                        controller.present_preview_update();
+                    }
+                }
+            });
+            let window = window.as_weak();
+            this.borrow().preview.set_frame_wake(move || {
+                let _ = window.upgrade_in_event_loop(|window| window.invoke_preview_frame_available());
+            });
+        }
         let weak = Rc::downgrade(&this);
         this.borrow().timer.start(
             slint::TimerMode::Repeated,
@@ -712,7 +727,7 @@ impl Controller {
     }
 
     fn place_asset(&mut self, id: &str, track: &str, start: Option<u64>) {
-        if !self.document.asset(id).is_some_and(|asset| asset.online) {
+        if !self.document.asset(id).is_some_and(MediaAsset::can_preview) {
             self.status("Selected media is offline and cannot be placed on the timeline");
             return;
         }
@@ -744,7 +759,7 @@ impl Controller {
 
     fn place_at_playhead(&mut self, insert: bool) {
         let Some(asset) = self.selected_asset.clone() else { return };
-        if !self.document.asset(&asset).is_some_and(|asset| asset.online && asset.has_visual()) {
+        if !self.document.asset(&asset).is_some_and(|asset| asset.can_preview() && asset.has_visual()) {
             return;
         }
         self.pause();
@@ -806,7 +821,7 @@ impl Controller {
         let sender = self.io_send.clone();
         self.status("Importing and validating media…");
         std::thread::spawn(move || {
-            let _ = sender.send(IoResult::Import(generation, crate::media::probe(&path)));
+            let _ = sender.send(IoResult::Import(generation, crate::media::import(&path)));
         });
     }
     fn import_files(&mut self, paths: Vec<PathBuf>) {
@@ -816,7 +831,7 @@ impl Controller {
         let sender = self.io_send.clone();
         self.status(format!("Importing {} files…", paths.len()));
         std::thread::spawn(move || {
-            let media = paths.into_iter().map(|path| crate::media::probe(&path)
+            let media = paths.into_iter().map(|path| crate::media::import(&path)
                 .map_err(|error| format!("{} · {error}", path.display()))).collect();
             let _ = sender.send(IoResult::BatchImport(generation, media));
         });
@@ -1173,15 +1188,18 @@ impl Controller {
         state.status("Choose a local file…");
         let weak_window = state.window.clone();
         let selected = run_reentrant_native_dialog(state, || {
+            const MEDIA_EXTENSIONS: &[&str] = &[
+                "mp4", "mov", "m4v", "mkv", "insv", "lrv", "wav", "m4a", "aac", "png", "jpg", "jpeg",
+            ];
             if kind == "import-files" {
                 return rfd::FileDialog::new()
-                    .add_filter("Supported media", &["mp4", "mov", "m4v", "mkv", "wav", "m4a", "aac", "png", "jpg", "jpeg"])
+                    .add_filter("Supported media", MEDIA_EXTENSIONS)
                     .pick_files();
             }
             let selected = match kind {
             "relink-folder" => rfd::FileDialog::new().set_title("Find offline originals").pick_folder(),
             "import" => rfd::FileDialog::new()
-                .add_filter("Supported media", &["mp4", "mov", "m4v", "mkv", "wav", "m4a", "aac", "png", "jpg", "jpeg"])
+                .add_filter("Supported media", MEDIA_EXTENSIONS)
                 .pick_file(),
             "lut" => rfd::FileDialog::new()
                 .add_filter("3D CUBE look-up table", &["cube"])
@@ -1870,6 +1888,7 @@ impl Controller {
                 .filter(|asset| asset.proxy_eligible()).take(2).count() == 2);
             window.set_proxy_can_prepare(self.selected_asset.as_deref().and_then(|id| self.document.asset(id))
                 .is_some_and(|asset| asset.proxy_eligible()));
+            window.set_camera_proxy_available(self.document.data.assets.iter().any(|asset| asset.camera_proxy().is_some()));
         }
     }
 
@@ -1890,7 +1909,7 @@ impl Controller {
             return;
         }
         let Some(asset) = self.selected_asset.as_deref().and_then(|id| self.document.asset(id))
-            .filter(|asset| asset.has_video() && asset.online && self.asset_preview) else { return; };
+            .filter(|asset| asset.has_video() && asset.can_preview() && self.asset_preview) else { return; };
         let id = asset.id.clone();
         let Ok(duration) = asset.source_duration_frames(self.document.data.fps) else { return; };
         if duration == 0 { return; }
@@ -1936,7 +1955,7 @@ impl Controller {
             window.set_camera_angles(ModelRc::new(VecModel::from(angles)));
         }
         let source = self.selected_asset.as_deref().and_then(|id| self.document.asset(id))
-            .filter(|asset| asset.online && asset.has_video() && self.asset_preview)
+            .filter(|asset| asset.can_preview() && asset.has_video() && self.asset_preview)
             .and_then(|asset| {
                 let duration = asset.source_duration_frames(self.document.data.fps).ok()?;
                 (duration > 0).then(|| (self.source_state(&asset.id), duration, asset.audio.is_some()))
@@ -2393,16 +2412,33 @@ impl Controller {
                 IoResult::Import(generation, result) if generation == self.generation => {
                     self.busy = false;
                     match result {
-                        Ok(asset) => {
-                            let id = asset.id.clone();
-                            match self.document.add_asset(asset) {
-                                Ok(()) => {
+                        Ok(mut asset) => {
+                            let use_proxy = asset.take_proxy_preference();
+                            let name = asset.name.clone();
+                            let imported: Result<String, String> = (|| {
+                                if use_proxy {
+                                    if let Some(id) = self.document.attach_existing_camera_proxy(&asset)? {
+                                        return Ok(id);
+                                    }
+                                }
+                                let id = asset.id.clone();
+                                self.document.add_asset(asset)?;
+                                Ok(id)
+                            })();
+                            match imported {
+                                Ok(id) => {
+                                    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
+                                    if use_proxy {
+                                        self.proxies.enabled = true;
+                                        self.set_proxy_status("Camera proxy preview enabled".into());
+                                    }
                                     self.selected_asset = Some(id);
                                     self.asset_preview = true;
                                     self.selected_clip = None;
                                     self.extra_selection.clear();
                                     self.selected_audio = None;
                                     self.requested = None;
+                                    self.status(format!("Imported {name}"));
                                     self.refresh();
                                     self.request_preview();
                                 }
@@ -2415,13 +2451,23 @@ impl Controller {
                 IoResult::BatchImport(generation, results) if generation == self.generation => {
                     self.busy = false;
                     let mut failures = Vec::new();
+                    let mut use_proxy = false;
                     let assets = results.into_iter().filter_map(|result| match result {
-                        Ok(asset) => Some(asset),
+                        Ok(mut asset) => {
+                            use_proxy |= asset.take_proxy_preference();
+                            Some(asset)
+                        }
                         Err(error) => { failures.push(error); None }
                     }).collect::<Vec<_>>();
                     let count = assets.len();
                     match self.document.add_assets(assets) {
                         Ok(added) => {
+                            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
+                            if use_proxy {
+                                self.proxies.enabled = true;
+                                self.requested = None;
+                                self.set_proxy_status("Camera proxy preview enabled".into());
+                            }
                             if let Some(id) = added.last() {
                                 self.selected_asset = Some(id.clone());
                                 self.selected_clip = None;
@@ -2429,6 +2475,9 @@ impl Controller {
                                 self.selected_audio = None;
                                 self.asset_preview = true;
                                 self.requested = None;
+                                self.refresh();
+                                self.request_preview();
+                            } else if use_proxy {
                                 self.refresh();
                                 self.request_preview();
                             }
@@ -2545,11 +2594,19 @@ impl Controller {
                 }
             }
         }
+        self.present_preview_update();
+        self.refresh_timeline_window();
+    }
+
+    fn present_preview_update(&mut self) {
         if let Some(update) = self.preview.take_update() {
-            let current_clip = !self.playing || self.document.clip_at(update.frame).map(|clip| &clip.id)
+            let progress_epoch = self.preview.progress().epoch;
+            // The worker releases due frames before the UI clock's next tick.
+            let current_clip = !self.playing || update.frame >= self.playhead
+                || self.document.clip_at(update.frame).map(|clip| &clip.id)
                 == self.document.clip_at(self.playhead).map(|clip| &clip.id);
             if update.ticket == self.ticket && update.revision == self.document.revision
-                && update.epoch >= progress.epoch && (current_clip || update.image.is_err()) {
+                && update.epoch >= progress_epoch && (current_clip || update.image.is_err()) {
                 match update.image {
                     Ok(frame) => {
                         let frame = match self.hdr_monitor.present(&self.backend, frame) {
@@ -2638,8 +2695,8 @@ impl Controller {
                 }
             }
         }
-        self.refresh_timeline_window();
     }
+
     fn refresh_timeline_window(&mut self) {
         if !self.timeline_window_dirty || self.timeline_capture.is_some() { return; }
         self.timeline_window_dirty = false;
@@ -2860,7 +2917,7 @@ impl Controller {
                     id: asset.id.clone().into(),
                     name: asset.name.clone().into(),
                     details: asset_details(asset).into(),
-                    online: asset.online,
+                    online: asset.can_preview(),
                     selected: self.selected_asset.as_ref() == Some(&asset.id),
                     thumbnail: thumbnail.map(|t| t.image.clone()).unwrap_or_default(),
                     has_thumbnail: thumbnail.is_some(),
@@ -2884,7 +2941,7 @@ impl Controller {
         let tracks = &self.document.data.tracks;
         window.set_can_place_visual(tracks.iter().any(|track| track.id == self.selected_track && !track.subtitles)
             && self.selected_asset.as_ref().and_then(|id| self.document.asset(id))
-            .is_some_and(|asset| asset.online && asset.has_visual()));
+            .is_some_and(|asset| asset.can_preview() && asset.has_visual()));
         window.set_can_roll_end(self.selected_clip.as_ref().is_some_and(|id| self.document.can_roll_end(id)));
         window.set_can_dissolve_end(self.selected_clip.as_ref().is_some_and(|id| self.document.can_dissolve_end(id)));
         let dissolves: Vec<_> = tracks.iter().enumerate().flat_map(|(lane, track)| {

@@ -51,6 +51,17 @@ impl AudioMix {
         cancel: Arc<AtomicBool>,
         samples: Option<&Range<u64>>,
     ) -> Result<Option<Self>, String> {
+        Self::with_media_policy(project, cancel, samples, false)
+    }
+
+    pub(crate) fn preview(project: &ProjectData, cancel: Arc<AtomicBool>) -> Result<Option<Self>, String> {
+        Self::with_media_policy(project, cancel, None, true)
+    }
+
+    fn with_media_policy(
+        project: &ProjectData, cancel: Arc<AtomicBool>, samples: Option<&Range<u64>>,
+        allow_camera_proxy: bool,
+    ) -> Result<Option<Self>, String> {
         let has_audio_track = project.audio_tracks.iter().any(|track| !track.clips.is_empty());
         let mut nested = Vec::new();
         for track in project.tracks.iter().filter(|track| track.visible) {
@@ -69,7 +80,7 @@ impl AudioMix {
                 let range = u64::try_from(first / 100).map_err(|_| "Nested audio offset overflow")?
                     ..u64::try_from(last.div_ceil(100) + 1).map_err(|_| "Nested audio end overflow")?;
                 let child = project.sequence_project(id)?;
-                if let Some(mixer) = Self::new(&child, cancel.clone(), Some(&range))? {
+                if let Some(mixer) = Self::with_media_policy(&child, cancel.clone(), Some(&range), allow_camera_proxy)? {
                     nested.push(NestedMix { mixer: Box::new(mixer), start, end, source, speed: clip.speed_percent });
                 }
             }
@@ -107,14 +118,14 @@ impl AudioMix {
                     .iter()
                     .find(|asset| asset.id == clip.asset_id)
                     .ok_or("Audio asset is missing")?;
-                if !asset.online {
+                let (path, stream) = if asset.online {
+                    (&asset.path, asset.audio.as_ref().ok_or("Audio stream is missing")?.stream)
+                } else if let Some(proxy) = asset.camera_proxy().filter(|_| allow_camera_proxy) {
+                    let Some(stream) = proxy.audio_stream else { continue; };
+                    (&proxy.path, stream)
+                } else {
                     return Err(format!("Audio media offline: {} — use Relink", asset.name));
-                }
-                let stream = asset
-                    .audio
-                    .as_ref()
-                    .ok_or("Audio stream is missing")?
-                    .stream;
+                };
                 clips.push(MixClip {
                     track: track_index,
                     start,
@@ -128,7 +139,7 @@ impl AudioMix {
                         )
                         .ok_or("Audio crossfade source sample overflow")?,
                     speed_percent: interval.speed_percent,
-                    path: PathBuf::from(&asset.path),
+                    path: PathBuf::from(path),
                     stream,
                     gain: track.gain * clip.gain,
                     fade_in: clip.fade_in,

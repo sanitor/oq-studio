@@ -124,7 +124,7 @@ pub fn asset_request(asset: MediaAsset, ticket: u64, revision: u64, frame: u64, 
         managed_view: false,
         sequence_grade: document::SharedGrade::default(),
         ticket, revision, frame, width, height, source_ns: 0, asset: None,
-        transform: ClipTransform::default(), pipeline: ClipPipeline::default(), layers: Vec::new(),
+        transform: ClipTransform::default(), pipeline: asset.initial_pipeline(), layers: Vec::new(),
     };
     if asset.still {
         request.layers.push(PreviewLayer {
@@ -320,7 +320,9 @@ fn sequence_source_times(project: &ProjectData, request: &PreviewRequest, frame:
             let clip = input.clip;
             let asset = project.assets.iter().find(|asset| asset.id == clip.asset_id).ok_or("Clip media is missing")?;
             let source = document::extended_source_time_ns(asset, clip, frame, project.fps)?;
-            return Ok((source, [(SOURCE_ID.into(), source)].into_iter().collect()));
+            let mut times = BTreeMap::new();
+            insert_source_time(&mut times, SOURCE_ID.into(), asset, source);
+            return Ok((source, times));
         }
     }
     let mut times = BTreeMap::new();
@@ -352,13 +354,37 @@ fn collect_source_times(
             collect_source_times(child, request, frame, &prefix, times)?;
         } else if !asset.still {
             let source = document::extended_source_time_ns(asset, clip, frame, project.fps)?;
-            times.insert(format!("{prefix}{}", composition::source_id(&clip.id)), source);
+            insert_source_time(times, format!("{prefix}{}", composition::source_id(&clip.id)), asset, source);
         }
     }
     Ok(())
 }
 
+fn insert_source_time(times: &mut BTreeMap<String, u64>, node: String, asset: &MediaAsset, time: u64) {
+    let time = if asset.panorama.as_ref().is_some_and(|source| source.original_tracks.is_some()) {
+        // The longer eye may have a final image beyond the common coverage.
+        // Both hardware sessions must hold the last common picture in its display interval.
+        let last = asset.fps.and_then(|fps| {
+            let frames = asset.source_duration_frames(fps).ok()?;
+            fps.frames_to_ns(frames.saturating_sub(1)).ok()
+        });
+        last.map_or(time, |last| last.min(time))
+    } else { time };
+    if crate::panorama_input::original_tracks(asset).is_some() {
+        times.insert(crate::panorama_input::rear_source(&node), time);
+    }
+    times.insert(node, time);
+}
+
 impl PreviewRequest {
+    fn media_times(&self) -> BTreeMap<String, u64> {
+        let mut times = BTreeMap::new();
+        for (node, asset, time) in self.sources() {
+            insert_source_time(&mut times, node, asset, time);
+        }
+        times
+    }
+
     fn animation_origin_ns(&self) -> u64 {
         if let Some(origin) = self.layers.iter().filter_map(|layer| layer.dissolve.map(|item| item.start_ns)).min() {
             return origin;
@@ -467,11 +493,14 @@ struct PipelineValidation {
     height: u32,
     result: mpsc::Sender<Result<(), String>>,
 }
+type FrameWake = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
+
 pub struct PreviewBridge {
     validation_sender: mpsc::SyncSender<PipelineValidation>,
     latest: Arc<Mutex<Option<PreviewCommand>>>,
     closed: Arc<AtomicBool>,
     updates: Arc<Mutex<Option<PreviewUpdate>>>,
+    frame_wake: FrameWake,
     progress: Arc<Mutex<PreviewProgress>>,
     delivered: Arc<AtomicU64>,
     coalesced: Arc<AtomicU64>,
@@ -552,6 +581,8 @@ impl PreviewBridge {
         let worker_closed = closed.clone();
         let updates = Arc::new(Mutex::new(None));
         let publish = updates.clone();
+        let frame_wake: FrameWake = Default::default();
+        let worker_wake = frame_wake.clone();
         let progress = Arc::new(Mutex::new(PreviewProgress::default()));
         let worker_progress = progress.clone();
         let delivered = Arc::new(AtomicU64::new(0));
@@ -560,7 +591,7 @@ impl PreviewBridge {
         let worker_coalesced = coalesced.clone();
         let worker = thread::Builder::new()
             .name("oq-editor-preview".into())
-            .spawn(move || run(render, validation_receiver, publish, worker_latest, worker_closed,
+            .spawn(move || run(render, validation_receiver, publish, worker_wake, worker_latest, worker_closed,
                 worker_progress, worker_delivered, worker_coalesced))
             .map_err(|e| e.to_string())?;
         let decode_mode = if cfg!(any(target_os = "ios", target_os = "android")) {
@@ -580,6 +611,7 @@ impl PreviewBridge {
                 latest,
                 closed,
                 updates,
+                frame_wake,
                 progress,
                 delivered,
                 coalesced,
@@ -645,7 +677,16 @@ impl PreviewBridge {
         Ok(receiver)
     }
     pub fn take_update(&self) -> Option<PreviewUpdate> {
-        self.updates.lock().ok()?.take()
+        let update = self.updates.lock().ok()?.take();
+        if update.is_some() {
+            if let Some(worker) = &self.worker { worker.thread().unpark(); }
+        }
+        update
+    }
+    pub(crate) fn set_frame_wake(&self, wake: impl Fn() + Send + 'static) {
+        if let Ok(mut slot) = self.frame_wake.lock() {
+            *slot = Some(Box::new(wake));
+        }
     }
     pub fn progress(&self) -> PreviewProgress {
         let mut progress = self.progress.lock().map(|value| value.clone()).unwrap_or_default();
@@ -704,6 +745,7 @@ fn build_graph(request: &PreviewRequest) -> Result<open_quartz::Graph, String> {
     if request.managed_output || !request.layers.is_empty() { return composition::graph(request); }
     let mut graph = pipeline_graph(&request.pipeline, request.width, request.height)?;
     if let Some(asset) = &request.asset {
+        crate::panorama_input::configure(asset, &mut graph)?;
         if let Some(source) = graph.nodes.iter_mut().find(|node| node.id == SOURCE_ID) {
             source.data.camera_log = asset.camera_log;
             #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -753,7 +795,7 @@ enum StaticImage {
 
 #[derive(PartialEq)]
 struct PreviewConfiguration {
-    sources: BTreeMap<String, (String, String)>,
+    sources: BTreeMap<String, (String, String, Option<u32>)>,
     images: BTreeMap<String, StaticImage>,
     graph: open_quartz::Graph,
 }

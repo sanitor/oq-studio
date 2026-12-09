@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
-import { mkdir, readFile, writeFile, rename, readdir } from 'node:fs/promises';
-import { resolve, join } from 'node:path';
+import { mkdir, readFile, writeFile, rename, readdir, stat, realpath } from 'node:fs/promises';
+import { basename, dirname, resolve, join } from 'node:path';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { SlintUiClient } from './slint-ui-client.mjs';
@@ -38,7 +38,7 @@ const server=createServer();await new Promise(r=>server.listen(0,'127.0.0.1',r))
 let child,client,exited,stdout='',stderr='';
 const project=join(output,'edit.oqvideo.json');
 async function launch(path){
-  stdout='';stderr='';child=spawn(binary,[...(mobileOnly?['--mobile-ui']:[]),...(path?['--project',path]:[])],{env:{...process.env,SLINT_MCP_PORT:String(port),OPEN_QUARTZ_UI_CLOSE_STDIN:'1',OPEN_QUARTZ_EDITOR_RECOVERY_DIR:join(output,'recovery'),OPEN_QUARTZ_RENDER_QUEUE_DIR:join(output,'render-queue'),OPEN_QUARTZ_PROXY_CACHE_DIR:join(output,'proxies')},stdio:['pipe','pipe','pipe']});
+  stdout='';stderr='';child=spawn(binary,[...(mobileOnly?['--mobile-ui']:[]),...(path?['--project',path]:[])],{env:{...process.env,SLINT_MCP_PORT:String(port),OPEN_QUARTZ_UI_CLOSE_STDIN:'1',OPEN_QUARTZ_EDITOR_RECOVERY_DIR:join(output,'recovery'),OPEN_QUARTZ_RENDER_QUEUE_DIR:join(output,'render-queue'),OPEN_QUARTZ_PROXY_CACHE_DIR:join(output,'proxies'),OPEN_QUARTZ_PANORAMA_MEDIA_DIR:join(output,'panorama-media')},stdio:['pipe','pipe','pipe']});
   child.stdout.on('data',data=>stdout+=data);child.stderr.on('data',data=>stderr+=data);
   exited=new Promise((accept,reject)=>{child.once('error',reject);child.once('close',(code,signal)=>accept({code,signal}));});
   client=new SlintUiClient(`http://127.0.0.1:${port}/mcp`);
@@ -4005,6 +4005,148 @@ async function panoramaImportRoundTrip() {
     await close();
     await launch(project);
     await waitState('assets 1; clips 1');
+    await close();
+  }, { core: true });
+
+  const x4Fixture = process.env.OPEN_QUARTZ_X4_MOTION_FIXTURE;
+  if (!x4Fixture) return;
+  const source = await realpath(resolve(x4Fixture));
+  const name = basename(source);
+  const saved = join(output, 'x4-import.oqvideo.json');
+  let originalFrame;
+  const seekSource = async (frame, pts) => {
+    const field = await client.waitFor(async () => {
+      const fields = await client.byLabel('Source monitor frame', { role: 'TextInput' });
+      return fields.length === 1 && fields[0];
+    }, { description: 'source monitor frame input' });
+    await enter(field, frame);
+    await waitState(`source PTS ${pts} ns`);
+  };
+  await step('X4 first frame uses the two native tracks and no transcoded working file', async () => {
+    await launch();
+    const started = performance.now();
+    await fileAction('IMPORT', source, 'Import media');
+    await waitState('assets 1; clips 0', { timeoutMs: 30_000 });
+    await waitState(`Imported ${name}`);
+    await waitState('source PTS 0 ns · CPU image bytes 0');
+    report.x4FirstFrameMs = Math.round(performance.now() - started);
+    originalFrame = await snapshot('x4-source-monitor');
+    await seekSource(3, 100100000);
+    await seekSource(0, 0);
+    await click('Import files');
+    const paths = await client.find({ label: 'Import file paths', role: 'TextInput' });
+    await client.setValue(paths, [source, regular].join('\n'));
+    await click('Import selected files');
+    await waitState('Imported 1 · 1 duplicates · 0 failed', { timeoutMs: 60_000 });
+    await click(`Add ${name} to timeline`);
+    await waitState('assets 2; clips 1');
+    await fileAction('SAVE AS', saved, 'Save project');
+    await waitState('Project saved');
+    const { data } = JSON.parse(await readFile(saved, 'utf8'));
+    const asset = data.assets.find(item => item.name === name);
+    const clip = data.tracks.flatMap(track => track.clips)[0];
+    assert.equal(clip.asset_id, asset.id);
+    assert.equal(await realpath(resolve(dirname(saved), asset.path)), source);
+    assert.equal(asset.size_bytes, (await stat(source)).size);
+    assert.deepEqual(asset.panorama.original_tracks, [1, 2]);
+    assert.deepEqual(await readdir(join(output, 'panorama-media')).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    }), []);
+    assert.deepEqual(clip.pipeline, asset.panorama.pipeline);
+    const stitch = clip.pipeline.graph.nodes.find(node => node.data.templateName === '360 Stitch');
+    assert.ok(stitch?.data.x4PreviewAttitude, 'Expected a calibrated stitch node with source attitude');
+    await close();
+    await launch(saved);
+    await waitState('assets 2; clips 1');
+    await waitState('source PTS 0 ns');
+    await snapshot('x4-reopened-timeline');
+    await click('PLAY');
+    await client.waitFor(async () =>
+      /source PTS [1-9]\d* ns · CPU image bytes 0/.test(await state()),
+    { description: 'both native tracks play past the first frame' });
+    await click('PAUSE');
+    await client.click(await assetCard(name));
+    const seconds = asset.duration_pts * asset.time_base.numerator / asset.time_base.denominator;
+    const nativeFps = asset.fps.numerator / asset.fps.denominator;
+    const projectFps = data.fps.numerator / data.fps.denominator;
+    const lastPts = Math.round((Math.round(seconds * nativeFps) - 1) * 1e9 / nativeFps);
+    await seekSource(Math.floor(seconds * projectFps) - 1, lastPts);
+    await close();
+  }, { core: true });
+
+  const x4Proxy = process.env.OPEN_QUARTZ_X4_PROXY_FIXTURE;
+  if (!x4Proxy) return;
+  await step('X4 LRV stays paired to the original, preserves orientation, and exports from the original', async () => {
+    await launch(saved);
+    await waitState('assets 2; clips 1');
+    await waitState('source PTS 0 ns');
+    await fileAction('IMPORT', resolve(x4Proxy), 'Import media');
+    await waitState('Camera proxy preview enabled');
+    await waitState('assets 2; clips 1');
+    await seekSource(3, 100100000);
+    await seekSource(0, 0);
+    const proxyFrame = await snapshot('x4-camera-proxy');
+    const a = decodePng(originalFrame);
+    const b = decodePng(proxyFrame);
+    const preview = await client.find({ label: 'Video preview', role: 'Image' });
+    const window = await client.windowProperties();
+    const scale = window.scaleFactor || 1;
+    const xScale = b.width / (window.size.width / scale);
+    const yScale = b.height / (window.size.height / scale);
+    let error = 0;
+    let samples = 0;
+    for (let row = 3; row <= 7; row++) {
+      for (let column = 3; column <= 7; column++) {
+        const x = Math.floor((preview.absolutePosition.x + preview.size.width * column / 10) * xScale);
+        const y = Math.floor((preview.absolutePosition.y + preview.size.height * row / 10) * yScale);
+        for (let channel = 0; channel < 3; channel++) {
+          error += Math.abs(a.pixels[(y * a.width + x) * a.channels + channel]
+            - b.pixels[(y * b.width + x) * b.channels + channel]);
+          samples++;
+        }
+      }
+    }
+    assert.ok(error / samples < 32, `LRV orientation or framing differs from its original: ${error / samples}`);
+    await click('Use originals'); await waitState('Original preview enabled');
+    await seekSource(3, 100100000);
+    await click('Use proxies'); await waitState('Proxy preview enabled');
+    await click('EXPORT');
+    await client.setValue(await client.find({ label: 'Export end frame (exclusive)', role: 'TextInput' }), '6');
+    const movie = join(output, 'x4-original-export.mp4');
+    await client.setValue(await client.find({ label: 'File path', role: 'TextInput' }), movie);
+    await click('Export MP4', true);
+    await waitState('Export complete', { timeoutMs: 60_000 });
+    assert.ok((await stat(movie)).size > 1000);
+    await close();
+
+    await launch();
+    await fileAction('IMPORT', resolve(x4Proxy), 'Import media');
+    await waitState('assets 1; clips 0');
+    await waitState(`Imported ${name}`);
+    await waitState('Camera proxy preview enabled');
+    await waitState('source PTS 0 ns · CPU image bytes 0');
+    const proxyProject = join(output, 'x4-proxy-import.oqvideo.json');
+    await fileAction('SAVE AS', proxyProject, 'Save project');
+    await waitState('Project saved');
+    const imported = JSON.parse(await readFile(proxyProject, 'utf8')).data.assets[0];
+    assert.equal(await realpath(resolve(dirname(proxyProject), imported.path)), source);
+    await close();
+
+    const offline = join(output, 'x4-offline-original.oqvideo.json');
+    const project = JSON.parse(await readFile(saved, 'utf8'));
+    project.data.assets.find(asset => asset.name === name).path = 'missing-original.insv';
+    await writeFile(offline, JSON.stringify(project));
+    await launch(offline);
+    await waitState('assets 2; clips 1');
+    await waitState('source PTS 0 ns · CPU image bytes 0');
+    await click('PLAY');
+    await client.waitFor(async () =>
+      /source PTS [1-9]\d* ns · CPU image bytes 0/.test(await state()),
+    { description: 'camera proxy plays when the original is offline' });
+    await click('PAUSE');
+    await fileAction('EXPORT', join(output, 'x4-offline-export.mp4'), 'Export MP4');
+    await waitState(`Media offline: ${name}`);
     await close();
   }, { core: true });
 }

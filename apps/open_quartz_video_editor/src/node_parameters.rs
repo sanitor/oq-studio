@@ -80,8 +80,12 @@ pub(crate) fn presentation(node: &ProjectNode, port: &Port) -> Presentation {
                 "%",
                 100.0,
             ),
-            "Horizon_Lock" => (
-                "Horizon lock",
+            "Horizon_Lock" | "Heading_Lock" => (
+                if port.label == "Heading_Lock" {
+                    "Heading lock"
+                } else {
+                    "Horizon lock"
+                },
                 "Stabilization",
                 Widget::Switch,
                 None,
@@ -127,7 +131,10 @@ pub(crate) fn presentation(node: &ProjectNode, port: &Port) -> Presentation {
 
 pub(crate) fn is_discrete(node: &ProjectNode, port: &Port) -> bool {
     ClipPipeline::is_panorama_preview(node)
-        && matches!(port.label.as_str(), "Perspective" | "Horizon_Lock")
+        && matches!(
+            port.label.as_str(),
+            "Perspective" | "Horizon_Lock" | "Heading_Lock"
+        )
 }
 
 pub(crate) fn logical_number(node: &ProjectNode, port: &Port) -> f32 {
@@ -148,15 +155,15 @@ pub(crate) fn edit_value(node: &ProjectNode, port: &Port, text: &str) -> Result<
     let presentation = presentation(node, port);
     if is_discrete(node, port) {
         let actual = match (port.label.as_str(), text) {
-            ("Perspective", "0") | ("Horizon_Lock", "false" | "0") => 0_u32,
-            ("Perspective", "1") | ("Horizon_Lock", "true" | "1") => 1_u32,
+            ("Perspective", "0") | ("Horizon_Lock" | "Heading_Lock", "false" | "0") => 0_u32,
+            ("Perspective", "1") | ("Horizon_Lock" | "Heading_Lock", "true" | "1") => 1_u32,
             _ => return Err("Unknown option".into()),
         };
         // Legacy shader bindings keep their float behavior, including existing
         // animations and thresholds. New shaders use integer bindings.
         return Ok(if port.data_type == DataType::Float {
             json!(actual as f32)
-        } else if port.label == "Horizon_Lock" {
+        } else if port.label != "Perspective" {
             json!(actual != 0)
         } else {
             json!(actual)

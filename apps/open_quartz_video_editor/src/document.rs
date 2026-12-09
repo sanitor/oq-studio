@@ -136,8 +136,58 @@ pub struct MediaAsset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioAsset>,
     pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panorama: Option<PanoramaAsset>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PanoramaAsset {
+    pub original_fingerprint: String,
+    pub pipeline: ClipPipeline,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_tracks: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_proxy: Option<PanoramaProxy>,
+    #[serde(skip)]
+    pub preview_proxy: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PanoramaProxy {
+    pub path: String,
+    pub fingerprint: String,
+    pub track: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_stream: Option<usize>,
+    #[serde(skip)]
+    pub online: bool,
+}
+
 impl MediaAsset {
+    pub(crate) fn camera_proxy(&self) -> Option<&PanoramaProxy> {
+        self.panorama.as_ref()?.camera_proxy.as_ref().filter(|proxy| proxy.online)
+    }
+
+    pub(crate) fn initial_pipeline(&self) -> ClipPipeline {
+        self.panorama.as_ref().map(|source| source.pipeline.clone()).unwrap_or_default()
+    }
+
+    fn import_identity(&self) -> (&str, bool) {
+        self.panorama.as_ref().map_or((self.fingerprint.as_str(), false), |source| {
+            (source.original_fingerprint.as_str(), source.original_tracks.is_some())
+        })
+    }
+
+    pub(crate) fn take_proxy_preference(&mut self) -> bool {
+        self.panorama.as_mut().is_some_and(|source| std::mem::take(&mut source.preview_proxy))
+    }
+
+    pub(crate) fn can_preview(&self) -> bool {
+        self.online || self.camera_proxy().is_some()
+    }
+
     pub fn has_visual(&self) -> bool {
         self.width != 0 && self.height != 0
     }
@@ -148,6 +198,7 @@ impl MediaAsset {
 
     pub fn proxy_eligible(&self) -> bool {
         self.online && self.has_video() && self.hdr_transfer.is_none() && self.camera_log.is_none()
+            && self.panorama.is_none()
     }
 
     pub fn source_duration_frames(&self, fps: Rational) -> Result<u64, String> {
@@ -460,7 +511,7 @@ impl EditorDocument {
             if data
                 .assets
                 .iter()
-                .any(|item| item.id == asset.id || item.fingerprint == asset.fingerprint)
+                .any(|item| item.id == asset.id || item.import_identity() == asset.import_identity())
             {
                 return Err("This media file is already in the project".into());
             }
@@ -472,16 +523,44 @@ impl EditorDocument {
         let mut added = Vec::new();
         self.transact(|data| {
             let mut checksums: std::collections::HashSet<_> =
-                data.assets.iter().map(|asset| asset.fingerprint.clone()).collect();
+                data.assets.iter().map(|asset| {
+                    let (fingerprint, native) = asset.import_identity();
+                    (fingerprint.to_owned(), native)
+                }).collect();
             for asset in assets {
-                if checksums.insert(asset.fingerprint.clone()) {
+                let (fingerprint, native) = asset.import_identity();
+                if checksums.insert((fingerprint.to_owned(), native)) {
                     added.push(asset.id.clone());
                     data.assets.push(asset);
+                } else if let Some(proxy) = asset.camera_proxy() {
+                    if let Some(panorama) = data.assets.iter_mut()
+                        .find(|existing| existing.import_identity() == asset.import_identity())
+                        .and_then(|existing| existing.panorama.as_mut())
+                    {
+                        panorama.camera_proxy = Some(proxy.clone());
+                    }
                 }
             }
             Ok(())
         })?;
         Ok(added)
+    }
+
+    pub(crate) fn attach_existing_camera_proxy(&mut self, incoming: &MediaAsset) -> Result<Option<String>, String> {
+        let Some(proxy) = incoming.camera_proxy() else { return Ok(None); };
+        let Some(asset) = self.data.assets.iter().find(|asset| asset.import_identity() == incoming.import_identity()) else {
+            return Ok(None);
+        };
+        let id = asset.id.clone();
+        if asset.camera_proxy() != Some(proxy) {
+            self.transact(|data| {
+                let target = data.assets.iter_mut().find(|asset| asset.id == id)
+                    .and_then(|asset| asset.panorama.as_mut()).ok_or("X4 asset no longer exists")?;
+                target.camera_proxy = Some(proxy.clone());
+                Ok(())
+            })?;
+        }
+        Ok(Some(id))
     }
 
     pub fn relink_folder_matches(
@@ -585,7 +664,7 @@ impl EditorDocument {
             crop: Crop::default(),
             crop_keys: Vec::new(),
             spatial_keys: Vec::new(),
-            pipeline: ClipPipeline::default(),
+            pipeline: asset.initial_pipeline(),
             effect_keys: Vec::new(), grade_versions: None,
         };
         if source.start != 0 {
@@ -897,6 +976,9 @@ impl EditorDocument {
         for asset in &mut snapshot.assets {
             if asset.sequence_source().is_some() { continue; }
             asset.path = stored_asset_path(&parent, Path::new(&asset.path));
+            if let Some(proxy) = asset.panorama.as_mut().and_then(|source| source.camera_proxy.as_mut()) {
+                proxy.path = stored_asset_path(&parent, Path::new(&proxy.path));
+            }
         }
         let serialized = serde_json::to_vec_pretty(&ProjectFile {
             schema_version: SCHEMA_VERSION,
@@ -955,6 +1037,12 @@ impl EditorDocument {
                 .into_owned();
             asset.online = Path::new(&asset.path).is_file()
                 && fingerprint(Path::new(&asset.path)).is_ok_and(|sum| sum == asset.fingerprint);
+            if let Some(proxy) = asset.panorama.as_mut().and_then(|source| source.camera_proxy.as_mut()) {
+                let resolved = parent.join(&proxy.path);
+                let path = resolved.canonicalize().unwrap_or(resolved);
+                proxy.online = path.is_file() && fingerprint(&path).is_ok_and(|sum| sum == proxy.fingerprint);
+                proxy.path = path.to_string_lossy().into_owned();
+            }
             #[cfg(any(target_os = "macos", windows))]
             if asset.online && asset.has_audio && asset.audio.is_none() {
                 asset.audio = crate::media::audio_metadata(Path::new(&asset.path)).ok().flatten();
@@ -1123,6 +1211,21 @@ fn validate_timeline(data: &ProjectData) -> Result<(), String> {
     for asset in &data.assets {
         if asset.id.is_empty() || !ids.insert(asset.id.as_str()) {
             return Err("Missing or duplicate media asset ID".into());
+        }
+        if let Some(source) = &asset.panorama {
+            if !asset.has_video() || source.original_fingerprint.is_empty()
+                || !source.pipeline.graph().nodes.iter().any(ClipPipeline::is_panorama_preview)
+            {
+                return Err("Invalid panorama asset metadata".into());
+            }
+            source.pipeline.validate()?;
+            if source.original_tracks.is_some_and(|[front, rear]| {
+                front == 0 || rear == 0 || front == rear || source.original_fingerprint != asset.fingerprint
+            }) || source.camera_proxy.as_ref().is_some_and(|proxy| {
+                source.original_tracks.is_none() || proxy.path.is_empty() || proxy.fingerprint.is_empty() || proxy.track == 0
+            }) {
+                return Err("Invalid panorama video tracks or camera proxy".into());
+            }
         }
         if asset.sequence_source().is_some()
             && (!asset.path.is_empty() || asset.fingerprint != asset.id || asset.size_bytes != 0
@@ -1520,7 +1623,7 @@ mod tests {
             hdr_transfer: None,
             has_audio: false,
             audio: None,
-            online: true,
+            online: true, panorama: None,
         }
     }
     fn project() -> EditorDocument {

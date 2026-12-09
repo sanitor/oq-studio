@@ -38,6 +38,8 @@ mod panorama_calibration;
 mod panorama_preview;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod panorama_alignment;
+mod panorama_attitude;
+mod panorama_input;
 mod panorama_motion;
 mod output_queue;
 mod timeline_viewport;

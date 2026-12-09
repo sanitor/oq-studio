@@ -10,6 +10,25 @@ use std::path::PathBuf;
 
 const MAX_STILL_EDGE: u32 = 8192;
 
+pub fn import(path: &Path) -> Result<MediaAsset, String> {
+    #[cfg(any(target_os = "macos", windows))]
+    if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("lrv")) {
+        return crate::panorama_preview::import_proxy(path)
+            .map_err(|error| format!("Cannot import camera proxy: {error}"));
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("insv")) {
+        let original = path.canonicalize().map_err(|error| format!("Cannot access media: {error}"))?;
+        let tracks = crate::panorama_container::video_tracks(&original)
+            .map_err(|error| format!("Cannot read camera video tracks: {error}"))?;
+        if crate::panorama_preview::supports_tracks(&tracks) {
+            return crate::panorama_preview::import(&original, &tracks, None)
+                .map_err(|error| format!("Cannot import X4 panorama: {error}"));
+        }
+    }
+    probe(path)
+}
+
 /// Validate the first video frame on hardware or decode a still image for import.
 pub fn probe(path: &Path) -> Result<MediaAsset, String> {
     let canonical = path.canonicalize().map_err(|error| format!("Cannot access media: {error}"))?;
@@ -36,7 +55,7 @@ pub fn probe(path: &Path) -> Result<MediaAsset, String> {
             camera_log: None, hdr_transfer: None,
             has_audio: false,
             audio: None,
-            online: true,
+            online: true, panorama: None,
         });
     }
     #[cfg(any(target_os = "macos", windows))]
@@ -54,7 +73,7 @@ pub fn probe(path: &Path) -> Result<MediaAsset, String> {
                 id: new_id("asset", 0), name, path, fingerprint: fingerprint(&canonical)?,
                 size_bytes: metadata.len(), still: false, width: 0, height: 0, duration_pts: audio.duration_pts,
                 start_pts: Some(audio.start_pts), time_base: audio.time_base, fps: None,
-                camera_log: None, hdr_transfer: None, has_audio: true, audio: Some(audio), online: true,
+                camera_log: None, hdr_transfer: None, has_audio: true, audio: Some(audio), online: true, panorama: None,
             });
         }
         (audio, name, path)
@@ -108,7 +127,7 @@ pub fn probe(path: &Path) -> Result<MediaAsset, String> {
             },
             has_audio: info.has_audio,
             audio,
-            online: true,
+            online: true, panorama: None,
         })
     }
     #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -127,7 +146,7 @@ pub fn probe(path: &Path) -> Result<MediaAsset, String> {
                 size_bytes: metadata.len(), still: false, width: 0, height: 0,
                 duration_pts: audio.duration_pts, start_pts: Some(audio.start_pts),
                 time_base: audio.time_base, fps: None, camera_log: None, hdr_transfer: None,
-                has_audio: true, audio: Some(audio), online: true,
+                has_audio: true, audio: Some(audio), online: true, panorama: None,
             });
         }
         let video = crate::mobile_video::probe(&canonical)?;
@@ -148,7 +167,7 @@ pub fn probe(path: &Path) -> Result<MediaAsset, String> {
             hdr_transfer: video.hdr_transfer,
             has_audio: tracks.audio.is_some(),
             audio: tracks.audio,
-            online: true,
+            online: true, panorama: None,
         })
     }
     #[cfg(not(any(target_os = "macos", windows, target_os = "ios", target_os = "android")))]
@@ -202,7 +221,7 @@ pub fn audio_metadata(path: &Path) -> Result<Option<AudioAsset>, String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn proxy_encoder_path() -> Result<PathBuf, String> {
+pub fn hardware_encoder_path() -> Result<PathBuf, String> {
     let installed = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|parent| parent.join("../Resources/runtime/ffmpeg")));
@@ -212,11 +231,11 @@ pub fn proxy_encoder_path() -> Result<PathBuf, String> {
         .into_iter()
         .chain([development])
         .find(|path| path.is_file())
-        .ok_or_else(|| "Proxy encoder unavailable. Run npm run prepare:desktop".into())
+        .ok_or_else(|| "Bundled video encoder unavailable. Run npm run prepare:desktop".into())
 }
 
 #[cfg(windows)]
-pub fn proxy_encoder_path() -> Result<PathBuf, String> {
+pub fn hardware_encoder_path() -> Result<PathBuf, String> {
     open_quartz::media::native::find_ffmpeg()
 }
 
