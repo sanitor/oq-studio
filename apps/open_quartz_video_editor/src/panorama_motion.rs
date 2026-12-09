@@ -1,10 +1,7 @@
-#[cfg(any(windows, target_os = "macos"))]
 use crate::panorama_attitude::{cross, track_heading};
-use crate::panorama_attitude::{heading_only, stabilized_view, Rotation};
-#[cfg(any(windows, target_os = "macos"))]
+use crate::panorama_attitude::{heading_only, stabilized_level, stabilized_view, Rotation};
 use crate::panorama_calibration::{read_x4_record, varint};
 use open_quartz::project::{Curve, ProjectNode, UniformAnimationKey};
-#[cfg(any(windows, target_os = "macos"))]
 use std::io::{self, Read, Seek};
 
 pub(crate) const POSE_KEY: &str = "x4PreviewAttitude";
@@ -13,6 +10,8 @@ const LEGACY_INTERNAL: [&str; 6] = [
 ];
 const ATTITUDE: [&str; 4] = ["AttitudeX", "AttitudeY", "AttitudeZ", "AttitudeW"];
 const CONTROLS: [&str; 3] = ["Stabilization", "Horizon_Lock", "Heading_Lock"];
+const HEADING_SMOOTHING_SECONDS: f64 = 0.45;
+const MAX_ATTITUDE_GAP_SECONDS: f64 = 0.10;
 
 pub(crate) fn is_internal(name: &str) -> bool {
     LEGACY_INTERNAL.contains(&name) || ATTITUDE.contains(&name)
@@ -42,12 +41,10 @@ pub(crate) struct Pose {
     pub heading: Option<[f32; 4]>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid X4 motion metadata")
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn fields(mut data: &[u8], mut visit: impl FnMut(u64, u64, &[u8])) -> io::Result<()> {
     while !data.is_empty() {
         let tag = varint(&mut data).ok_or_else(invalid)?;
@@ -68,22 +65,60 @@ pub(crate) fn fields(mut data: &[u8], mut visit: impl FnMut(u64, u64, &[u8])) ->
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
     let length = v.iter().map(|x| x * x).sum::<f64>().sqrt();
     (length > 1e-6 && length.is_finite()).then(|| v.map(|x| x / length))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn x4_imu_to_view([x, y, z]: [f64; 3]) -> [f64; 3] {
     // telemetry-parser's normalized X4 axes need a quarter-turn around the
     // optical axis to match the front INSV lens used by the stitch shader.
     [y, -x, z]
 }
 
+fn refine_gravity(poses: &mut [Pose], inertial: &[Rotation], evidence: &mut [[f64; 3]]) {
+    // Two forward/backward passes approximate a broad Gaussian in the
+    // nonrotating gyro frame. The gyro still accounts for fast camera tilts.
+    const GRAVITY_PASS_SECONDS: f64 = 5.0;
+    let retain = |dt: f64| (-dt / GRAVITY_PASS_SECONDS).exp();
+    let present = |dt: f64| dt <= MAX_ATTITUDE_GAP_SECONDS;
+    for _ in 0..2 {
+        for i in 1..poses.len() {
+            let dt = poses[i].time - poses[i - 1].time;
+            if present(dt) {
+                let weight = retain(dt);
+                for axis in 0..3 {
+                    evidence[i][axis] += weight * (evidence[i - 1][axis] - evidence[i][axis]);
+                }
+            }
+        }
+        for i in (1..poses.len()).rev() {
+            let dt = poses[i].time - poses[i - 1].time;
+            if present(dt) {
+                let weight = retain(dt);
+                for axis in 0..3 {
+                    evidence[i - 1][axis] += weight * (evidence[i][axis] - evidence[i - 1][axis]);
+                }
+            }
+        }
+    }
+    let mut previous_packed = None;
+    let mut previous_attitude = None;
+    let mut previous_inertial = Rotation::IDENTITY;
+    for ((pose, rotation), measured) in poses.iter_mut().zip(inertial).zip(evidence) {
+        let up = unit(rotation.rotate(*measured)).unwrap_or_else(|| pose.up.map(f64::from));
+        let delta = rotation.compose(previous_inertial.inverse());
+        let attitude = track_heading(previous_attitude, delta, up);
+        pose.up = up.map(|value| value as f32);
+        pose.heading = Some(attitude.packed(previous_packed));
+        previous_inertial = *rotation;
+        previous_attitude = Some(attitude);
+        previous_packed = pose.heading;
+    }
+}
+
 /// Produce camera-space gravity and high-pass angular correction at exposure times.
 /// The filter follows deliberate motion and only smooths the local angular residual.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn read_poses(reader: &mut (impl Read + Seek), path: &str) -> io::Result<Vec<Pose>> {
     let metadata = read_x4_record(reader, 1, 1024 * 1024)?;
     let exposures = read_x4_record(reader, 4, 16 * 1024 * 1024)?;
@@ -125,8 +160,11 @@ pub(crate) fn read_poses(reader: &mut (impl Read + Seek), path: &str) -> io::Res
     let mut last = None;
     let mut up = None;
     let mut shake = [0.0; 3];
-    let mut heading = None;
-    let mut previous_heading = None;
+    let mut inertial = Rotation::IDENTITY;
+    let mut inertial_at_exposure = Vec::new();
+    let mut gravity_at_exposure = Vec::new();
+    let mut gravity_sum = [0.0; 3];
+    let mut gravity_duration = 0.0;
     for reading in readings {
         let (Some(accel), Some(gyro)) = (reading.accl, reading.gyro) else {
             continue;
@@ -147,9 +185,21 @@ pub(crate) fn read_poses(reader: &mut (impl Read + Seek), path: &str) -> io::Res
         if dt > 0.050 {
             up = None;
             shake = [0.0; 3];
+            gravity_sum = [0.0; 3];
+            gravity_duration = 0.0;
             while exposure_times.peek().is_some_and(|value| *value < time) {
                 exposure_times.next();
             }
+        } else {
+            inertial = Rotation::from_rotation_vector(velocity.map(|v| -v * dt))
+                .compose(inertial)
+                .normalized();
+            let confidence = (-0.5 * ((magnitude - 1.0) / 0.25).powi(2)).exp();
+            let measured = inertial.inverse().rotate(accel.map(|value| -value));
+            for (sum, value) in gravity_sum.iter_mut().zip(measured) {
+                *sum += value * confidence * dt;
+            }
+            gravity_duration += dt;
         }
         if let Some(reference) = up.or(measured_up) {
             let drift = cross(reference, velocity);
@@ -163,15 +213,6 @@ pub(crate) fn read_poses(reader: &mut (impl Read + Seek), path: &str) -> io::Res
                 prediction + weight * (measured_up.unwrap_or(reference)[i] - prediction)
             }));
         }
-        if let Some(up) = up {
-            // A telemetry gap has no angular measurements to integrate.
-            heading = Some(track_heading(
-                heading,
-                velocity,
-                if dt > 0.050 { 0.0 } else { dt },
-                up,
-            ));
-        }
         shake = std::array::from_fn(|i| (shake[i] + velocity[i] * dt) * (-dt / 0.22).exp());
         while let Some(exposure) = exposure_times.next_if(|value| *value <= time) {
             if let Some(up) = up {
@@ -181,12 +222,20 @@ pub(crate) fn read_poses(reader: &mut (impl Read + Seek), path: &str) -> io::Res
                 {
                     continue;
                 }
-                previous_heading = heading.map(|value| value.packed(previous_heading));
+                inertial_at_exposure.push(inertial);
+                gravity_at_exposure.push(if gravity_duration > 0.0 {
+                    let mean = gravity_sum.map(|value| value / gravity_duration);
+                    gravity_sum = [0.0; 3];
+                    gravity_duration = 0.0;
+                    mean
+                } else {
+                    [0.0; 3]
+                });
                 poses.push(Pose {
                     time: exposure,
                     shake: shake.map(|x| x as f32),
                     up: up.map(|x| x as f32),
-                    heading: previous_heading,
+                    heading: None,
                 });
             }
         }
@@ -194,6 +243,7 @@ pub(crate) fn read_poses(reader: &mut (impl Read + Seek), path: &str) -> io::Res
     if poses.len() < 2 {
         return Err(invalid());
     }
+    refine_gravity(&mut poses, &inertial_at_exposure, &mut gravity_at_exposure);
     Ok(poses)
 }
 
@@ -272,6 +322,56 @@ fn sample_pose(poses: &[Pose], time: f64) -> Pose {
     }
 }
 
+fn leveled_heading_track(poses: &[Pose]) -> Option<Vec<[f64; 2]>> {
+    let mut samples = vec![[0.0; 2]; poses.len()];
+    let mut previous = Rotation::from_packed(poses.first()?.heading?)?;
+    let mut raw = 0.0;
+    let mut start = 0;
+    for (i, pair) in poses.windows(2).enumerate() {
+        let current = Rotation::from_packed(pair[1].heading?)?;
+        let dt = pair[1].time - pair[0].time;
+        let next = i + 1;
+        if dt > MAX_ATTITUDE_GAP_SECONDS {
+            smooth_heading(&poses[start..next], &mut samples[start..next]);
+            start = next;
+        } else {
+            // Isolate the incremental yaw in the gravity-aligned reference.
+            // This remains defined when the front optical axis points up or down.
+            raw -= previous.inverse().compose(current).vertical_twist();
+        }
+        samples[next] = [raw; 2];
+        previous = current;
+    }
+    smooth_heading(&poses[start..], &mut samples[start..]);
+    Some(samples)
+}
+
+fn smooth_heading(poses: &[Pose], samples: &mut [[f64; 2]]) {
+    let weight = |dt: f64| (-dt / HEADING_SMOOTHING_SECONDS).exp();
+    for i in 1..samples.len() {
+        let retain = weight(poses[i].time - poses[i - 1].time);
+        samples[i][1] += retain * (samples[i - 1][1] - samples[i][1]);
+    }
+    for i in (1..samples.len()).rev() {
+        let retain = weight(poses[i].time - poses[i - 1].time);
+        samples[i - 1][1] += retain * (samples[i][1] - samples[i - 1][1]);
+    }
+}
+
+fn heading_at(poses: &[Pose], samples: &[[f64; 2]], time: f64, strength: f64) -> f64 {
+    let yaw = |i: usize| samples[i][0] + strength * (samples[i][1] - samples[i][0]);
+    let next = poses.partition_point(|pose| pose.time <= time);
+    match next {
+        0 => yaw(0),
+        n if n == poses.len() => yaw(n - 1),
+        n => {
+            let dt = poses[n].time - poses[n - 1].time;
+            let t = (time - poses[n - 1].time) / dt;
+            yaw(n - 1) * (1.0 - t) + yaw(n) * t
+        }
+    }
+}
+
 fn bake_attitude(node: &mut ProjectNode, poses: &[Pose], to_timeline: impl Fn(f64) -> f64) {
     let (Some(first), Some(last)) = (poses.first(), poses.last()) else {
         return;
@@ -308,6 +408,8 @@ fn bake_attitude(node: &mut ProjectNode, poses: &[Pose], to_timeline: impl Fn(f6
         return;
     }
     let heading_used = heading.0 >= 0.5 || heading.1.iter().any(|key| key.value >= 0.5);
+    let level_used = horizon.0 >= 0.5 || horizon.1.iter().any(|key| key.value >= 0.5);
+    let level_heading = level_used.then(|| leveled_heading_track(poses)).flatten();
     let start = to_timeline(first.time);
     let end = to_timeline(last.time);
     let source_span = last.time - first.time;
@@ -363,7 +465,14 @@ fn bake_attitude(node: &mut ProjectNode, poses: &[Pose], to_timeline: impl Fn(f6
                     correction
                 }
             });
-        let rotation = if lock_heading { fixed } else { None }
+        let tracked_level = level_heading
+            .as_ref()
+            .filter(|_| level && !lock_heading)
+            .zip(pose.heading.and_then(Rotation::from_packed))
+            .map(|(samples, current)| {
+                stabilized_level(current, heading_at(poses, samples, source_time, amount))
+            });
+        let rotation = if lock_heading { fixed } else { tracked_level }
             .unwrap_or_else(|| stabilized_view(shake, pose.up.map(f64::from), amount, level));
         let packed = rotation.normalized().packed(previous);
         previous = Some(packed);
@@ -381,8 +490,75 @@ fn bake_attitude(node: &mut ProjectNode, poses: &[Pose], to_timeline: impl Fn(f6
     }
 }
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn gravity_refinement_rejects_a_short_acceleration_during_a_camera_tilt() {
+        use super::*;
+        use crate::panorama_attitude::UP;
+
+        let mut poses = Vec::new();
+        let mut inertial = Vec::new();
+        let mut evidence = Vec::new();
+        for i in 0..=600 {
+            let time = f64::from(i) / 30.0;
+            poses.push(Pose {
+                time,
+                ..Pose::default()
+            });
+            inertial.push(Rotation::from_rotation_vector([time * 0.2, 0.0, 0.0]));
+            evidence.push(if (300..310).contains(&i) {
+                [0.6, 1.0, 0.0]
+            } else {
+                UP
+            });
+        }
+        refine_gravity(&mut poses, &inertial, &mut evidence);
+        for (pose, rotation) in poses.iter().zip(inertial) {
+            let gravity = pose.up.map(f64::from);
+            let modeled = Rotation::from_packed(pose.heading.unwrap())
+                .unwrap()
+                .rotate(UP);
+            for ((g, actual), expected) in gravity.into_iter().zip(modeled).zip(rotation.rotate(UP))
+            {
+                assert!((g - actual).abs() < 1e-6);
+                assert!((g - expected).abs() < 0.02);
+            }
+        }
+    }
+
+    #[test]
+    fn leveled_heading_smooths_jitter_without_turning_at_the_pole() {
+        use super::*;
+
+        let poses: Vec<_> = (0..301)
+            .map(|i| {
+                let time = f64::from(i) / 30.0;
+                let yaw = time * 0.2 + (time * 12.0).sin() * 0.08;
+                let tilt = Rotation::from_rotation_vector([time * 0.32, 0.0, 0.0]);
+                let current = tilt.compose(Rotation::from_rotation_vector([0.0, -yaw, 0.0]));
+                Pose {
+                    time,
+                    heading: Some(current.packed(None)),
+                    ..Pose::default()
+                }
+            })
+            .collect();
+        let samples = leveled_heading_track(&poses).unwrap();
+        for (pose, sample) in poses.iter().zip(&samples).skip(60).take(181) {
+            assert!((sample[1] - pose.time * 0.2).abs() < 0.007);
+            let current = Rotation::from_packed(pose.heading.unwrap()).unwrap();
+            let level = stabilized_level(current, sample[1]);
+            let up = crate::panorama_attitude::UP;
+            assert!(level
+                .rotate(up)
+                .into_iter()
+                .zip(current.rotate(up))
+                .all(|(a, b)| (a - b).abs() < 1e-8));
+        }
+        assert!((heading_at(&poses, &samples, 5.0, 0.0) - samples[150][0]).abs() < 1e-10);
+    }
+
     #[test]
     fn x4_imu_uses_the_front_insv_view_axes() {
         assert_eq!(super::x4_imu_to_view([1.0, 0.0, 0.0]), [0.0, -1.0, 0.0]);
@@ -462,6 +638,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires an X4 INSV sample with its original metadata records"]
+    #[cfg(any(windows, target_os = "macos"))]
     fn real_x4_motion_and_exposure_align() {
         let path = std::env::var("OPEN_QUARTZ_X4_MOTION_FIXTURE").unwrap();
         let poses = super::read_poses(&mut std::fs::File::open(&path).unwrap(), &path).unwrap();

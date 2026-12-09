@@ -70,6 +70,18 @@ impl Rotation {
         }
     }
 
+    pub(crate) fn vertical_twist(self) -> f64 {
+        let sign = if self.w < 0.0 { -1.0 } else { 1.0 };
+        2.0 * (sign * self.axis[1]).atan2(sign * self.w)
+    }
+
+        pub(crate) fn aligned_to_up(self, up: Vector) -> Self {
+        let correction = Self::shortest_arc(self.rotate(UP), up).unwrap_or_else(|| {
+            Self::from_rotation_vector(self.rotate(FORWARD).map(|v| v * std::f64::consts::PI))
+        });
+        correction.compose(self).normalized()
+    }
+
     pub(crate) fn rotate(self, v: Vector) -> Vector {
         let t = cross(self.axis, v).map(|value| 2.0 * value);
         let d = cross(self.axis, t);
@@ -126,33 +138,34 @@ fn level_to_camera(up: Vector) -> Rotation {
 
 /// The heading anchor is relative to the first usable IMU reading.
 /// Gyro transports that reference; the gravity correction only tilts it.
-#[cfg(any(test, windows, target_os = "macos"))]
 pub(crate) fn track_heading(
     previous: Option<Rotation>,
-    angular_velocity: Vector,
-    dt: f64,
+    camera_delta: Rotation,
     up: Vector,
 ) -> Rotation {
-    let Some(previous) = previous else {
-        return level_to_camera(up);
-    };
-    let estimate =
-        Rotation::from_rotation_vector(angular_velocity.map(|v| -v * dt)).compose(previous);
-    let gravity_fix = Rotation::shortest_arc(estimate.rotate(UP), up).unwrap_or_else(|| {
-        Rotation::from_rotation_vector(estimate.rotate(FORWARD).map(|v| v * std::f64::consts::PI))
-    });
-    gravity_fix.compose(estimate).normalized()
+    previous.map_or_else(
+        || level_to_camera(up),
+        |previous| camera_delta.compose(previous).aligned_to_up(up),
+    )
 }
 
 pub(crate) fn stabilized_view(shake: Vector, up: Vector, strength: f64, horizon: bool) -> Rotation {
     let [x, y, z] = shake.map(|value| -value * strength);
     if horizon && dot(up, up) > 0.25 {
-        level_to_camera(up).compose(Rotation::from_rotation_vector([0.0, y, 0.0]))
+        let up = unit(up);
+        // In the leveled view, yaw is the component of the camera-space
+        // correction along gravity, even when the camera is tilted.
+        let yaw = -dot(shake, up) * strength;
+        level_to_camera(up).compose(Rotation::from_rotation_vector([0.0, yaw, 0.0]))
     } else {
         Rotation::from_rotation_vector([0.0, 0.0, z])
             .compose(Rotation::from_rotation_vector([0.0, y, 0.0]))
             .compose(Rotation::from_rotation_vector([x, 0.0, 0.0]))
     }
+}
+
+pub(crate) fn stabilized_level(current: Rotation, yaw: f64) -> Rotation {
+    current.compose(Rotation::from_rotation_vector([0.0, yaw, 0.0]))
 }
 
 /// Remove heading while retaining the camera's tilt relative to the reference
@@ -188,8 +201,31 @@ mod tests {
     }
 
     #[test]
+    fn horizon_lock_stabilizes_yaw_about_gravity_on_a_tilted_camera() {
+        let up = [0.6, 0.0, 0.8];
+        let level = stabilized_view([0.0; 3], up, 1.0, true);
+        let angle = 0.12;
+        let shake = up.map(|component| component * angle);
+        let corrected = stabilized_view(shake, up, 0.5, true);
+        let expected = Rotation::from_rotation_vector([0.0, -0.5 * angle, 0.0]);
+        near(corrected.rotate(UP), up);
+        near(
+            corrected.rotate(FORWARD),
+            level.rotate(expected.rotate(FORWARD)),
+        );
+
+        let tilt_shake = [0.0, angle, 0.0];
+        let corrected = stabilized_view(tilt_shake, up, 1.0, true);
+        near(corrected.rotate(FORWARD), level.rotate(FORWARD));
+    }
+
+    #[test]
     fn heading_is_relative_and_ignores_yaw_in_the_tilt_correction() {
-        let yawed = track_heading(Some(Rotation::IDENTITY), [0.0, 1.0, 0.0], 0.8, UP);
+        let yawed = track_heading(
+            Some(Rotation::IDENTITY),
+            Rotation::from_rotation_vector([0.0, -0.8, 0.0]),
+            UP,
+        );
         near(yawed.rotate(FORWARD), [-0.8_f64.sin(), 0.0, 0.8_f64.cos()]);
         let pitched = Rotation::from_rotation_vector([0.7, 0.0, 0.0]).compose(yawed);
         let mut twist = 0.0;
@@ -205,15 +241,14 @@ mod tests {
     #[test]
     fn locked_heading_survives_the_zenith_and_an_inverted_start() {
         for up in [UP, [0.0, -1.0, 0.0]] {
-            let anchor = track_heading(None, [0.0; 3], 0.0, up);
+            let anchor = track_heading(None, Rotation::IDENTITY, up);
             let mut attitude = anchor;
             let mut twist = 0.0;
             for i in 1..=91 {
                 let rotation = Rotation::from_rotation_vector([-1_f64.to_radians(), 0.0, 0.0]);
                 attitude = track_heading(
                     Some(attitude),
-                    [1_f64.to_radians(), 0.0, 0.0],
-                    1.0,
+                    rotation,
                     rotation.rotate(attitude.rotate(UP)),
                 );
                 let expected = Rotation::from_rotation_vector([-(i as f64).to_radians(), 0.0, 0.0])

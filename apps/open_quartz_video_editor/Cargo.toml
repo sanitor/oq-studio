@@ -41,9 +41,9 @@ serde_json = "1.0"
 sha2 = "0.10"
 tempfile = "3"
 url = "2"
+telemetry-parser = { git = "https://github.com/AdrianEddy/telemetry-parser.git", rev = "0c14d5e45c7514f08167375989d0814d0e7a2bd2" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-telemetry-parser = { git = "https://github.com/AdrianEddy/telemetry-parser.git", rev = "0c14d5e45c7514f08167375989d0814d0e7a2bd2" }
 oq-media = { version = "=0.1.0", features = ["videotoolbox"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
@@ -72,7 +72,6 @@ robius-android-env = "=0.2.0"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-telemetry-parser = { git = "https://github.com/AdrianEddy/telemetry-parser.git", rev = "0c14d5e45c7514f08167375989d0814d0e7a2bd2" }
 i-slint-backend-winit = { version = "=1.18.1", default-features = false }
 i-slint-core = { version = "=1.18.1", default-features = false }
 open_quartz = { git = "https://github.com/sanitor/open_quartz.git", rev = "1dc9acd11e4494801460c4ec88fff9aa8c81e777", features = ["native-video-precise-d3d12", "native-dml"] }
