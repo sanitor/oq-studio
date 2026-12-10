@@ -89,6 +89,8 @@ unsafe extern "C" {
         size: usize,
     ) -> bool;
     fn oq_ios_video_close(handle: *mut c_void);
+    #[cfg(all(test, feature = "ui-automation"))]
+    fn oq_ios_video_decoded_samples(handle: *mut c_void) -> u64;
     fn oq_ios_video_next_frame(
         handle: *mut c_void,
         rgba: *mut u8,
@@ -361,6 +363,42 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         unsafe {
             oq_ios_writer_close(self.handle.as_ptr());
+        }
+    }
+}
+
+
+#[cfg(all(test, feature = "ui-automation"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_seek_decodes_leading_pictures_of_an_open_hevc_gop() {
+        let fixture = crate::media::test_fixture("hevc-open-gop.mp4");
+        // The CRA at frame 12 precedes frames 9–11 in decode order, but
+        // those leading pictures can reference the previous GOP.
+        for frame in 9..12 {
+            let pts = frame * 1_000_000_000 / 30;
+            let mut decoder = Decoder::open_surface(&fixture, None).unwrap();
+            assert_eq!(decoder.surface_at(pts).unwrap().0, pts as i64, "frame {frame}");
+            assert!(unsafe { oq_ios_video_decoded_samples(decoder.handle.as_ptr()) } > 4);
+        }
+    }
+
+    #[test]
+    fn reordered_frames_are_presented_without_redecoding_the_gop() {
+        let fixture = crate::media::test_fixture("source-time.mp4");
+        let mut decoder = Decoder::open_surface(&fixture, None).unwrap();
+        for pts in [0, 100_000_000, 200_000_000, 400_000_000, 500_000_000] {
+            let (actual, _) = decoder.surface_at(pts).unwrap();
+            assert_eq!(actual, pts as i64);
+        }
+        let submitted = unsafe { oq_ios_video_decoded_samples(decoder.handle.as_ptr()) };
+        assert_eq!(submitted, 5, "the first five packets only need one decode each");
+
+        // Reverse seeks and subsequent forward playback still select by PTS.
+        for pts in [100_000_000, 400_000_000, 600_000_000] {
+            assert_eq!(decoder.surface_at(pts).unwrap().0, pts as i64);
         }
     }
 }

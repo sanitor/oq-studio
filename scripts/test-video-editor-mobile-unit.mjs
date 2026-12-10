@@ -62,6 +62,7 @@ function androidToolchain() {
 function buildHarness(target, env) {
   const build = invoke('cargo', [
     'test', '--locked', '--manifest-path', manifest, '--target', target, '--bin', 'open_quartz_video_editor',
+    ...(platform === 'ios' ? ['--features', 'ui-automation'] : []),
     '--no-run', '--message-format=json-render-diagnostics',
   ], { env });
   writeFileSync(join(output, 'build.jsonl'), build.stdout);
@@ -102,7 +103,8 @@ function runIos(binary) {
       if (entry.isFile()) copyFileSync(join(fixtures, entry.name), join(staged, entry.name));
     }
     return invoke('xcrun', ['simctl', 'launch', '--console', device, id, ...testArgs], {
-      env: { ...process.env, SIMCTL_CHILD_OPEN_QUARTZ_TEST_FIXTURE_DIR: staged },
+      env: { ...process.env, SIMCTL_CHILD_OPEN_QUARTZ_TEST_FIXTURE_DIR: staged,
+        SIMCTL_CHILD_OPEN_QUARTZ_SIMULATOR_VIDEO_DECODE: '1' },
     });
   } finally {
     if (installed) simctl('uninstall', device, id);

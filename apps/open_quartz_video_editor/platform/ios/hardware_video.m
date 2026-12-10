@@ -82,7 +82,9 @@ static void Decoded(void *context, void *frameContext, OSStatus status, VTDecode
 @public
     AVAssetTrack *track;
     AVSampleBufferGenerator *generator;
-    AVSampleCursor *last;
+    AVSampleCursor *decodedThrough;
+    int64_t cachedPTS;
+    NSMutableDictionary<NSNumber *, id> *upcoming;
     AVSampleCursor *iterator;
     CMTime origin;
     VTDecompressionSessionRef session;
@@ -90,6 +92,9 @@ static void Decoded(void *context, void *frameContext, OSStatus status, VTDecode
     CVPixelBufferRef cached;
     VideoInfo info;
     bool nativeSurface;
+#ifdef OQ_UI_AUTOMATION
+    uint64_t decodedSamples;
+#endif
 }
 - (void)reset;
 - (BOOL)configure:(CMFormatDescriptionRef)format error:(char *)buffer size:(size_t)length;
@@ -104,7 +109,8 @@ static void Decoded(void *context, void *frameContext, OSStatus status, VTDecode
     }
     if (activeFormat) { CFRelease(activeFormat); activeFormat = NULL; }
     if (cached) { CVPixelBufferRelease(cached); cached = NULL; }
-    last = nil;
+    decodedThrough = nil;
+    [upcoming removeAllObjects];
 }
 - (void)dealloc { [self reset]; }
 - (BOOL)configure:(CMFormatDescriptionRef)format error:(char *)buffer size:(size_t)length {
@@ -175,6 +181,7 @@ void *oq_ios_video_open(const char *path, uint32_t track_id, bool nativeSurface,
             AVURLAsset *asset = OQMediaAsset(path);
             OQHardwareVideo *video = [OQHardwareVideo new];
             video->nativeSurface = nativeSurface;
+            if (nativeSurface) video->upcoming = [NSMutableDictionary new];
             NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
             if (track_id == 0) {
                 video->track = tracks.firstObject;
@@ -259,69 +266,103 @@ static bool VideoFrameAt(void *handle, int64_t target_ns, uint8_t *rgba, size_t 
                 TimeToNanoseconds(CMTimeSubtract(following.presentationTimeStamp, video->origin)) - target_ns <= quantization) {
                 target = following;
             }
-            if (!video->last || !video->cached ||
-                [target comparePositionInDecodeOrderWithPositionOfCursor:video->last] != NSOrderedSame) {
-                AVSampleCursor *cursor;
-                if (video->last && [target comparePositionInDecodeOrderWithPositionOfCursor:video->last] == NSOrderedDescending &&
-                    target_ns - TimeToNanoseconds(CMTimeSubtract(video->last.presentationTimeStamp, video->origin)) < 1000000000) {
-                    cursor = [video->last copy];
-                    [cursor stepInDecodeOrderByCount:1];
-                } else {
-                    [video reset];
-                    cursor = [target copy];
-                    while (!cursor.currentSampleSyncInfo.sampleIsFullSync &&
-                           [cursor stepInDecodeOrderByCount:-1] != 0) {}
-                    if (!cursor.currentSampleSyncInfo.sampleIsFullSync) {
-                        Error(buffer, length, @"Could not locate a video sync sample");
-                        return false;
-                    }
+            const int64_t wantedPTS = TimeToNanoseconds(CMTimeSubtract(target.presentationTimeStamp, video->origin));
+            if (!video->cached || wantedPTS != video->cachedPTS) {
+                // A future reference picture can be decoded before the B pictures
+                // that are presented ahead of it. Keep those decoder surfaces until
+                // their own presentation time and track decode order independently.
+                id retained = video->upcoming[@(wantedPTS)];
+                for (NSNumber *key in video->upcoming.allKeys) {
+                    if (key.longLongValue <= wantedPTS) [video->upcoming removeObjectForKey:key];
                 }
-                for (;;) {
-                    BOOL wanted = [cursor comparePositionInDecodeOrderWithPositionOfCursor:target] == NSOrderedSame;
-                    CMFormatDescriptionRef format = [cursor copyCurrentSampleFormatDescription];
-                    if (!format) {
-                        [video reset];
-                        Error(buffer, length, @"Missing video sample format");
-                        return false;
+                if (retained) {
+                    if (video->cached) CVPixelBufferRelease(video->cached);
+                    video->cached = CVPixelBufferRetain((__bridge CVPixelBufferRef)retained);
+                    video->cachedPTS = wantedPTS;
+                } else {
+                    AVSampleCursor *cursor;
+                    if (video->decodedThrough && video->cached && wantedPTS > video->cachedPTS &&
+                        wantedPTS - video->cachedPTS < 1000000000 &&
+                        [target comparePositionInDecodeOrderWithPositionOfCursor:video->decodedThrough] == NSOrderedDescending) {
+                        cursor = [video->decodedThrough copy];
+                        [cursor stepInDecodeOrderByCount:1];
+                    } else {
+                        if (video->decodedThrough) [video reset];
+                        cursor = [target copy];
+                        // An open-GOP sync picture can be decoded before
+                        // leading pictures whose references precede that sync.
+                        // Start from an earlier GOP when seeking to those PTS.
+                        while ((!cursor.currentSampleSyncInfo.sampleIsFullSync ||
+                                CMTimeCompare(cursor.presentationTimeStamp, target.presentationTimeStamp) > 0) &&
+                               [cursor stepInDecodeOrderByCount:-1] != 0) {}
+                        if (!cursor.currentSampleSyncInfo.sampleIsFullSync ||
+                            CMTimeCompare(cursor.presentationTimeStamp, target.presentationTimeStamp) > 0) {
+                            Error(buffer, length, @"Could not locate a video sync sample");
+                            return false;
+                        }
                     }
-                    BOOL configured = [video configure:format error:buffer size:length];
-                    CFRelease(format);
-                    if (!configured) return false;
-                    AVSampleBufferRequest *request = [[AVSampleBufferRequest alloc] initWithStartCursor:cursor];
-                    request.maxSampleCount = 1;
-                    NSError *error = nil;
-                    CMSampleBufferRef sample = [video->generator createSampleBufferForRequest:request error:&error];
-                    if (!sample) {
-                        [video reset];
-                        Error(buffer, length, error.localizedDescription);
-                        return false;
-                    }
-                    DecodeOutput result = {0};
-                    OSStatus status = VTDecompressionSessionDecodeFrame(video->session, sample,
-                        wanted ? 0 : kVTDecodeFrame_DoNotOutputFrame, wanted ? &result : NULL, NULL);
-                    CFRelease(sample);
-                    if (wanted) {
-                        OSStatus waitStatus = VTDecompressionSessionWaitForAsynchronousFrames(video->session);
-                        if (status == noErr) status = waitStatus;
-                    }
-                    if (status != noErr || (wanted && (result.status != noErr || !result.pixel))) {
-                        if (result.pixel) CVPixelBufferRelease(result.pixel);
-                        [video reset];
-                        Error(buffer, length, [NSString stringWithFormat:@"%@ VideoToolbox frame failed (%d, %d)",
-                            oq_ios_simulator_video_decode_enabled() ? @"Simulator" : @"Hardware",
-                            (int)status, (int)result.status]);
-                        return false;
-                    }
-                    if (wanted) {
-                        if (video->cached) CVPixelBufferRelease(video->cached);
-                        video->cached = result.pixel;
-                        video->last = target;
-                        break;
-                    }
-                    if ([cursor stepInDecodeOrderByCount:1] == 0) {
-                        [video reset];
-                        Error(buffer, length, @"Reached end of stream while seeking video");
-                        return false;
+                    for (;;) {
+                        const BOOL wanted = [cursor comparePositionInDecodeOrderWithPositionOfCursor:target] == NSOrderedSame;
+                        const int64_t cursorPTS = TimeToNanoseconds(CMTimeSubtract(cursor.presentationTimeStamp, video->origin));
+                        const BOOL capture = wanted || (video->nativeSurface && cursorPTS > wantedPTS);
+                        CMFormatDescriptionRef format = [cursor copyCurrentSampleFormatDescription];
+                        if (!format) {
+                            [video reset];
+                            Error(buffer, length, @"Missing video sample format");
+                            return false;
+                        }
+                        BOOL configured = [video configure:format error:buffer size:length];
+                        CFRelease(format);
+                        if (!configured) return false;
+                        AVSampleBufferRequest *request = [[AVSampleBufferRequest alloc] initWithStartCursor:cursor];
+                        request.maxSampleCount = 1;
+                        NSError *error = nil;
+                        CMSampleBufferRef sample = [video->generator createSampleBufferForRequest:request error:&error];
+                        if (!sample) {
+                            [video reset];
+                            Error(buffer, length, error.localizedDescription);
+                            return false;
+                        }
+                        DecodeOutput result = {0};
+                        OSStatus status = VTDecompressionSessionDecodeFrame(video->session, sample,
+                            capture ? 0 : kVTDecodeFrame_DoNotOutputFrame, capture ? &result : NULL, NULL);
+                        CFRelease(sample);
+#ifdef OQ_UI_AUTOMATION
+                        video->decodedSamples++;
+#endif
+                        if (capture) {
+                            OSStatus waitStatus = VTDecompressionSessionWaitForAsynchronousFrames(video->session);
+                            if (status == noErr) status = waitStatus;
+                        }
+                        if (status != noErr || (capture && (result.status != noErr || !result.pixel))) {
+                            if (result.pixel) CVPixelBufferRelease(result.pixel);
+                            [video reset];
+                            Error(buffer, length, [NSString stringWithFormat:@"%@ VideoToolbox frame failed (%d, %d)",
+                                oq_ios_simulator_video_decode_enabled() ? @"Simulator" : @"Hardware",
+                                (int)status, (int)result.status]);
+                            return false;
+                        }
+                        if (wanted) {
+                            if (video->cached) CVPixelBufferRelease(video->cached);
+                            video->cached = result.pixel;
+                            video->cachedPTS = wantedPTS;
+                            video->decodedThrough = cursor;
+                            break;
+                        }
+                        if (result.pixel) {
+                            video->upcoming[@(cursorPTS)] = CFBridgingRelease(result.pixel);
+                            // Keep the nearest four lookahead surfaces. A deeper
+                            // reorder still works through the regular seek path.
+                            if (video->upcoming.count > 4) {
+                                NSNumber *furthest = [video->upcoming.allKeys valueForKeyPath:@"@max.self"];
+                                [video->upcoming removeObjectForKey:furthest];
+                            }
+                        }
+                        if ([cursor stepInDecodeOrderByCount:1] == 0) {
+                            [video reset];
+                            Error(buffer, length, @"Reached end of stream while seeking video");
+                            return false;
+                        }
                     }
                 }
             }
@@ -344,7 +385,7 @@ static bool VideoFrameAt(void *handle, int64_t target_ns, uint8_t *rgba, size_t 
                     };
                     *surface = CVPixelBufferRetain(pixel);
                 }
-                *pts_ns = TimeToNanoseconds(CMTimeSubtract(target.presentationTimeStamp, video->origin));
+                *pts_ns = wantedPTS;
                 return true;
             }
             if (width != video->info.width || height != video->info.height ||
@@ -359,7 +400,7 @@ static bool VideoFrameAt(void *handle, int64_t target_ns, uint8_t *rgba, size_t 
                     Error(buffer, length, @"VideoToolbox did not return 10-bit YCbCr");
                     return false;
                 }
-                *pts_ns = TimeToNanoseconds(CMTimeSubtract(target.presentationTimeStamp, video->origin));
+                *pts_ns = wantedPTS;
                 return true;
             }
             const uint8_t *base = CVPixelBufferGetBaseAddress(pixel);
@@ -376,7 +417,7 @@ static bool VideoFrameAt(void *handle, int64_t target_ns, uint8_t *rgba, size_t 
                 }
             }
             CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
-            *pts_ns = TimeToNanoseconds(CMTimeSubtract(target.presentationTimeStamp, video->origin));
+            *pts_ns = wantedPTS;
             return true;
         }
         Error(buffer, length, @"Verified hardware decoding requires iOS 17");
@@ -388,6 +429,13 @@ bool oq_ios_video_frame(void *handle, int64_t target_ns, uint8_t *rgba, size_t c
                         int64_t *pts_ns, char *error, size_t size) {
     return VideoFrameAt(handle, target_ns, rgba, capacity, NULL, NULL, pts_ns, error, size);
 }
+
+#ifdef OQ_UI_AUTOMATION
+uint64_t oq_ios_video_decoded_samples(void *handle) {
+    OQHardwareVideo *video = (__bridge OQHardwareVideo *)handle;
+    return video->decodedSamples;
+}
+#endif
 
 bool oq_ios_video_surface(void *handle, int64_t target_ns, CVPixelBufferRef *surface,
                           VideoColor *color, int64_t *pts_ns, char *error, size_t size) {
