@@ -13,9 +13,17 @@ fn playback_limits(width: u32, height: u32, fps: Rational) -> Result<(FrameWindo
         max_bytes: rgba.saturating_mul(12).clamp(256 * 1024 * 1024, 1024 * 1024 * 1024), max_surfaces: 12,
     }, StableFrameBudget { max_frames: high + 2, max_bytes: stable_bytes }))
 }
-fn request_limits(request: &PreviewRequest, fps: Rational) -> Result<(FrameWindowConfig, StableFrameBudget), String> {
+struct PlaybackLimits {
+    window: FrameWindowConfig,
+    stable: StableFrameBudget,
+    adaptive: bool,
+}
+
+fn request_limits(request: &PreviewRequest, fps: Rational) -> Result<PlaybackLimits, String> {
     let mut dual_lens = false;
+    let mut source_count = 0;
     let (width, height) = request.sources().fold((request.width, request.height), |(w, h), (_, asset, _)| {
+        source_count += 1;
         let (width, height) = if crate::panorama_input::original_tracks(asset).is_some() {
             dual_lens = true;
             (3840, 3840)
@@ -29,19 +37,21 @@ fn request_limits(request: &PreviewRequest, fps: Rational) -> Result<(FrameWindo
     let hdr = request.managed_output && !request.managed_view;
     let output_bytes = u64::from(request.width) * u64::from(request.height) * 4;
     let preview_bytes = output_bytes * if hdr { 2 } else { 1 };
-    let lens_slots = (1024_u64 * 1024 * 1024).checked_div(preview_bytes).unwrap_or(0).min(8) as usize;
-    if dual_lens && lens_slots >= 5 {
-        // Absorb short decoder stalls in both eyes. Keep the display pool
-        // sized to the stitched output rather than the individual lens size.
-        window.high_water = lens_slots - 2;
+    let display_slots = (1024_u64 * 1024 * 1024).checked_div(preview_bytes).unwrap_or(0).min(8) as usize;
+    let ios_single_large_source = cfg!(target_os = "ios") && source_count == 1
+        && window.high_water == 2 && preview_bytes <= 32 * 1024 * 1024;
+    if (dual_lens || ios_single_large_source) && display_slots >= 5 {
+        // Keep enough display-sized frames ready to absorb bursts of work
+        // from dual-lens or reordered high-resolution decoding.
+        window.high_water = display_slots - 2;
         window.low_water = window.high_water - 2;
         window.prefill = window.high_water.min(4);
         window.max_span_ns = fps.frames_to_ns(window.high_water as u64 + 1)?.max(1);
         window.max_bytes = 1024 * 1024 * 1024;
         window.max_surfaces = 18;
         stable = StableFrameBudget {
-            max_frames: lens_slots,
-            max_bytes: output_bytes * lens_slots as u64,
+            max_frames: display_slots,
+            max_bytes: output_bytes * display_slots as u64,
         };
     }
     if hdr {
@@ -50,18 +60,55 @@ fn request_limits(request: &PreviewRequest, fps: Rational) -> Result<(FrameWindo
     if stable.max_bytes > 1024 * 1024 * 1024 {
         return Err("Full-resolution outputs exceed the bounded 1 GiB preview pool".into());
     }
-    Ok((window, stable))
+    Ok(PlaybackLimits { window, stable, adaptive: ios_single_large_source })
 }
 pub(super) fn configure_limits(pipeline: &mut FramePipeline, request: &PreviewRequest, fps: Rational) -> Result<FrameWindowConfig, String> {
-    let (window, mut stable) = request_limits(request, fps)?;
+    let limits = request_limits(request, fps)?;
+    apply_limits(pipeline, &limits)?;
+    Ok(limits.window)
+}
+
+fn apply_limits(pipeline: &mut FramePipeline, limits: &PlaybackLimits) -> Result<(), String> {
+    let mut stable = limits.stable;
     // Extent changes preserve outstanding display/UI leases. Retained local
     // capacity is a bounded lifetime high-water, never an unlimited pool.
     let previous = pipeline.stable_output_budget();
     stable.max_frames = stable.max_frames.max(previous.max_frames);
     stable.max_bytes = stable.max_bytes.max(previous.max_bytes);
     pipeline.configure_stable_output_budget(stable)?;
-    pipeline.configure_window(window)?;
-    Ok(window)
+    pipeline.configure_window(limits.window)?;
+    Ok(())
+}
+
+struct AdaptivePrefetch {
+    target: usize,
+    stable_ns: u64,
+}
+
+impl AdaptivePrefetch {
+    fn new(capacity: usize) -> Self {
+        Self { target: capacity.min(4), stable_ns: 0 }
+    }
+
+    fn observe(&mut self, work_ns: u64, ready_ns: Option<u64>, frame_ns: u64, capacity: usize) {
+        if work_ns > frame_ns {
+            // Cover the measured decode burst plus three frames of scheduling slack.
+            let needed = work_ns.div_ceil(frame_ns).saturating_add(3);
+            self.target = self.target.max(needed.min(capacity as u64) as usize);
+            self.stable_ns = 0;
+        } else if ready_ns.is_some_and(|ready| ready < frame_ns) {
+            self.target = capacity;
+            self.stable_ns = 0;
+        } else if ready_ns.is_some_and(|ready| ready >= 2 * frame_ns) {
+            self.stable_ns += frame_ns;
+            if self.stable_ns >= 1_000_000_000 {
+                self.target = self.target.saturating_sub(1).max(3.min(capacity));
+                self.stable_ns = 0;
+            }
+        } else {
+            self.stable_ns = 0;
+        }
+    }
 }
 struct FrameMetadata {
     id: u64, frame: u64, deadline_ns: u64,
@@ -81,7 +128,8 @@ struct PlaybackSession {
     start_frame: u64, next_frame: u64, clock: Option<Instant>, fps: Rational,
     #[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]
     audio_clock: Option<Arc<crate::audio_output::AudioClock>>,
-    config: FrameWindowConfig, pending: VecDeque<FrameMetadata>, ready: VecDeque<ReadyFrame>,
+    limits: PlaybackLimits, adaptive: Option<AdaptivePrefetch>,
+    pending: VecDeque<FrameMetadata>, ready: VecDeque<ReadyFrame>,
     warm: Option<WarmRegion>, warm_error: Option<String>, refill: bool,
 }
 impl PlaybackSession {
@@ -106,12 +154,14 @@ impl PlaybackSession {
                 (Some(play.project), request, end, duration, fps)
             }
         };
-        let (config, _) = request_limits(&request, fps)?;
+        let limits = request_limits(&request, fps)?;
+        let capacity = limits.window.high_water;
+        let adaptive = limits.adaptive.then(|| AdaptivePrefetch::new(capacity));
         let start_frame = request.frame;
-        Ok(Self { project, request, end, duration, start_frame, next_frame: start_frame, clock: None, fps, config,
+        Ok(Self { project, request, end, duration, start_frame, next_frame: start_frame, clock: None, fps, limits, adaptive,
             #[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]
             audio_clock,
-            pending: VecDeque::with_capacity(config.high_water), ready: VecDeque::with_capacity(config.high_water), warm: None, warm_error: None, refill: true })
+            pending: VecDeque::with_capacity(capacity), ready: VecDeque::with_capacity(capacity), warm: None, warm_error: None, refill: true })
     }
     fn position_at(&self, elapsed_ns: u64) -> u64 {
         self.start_frame.saturating_add(self.fps.ns_to_frames_floor(elapsed_ns).unwrap_or(0)).min(self.duration.saturating_sub(1))
@@ -136,11 +186,33 @@ impl PlaybackSession {
         skipped
     }
     fn should_refill(&mut self) -> bool {
-        if self.occupancy() <= self.config.low_water { self.refill = true; }
-        if self.occupancy() >= self.config.high_water { self.refill = false; }
+        if self.adaptive.is_some() { return self.occupancy() < self.prefetch_target(); }
+        if self.occupancy() <= self.limits.window.low_water { self.refill = true; }
+        if self.occupancy() >= self.limits.window.high_water { self.refill = false; }
         self.refill
     }
-    fn prefill_required(&self) -> usize { self.config.prefill.min((self.end - self.start_frame) as usize) }
+    fn prefetch_target(&self) -> usize {
+        self.adaptive.as_ref().map_or(self.limits.window.high_water, |adaptive| adaptive.target)
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    fn observe_upload(&mut self, started: Option<Instant>) -> Result<(), String> {
+        let Some(started) = started else { return Ok(()); };
+        let frame_ns = self.fps.frames_to_ns(1)?.max(1);
+        let ready_ns = self.clock.map(|_| {
+            self.ready.iter().take_while(|frame| frame.image.ready.is_ready()).last()
+                .map_or(0, |frame| frame.metadata.deadline_ns.saturating_add(frame_ns)
+                    .saturating_sub(self.elapsed_ns()))
+        });
+        if let Some(adaptive) = &mut self.adaptive {
+            adaptive.observe(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                ready_ns, frame_ns, self.limits.window.high_water);
+        }
+        Ok(())
+    }
+    fn prefill_required(&self) -> usize {
+        let startup_frames = if self.adaptive.is_some() { 2 } else { self.limits.window.prefill };
+        startup_frames.min((self.end - self.start_frame) as usize)
+    }
     fn prefill_satisfied(&self, ready: usize) -> bool { ready >= self.prefill_required() }
     fn prefilled(&self) -> bool {
         self.prefill_satisfied(self.ready.iter().filter(|frame| frame.image.ready.is_ready()).count())
@@ -204,8 +276,8 @@ pub(super) fn prepare_region(
     let mut prepared = pipeline.prepare_graph(&key.graph)?;
     crate::color_lut::stage(&mut prepared, configured.as_ref().map(|previous| &previous.graph))?;
     crate::person_matte::stage(&mut prepared, configured.as_ref().map(|previous| &previous.graph), || Ok(()))?;
-    let (limits, _) = request_limits(request, Rational::new(30, 1)?)?;
-    prepared.configure_video_prefetch_limits(limits.max_surfaces, limits.max_bytes / 2)?;
+    let limits = request_limits(request, Rational::new(30, 1)?)?;
+    prepared.configure_video_prefetch_limits(limits.window.max_surfaces, limits.window.max_bytes / 2)?;
     #[allow(unused_mut)]
     let mut opened = 0;
     for (node, image) in &key.images {
@@ -278,7 +350,7 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
     // Preparation/prewarm cannot commit or mutate the current clip's graph.
     if session.project.is_some() && session.end < session.duration && session.warm.is_none()
         && session.warm_error.is_none()
-        && session.next_frame.saturating_add(session.config.high_water as u64) >= session.end {
+        && session.next_frame.saturating_add(session.limits.window.high_water as u64) >= session.end {
         let result = (|| {
             let (mut request, end) = sequence_region(session.project.as_ref().unwrap(), session.request.ticket,
                 session.request.revision, session.end, session.duration)?;
@@ -310,7 +382,7 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
         stats.dropped += session.skip_to_position(position);
     }
     if session.should_refill() {
-        while session.occupancy() < session.config.high_water && session.next_frame < session.end {
+        while session.occupancy() < session.prefetch_target() && session.next_frame < session.end {
             let frame = session.next_frame;
             let (source_ns, source_times) = session.source_times(frame)?;
             let deadline_ns = session.fps.frames_to_ns(frame.saturating_sub(session.start_frame))?;
@@ -325,7 +397,9 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
                     let target = source_times.get(&node).copied().unwrap_or(initial);
                     (node, asset, target)
                 });
+                let started = session.adaptive.as_ref().map(|_| Instant::now());
                 let (mobile_pts, mobile_upload_bytes) = mobile_video.upload(pipeline, inputs)?;
+                session.observe_upload(started)?;
                 (FrameMetadata { mobile_pts, mobile_upload_bytes, ..metadata }, BTreeMap::<String, u64>::new())
             };
             let demand = FrameDemand { request_id: id, graph_revision: pipeline.revision(), output_node_id: OUTPUT_ID.into(), sources: Vec::new(),
@@ -366,9 +440,9 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
     }
     let elapsed = session.elapsed_ns();
     stats.frame = session.position_at(elapsed); stats.preparing = session.clock.is_none();
-    // The wider dual-lens window can absorb a short event-loop stall. Keep
+    // A wider window can absorb a short event-loop stall. Keep
     // due frames in order until the monitor takes the in-flight output.
-    let preserve_due_frames = session.config.high_water > 3;
+    let preserve_due_frames = session.limits.window.high_water > 3;
     let display_pending = preserve_due_frames && updates.lock().map_or(true, |slot| slot.is_some());
     if session.clock.is_some() && !display_pending {
         let mut selected: Option<ReadyFrame> = None;
@@ -405,7 +479,10 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
         if let Some(error) = session.warm_error.take() { return Err(error); }
         if let Some(warm) = session.warm.take() {
             if let Ok(mut slot) = updates.lock() { slot.take(); }
-            session.config = configure_limits(pipeline, &warm.request, session.fps)?;
+            let limits = request_limits(&warm.request, session.fps)?;
+            apply_limits(pipeline, &limits)?;
+            session.adaptive = limits.adaptive.then(|| AdaptivePrefetch::new(limits.window.high_water));
+            session.limits = limits;
             pipeline.commit_graph(warm.graph)?; *configured = Some(warm.key);
             #[cfg(any(target_os = "ios", target_os = "android"))]
             mobile_video.committed_region();
@@ -456,7 +533,7 @@ pub(super) fn run(render: RenderDevice, validation_receiver: mpsc::Receiver<Pipe
             if let Ok(mut progress) = progress.lock() { *progress = stats.clone(); }
             let session = PlaybackSession::new(command).and_then(|session| {
                 wake_result.clone()?;
-                configure_limits(&mut pipeline, &session.request, session.fps)?;
+                apply_limits(&mut pipeline, &session.limits)?;
                 stats.source_opens += configure(&mut pipeline, &mut configured, &session.request)?.1;
                 #[cfg(any(target_os = "ios", target_os = "android"))]
                 mobile_video.committed_region();
@@ -492,6 +569,7 @@ pub(super) fn run(render: RenderDevice, validation_receiver: mpsc::Receiver<Pipe
         stats.byte_limit = pipeline.backend().frame_budget().limits().1;
         stats.stable_byte_limit = pipeline.stable_output_budget().max_bytes;
         stats.window_current_capacity = pipeline.window_config().high_water;
+        stats.prefetch_target = current.as_ref().map_or(0, PlaybackSession::prefetch_target);
         stats.window_high_water = stats.window_high_water.max(stats.window_current_capacity);
         let (stable_surfaces, stable_bytes) = pipeline.stable_output_usage(); stats.stable_surfaces = stable_surfaces; stats.stable_bytes = stable_bytes;
         let runtime = pipeline.backend().runtime_stats(); stats.pipeline_creations = runtime.pipeline_creations; stats.target_allocations = runtime.target_allocations;
@@ -508,8 +586,10 @@ pub(super) fn run(render: RenderDevice, validation_receiver: mpsc::Receiver<Pipe
         if let Ok(mut progress) = progress.lock() { *progress = published; }
         // Commands and native/GPU/budget callbacks wake this same parked owner.
         let wait = current.as_ref().map_or(Duration::from_millis(50), |session| {
-            if session.pending.is_empty()
-                && (session.config.high_water <= 3 || updates.lock().is_ok_and(|slot| slot.is_none())) {
+            let needs_prefetch = session.adaptive.is_some() && session.next_frame < session.end
+                && session.occupancy() < session.prefetch_target();
+            if session.pending.is_empty() && !needs_prefetch
+                && (session.limits.window.high_water <= 3 || updates.lock().is_ok_and(|slot| slot.is_none())) {
                 if let Some(frame) = session.ready.front().filter(|frame| frame.image.ready.is_ready()) {
                     return Duration::from_nanos(frame.metadata.deadline_ns.saturating_sub(session.elapsed_ns()))
                         .clamp(Duration::from_micros(100), Duration::from_millis(50));
@@ -561,14 +641,14 @@ mod tests {
     #[test]
     fn host_backpressure_retains_metadata_until_consumed() {
         let mut session = session();
-        for id in 0..session.config.high_water {
+        for id in 0..session.limits.window.high_water {
             session.pending.push_back(FrameMetadata::new(id as u64, id as u64, 0));
         }
-        assert_eq!(session.occupancy(), session.config.high_water);
+        assert_eq!(session.occupancy(), session.limits.window.high_water);
         assert!(!session.should_refill());
         session.pending.pop_front();
         assert!(!session.should_refill(), "hysteresis must retain the low-water boundary");
-        while session.pending.len() > session.config.low_water { session.pending.pop_front(); }
+        while session.pending.len() > session.limits.window.low_water { session.pending.pop_front(); }
         assert!(session.should_refill());
     }
     #[test]
@@ -593,5 +673,50 @@ mod tests {
         assert_eq!(stable.max_bytes, 7680 * 4320 * 4 * 4);
         assert!(window.max_bytes <= 1024 * 1024 * 1024);
         assert!(playback_limits(32_768, 32_768, Rational::new(30, 1).unwrap()).is_err());
+    }
+
+    #[cfg(target_os = "ios")]
+    #[test]
+    fn ios_large_video_prefetches_into_display_sized_slots() {
+        let fixture = crate::media::test_fixture("source-time.mp4");
+        let mut asset = crate::media::probe(&fixture).unwrap();
+        asset.width = 7680;
+        asset.height = 3840;
+        let fps = Rational::new(30, 1).unwrap();
+        let request = asset_request(asset.clone(), 1, 1, 0, 1920, 1080);
+        let PlaybackLimits { window, stable, adaptive } = request_limits(&request, fps).unwrap();
+        assert!(adaptive);
+        assert_eq!((window.low_water, window.high_water, window.prefill), (4, 6, 4));
+        assert_eq!((stable.max_frames, stable.max_bytes), (8, 1920 * 1080 * 4 * 8));
+        let mut playback = session();
+        playback.limits = PlaybackLimits { window, stable, adaptive };
+        playback.adaptive = Some(AdaptivePrefetch::new(window.high_water));
+        assert_eq!(playback.prefill_required(), 2);
+        assert_eq!(playback.prefetch_target(), 4);
+
+        let full = asset_request(asset, 1, 1, 0, 7680, 3840);
+        let PlaybackLimits { window, stable, adaptive } = request_limits(&full, fps).unwrap();
+        assert!(!adaptive);
+        assert_eq!(window.high_water, 2);
+        assert_eq!(stable.max_bytes, 7680 * 3840 * 4 * 4);
+    }
+
+    #[test]
+    fn adaptive_prefetch_grows_for_decode_bursts_and_shrinks_after_sustained_headroom() {
+        let period = 33_333_333;
+        let mut prefetch = AdaptivePrefetch::new(6);
+        assert_eq!(prefetch.target, 4);
+        prefetch.observe(2 * period + 1, None, period, 6);
+        assert_eq!(prefetch.target, 6);
+        for _ in 0..30 {
+            prefetch.observe(period / 2, Some(3 * period), period, 6);
+        }
+        assert_eq!(prefetch.target, 6);
+        for _ in 0..94 {
+            prefetch.observe(period / 2, Some(3 * period), period, 6);
+        }
+        assert_eq!(prefetch.target, 3);
+        prefetch.observe(period / 2, Some(period - 1), period, 6);
+        assert_eq!(prefetch.target, 6);
     }
 }

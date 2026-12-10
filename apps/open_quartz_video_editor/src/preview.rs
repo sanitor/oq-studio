@@ -482,6 +482,7 @@ pub struct PreviewProgress {
     pub bytes_peak: u64,
     pub lifetime_peaks: bool,
     pub window_current_capacity: usize,
+    pub prefetch_target: usize,
     pub stable_surfaces: usize,
     pub stable_bytes: u64,
     pub pipeline_creations: u64,
