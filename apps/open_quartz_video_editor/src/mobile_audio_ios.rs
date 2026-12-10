@@ -22,6 +22,7 @@ unsafe extern "C" {
     fn oq_ios_audio_open(
         path: *const c_char,
         stream: i32,
+        start_us: i64,
         error: *mut c_char,
         size: usize,
     ) -> *mut c_void;
@@ -52,13 +53,21 @@ pub(super) fn probe(path: &Path) -> Result<AudioProbe, String> {
 
 pub(super) struct Decoder(NonNull<c_void>);
 
+// This owner only calls AVAssetReader synchronously with exclusive access.
+// Audio playback may move the owner to its worker thread.
+unsafe impl Send for Decoder {}
+
 impl Decoder {
     pub(super) fn open(path: &Path, stream: usize) -> Result<Self, String> {
+        Self::open_from(path, stream, -1)
+    }
+
+    pub(super) fn open_from(path: &Path, stream: usize, start_us: i64) -> Result<Self, String> {
         let path = CString::new(path.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
         let stream = i32::try_from(stream).map_err(|_| "Invalid iOS audio track")?;
         let mut error = [0; 512];
         let handle =
-            unsafe { oq_ios_audio_open(path.as_ptr(), stream, error.as_mut_ptr(), error.len()) };
+            unsafe { oq_ios_audio_open(path.as_ptr(), stream, start_us, error.as_mut_ptr(), error.len()) };
         NonNull::new(handle)
             .map(Self)
             .ok_or_else(|| error_text(&error))

@@ -59,7 +59,7 @@ void oq_ios_audio_probe(const char *path, OQAudioInfo *info) {
     }
 }
 
-void *oq_ios_audio_open(const char *path, int32_t stream, char *error, size_t size) {
+void *oq_ios_audio_open(const char *path, int32_t stream, int64_t start_us, char *error, size_t size) {
     @autoreleasepool {
         AVURLAsset *asset = AudioAsset(path);
         AVAssetTrack *track = [asset trackWithTrackID:stream];
@@ -78,6 +78,13 @@ void *oq_ios_audio_open(const char *path, int32_t stream, char *error, size_t si
             return NULL;
         }
         [reader addOutput:output];
+        if (start_us >= 0) {
+            CMTime start = CMTimeMaximum(track.timeRange.start, CMTimeMake(start_us, 1000000));
+            CMTime end = CMTimeRangeGetEnd(track.timeRange);
+            if (CMTimeCompare(start, end) < 0) {
+                reader.timeRange = CMTimeRangeFromTimeToTime(start, end);
+            }
+        }
         if (![reader startReading]) {
             AudioError(error, size, reader.error.localizedDescription);
             return NULL;

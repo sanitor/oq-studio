@@ -78,6 +78,20 @@ pub struct AudioReader {
     start: i64,
     cancel: Arc<AtomicBool>,
     scratch: Vec<u8>,
+    #[cfg(target_os = "ios")]
+    preview_aac: Option<PreviewAac>,
+}
+
+#[cfg(target_os = "ios")]
+struct PreviewAac {
+    path: std::path::PathBuf,
+    stream: usize,
+    start_us: i64,
+    decoder: Option<platform::Decoder>,
+    buffer: Vec<u8>,
+    cache_start: i64,
+    decoded_end: i64,
+    eof: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -229,6 +243,33 @@ impl AudioReader {
             start: 0,
             cancel,
             scratch: Vec::new(),
+            #[cfg(target_os = "ios")]
+            preview_aac: None,
+        })
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn open_preview(path: &Path, stream: usize, cancel: Arc<AtomicBool>) -> Result<Self, String> {
+        if is_wav(path) {
+            return Self::open(path, stream, cancel);
+        }
+        let audio = platform::probe(path)?.audio.filter(|audio| audio.stream == stream)
+            .ok_or("The selected AAC stream is unavailable")?;
+        let Some(duration_us) = audio.duration_pts else {
+            return Self::open(path, stream, cancel);
+        };
+        let frames = u64::try_from(i128::from(duration_us) * i128::from(audio.rate) / 1_000_000)
+            .map_err(|_| "AAC duration overflow")?;
+        Ok(Self {
+            file: tempfile::tempfile().map_err(io_error)?,
+            format: Wav { data_at: 0, frames, rate: audio.rate, channels: audio.channels, bits: 16, floating: false },
+            start: audio_sample(audio.start_pts, audio.time_base)?,
+            cancel,
+            scratch: Vec::new(),
+            preview_aac: Some(PreviewAac {
+                path: path.to_owned(), stream, start_us: audio.start_pts, decoder: None,
+                buffer: vec![0; 128 * 1024], cache_start: 0, decoded_end: 0, eof: false,
+            }),
         })
     }
 
@@ -300,6 +341,8 @@ impl AudioReader {
             start: origin,
             cancel,
             scratch: Vec::new(),
+            #[cfg(target_os = "ios")]
+            preview_aac: None,
         })
     }
 
@@ -324,6 +367,20 @@ impl AudioReader {
         let from = range.start.max(0);
         let source_position =
             |position: i64| u128::from(position as u64) * u128::from(self.format.rate);
+        #[cfg(target_os = "ios")]
+        if let Some(preview) = &mut self.preview_aac {
+            if range.end > from {
+                let first = (source_position(from) / u128::from(SAMPLE_RATE)) as u64;
+                let until = ((source_position(range.end - 1) / u128::from(SAMPLE_RATE)) as u64)
+                    .saturating_add(2).min(self.format.frames);
+                if first < until {
+                    preview.prepare(&mut self.file, self.format, first as i64, until as i64, &self.cancel)?;
+                    if preview.eof {
+                        self.format.frames = self.format.frames.min(preview.decoded_end as u64);
+                    }
+                }
+            }
+        }
         let end = range.end.min(
             (u128::from(self.format.frames) * u128::from(SAMPLE_RATE)
                 / u128::from(self.format.rate)) as i64,
@@ -366,6 +423,51 @@ impl AudioReader {
     }
 }
 
+#[cfg(target_os = "ios")]
+impl PreviewAac {
+    fn prepare(
+        &mut self, file: &mut File, format: Wav, first: i64, until: i64, cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        if self.decoder.is_none() || first < self.cache_start || first > self.decoded_end.saturating_add(i64::from(format.rate)) {
+            // Allow decoder priming before the requested audio sample. The
+            // returned packet PTS still determines where its PCM is written.
+            self.cache_start = first.saturating_sub(i64::from(format.rate) / 8).max(0);
+            self.decoded_end = self.cache_start;
+            self.eof = false;
+            let offset_us = self.cache_start.saturating_mul(1_000_000) / i64::from(format.rate);
+            let start = if offset_us == 0 { -1 } else {
+                self.start_us.checked_add(offset_us).ok_or("AAC preview seek overflow")?
+            };
+            self.decoder = Some(platform::Decoder::open_from(&self.path, self.stream, start)?);
+            file.set_len(0).map_err(io_error)?;
+        }
+        let stride = format.bytes_per_frame();
+        while self.decoded_end < until && !self.eof {
+            if cancel.load(Ordering::Acquire) { return Err("Audio read cancelled".into()); }
+            let (length, pts) = self.decoder.as_mut().unwrap().read(&mut self.buffer)?;
+            if length == 0 {
+                self.eof = true;
+                break;
+            }
+            if length > self.buffer.len() || length % stride != 0 {
+                return Err("AAC decoder returned a partial PCM frame".into());
+            }
+            let time = (i128::from(pts) - i128::from(self.start_us)) * i128::from(format.rate);
+            let sample = i64::try_from(time.signum() * (time.abs() + 500_000) / 1_000_000)
+                .map_err(|_| "AAC preview sample position overflow")?;
+            let skip = self.decoded_end.saturating_sub(sample).clamp(0, (length / stride) as i64) as usize;
+            if skip * stride == length { continue; }
+            let from = sample + skip as i64;
+            let position = (from as u64).checked_mul(stride as u64).ok_or("AAC preview offset overflow")?;
+            file.seek(SeekFrom::Start(position)).map_err(io_error)?;
+            file.write_all(&self.buffer[skip * stride..length]).map_err(io_error)?;
+            self.decoded_end = from.checked_add((length / stride - skip) as i64)
+                .ok_or("AAC preview sample count overflow")?;
+        }
+        Ok(())
+    }
+}
+
 pub fn audio_sample(pts: i64, time_base: Rational) -> Result<i64, String> {
     let scaled = i128::from(pts) * i128::from(time_base.numerator) * i128::from(SAMPLE_RATE);
     let divisor = i128::from(time_base.denominator);
@@ -375,4 +477,33 @@ pub fn audio_sample(pts: i64, time_base: Rational) -> Result<i64, String> {
 
 fn io_error(error: std::io::Error) -> String {
     format!("WAVE audio: {error}")
+}
+
+
+#[cfg(all(test, target_os = "ios"))]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn aac_preview_reads_only_needed_audio_and_seeks_to_resume_position() {
+        let fixture = crate::media::test_fixture("white_h264_aac_64x64.mp4");
+        let stream = probe(&fixture).unwrap().audio.unwrap().stream;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut full = AudioReader::open(&fixture, stream, cancel.clone()).unwrap();
+        for start in [0, 36_000] {
+            // A fresh reader models starting or resuming the transport.
+            let mut preview = AudioReader::open_preview(&fixture, stream, cancel.clone()).unwrap();
+            let mut actual = [[0.0; 2]; 1024];
+            let mut expected = actual;
+            let range = start..start + actual.len() as i64;
+            full.read(range.clone(), &mut expected).unwrap();
+            preview.read(range, &mut actual).unwrap();
+            let state = preview.preview_aac.unwrap();
+            assert!(state.decoded_end < full.format.frames as i64);
+            assert_eq!(state.cache_start > 0, start > 0);
+            assert!(expected.iter().flatten().any(|sample| sample.abs() > 0.01));
+            assert!(actual.iter().flatten().zip(expected.iter().flatten())
+                .all(|(a, b)| (a - b).abs() < 0.001), "audio samples differ at {start}");
+        }
+    }
 }

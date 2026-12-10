@@ -39,6 +39,7 @@ pub struct AudioMix {
     readers: HashMap<usize, RateReader>,
     nested: Vec<NestedMix>,
     cancel: Arc<AtomicBool>,
+    preview: bool,
     scratch: Vec<StereoSample>,
     track_output: Vec<StereoSample>,
     pub track_peaks: Vec<f32>,
@@ -157,6 +158,7 @@ impl AudioMix {
             readers: HashMap::new(),
             nested,
             cancel,
+            preview: allow_camera_proxy,
             scratch: vec![[0.0; 2]; MAX_AUDIO_BLOCK],
             track_output: vec![[0.0; 2]; MAX_AUDIO_BLOCK],
             track_peaks: vec![0.0; project.audio_tracks.len()],
@@ -219,6 +221,7 @@ impl AudioMix {
                     clip.stream,
                     clip.speed_percent,
                     self.cancel.clone(),
+                    self.preview,
                 )?),
             };
             let len = (to - from) as usize;

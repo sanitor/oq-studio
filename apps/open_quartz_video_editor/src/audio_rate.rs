@@ -25,8 +25,16 @@ impl RateReader {
         stream: usize,
         percent: u16,
         cancel: Arc<AtomicBool>,
+        preview: bool,
     ) -> Result<Self, MediaError> {
-        let reader = AudioReader::open(path, stream, cancel)?;
+        #[cfg(target_os = "ios")]
+        let reader = if preview { AudioReader::open_preview(path, stream, cancel)? }
+            else { AudioReader::open(path, stream, cancel)? };
+        #[cfg(not(target_os = "ios"))]
+        let reader = {
+            let _ = preview;
+            AudioReader::open(path, stream, cancel)?
+        };
         let kernel = if percent == normal_speed() {
             Vec::new()
         } else {
