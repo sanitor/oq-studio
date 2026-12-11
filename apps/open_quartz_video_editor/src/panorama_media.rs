@@ -93,26 +93,35 @@ pub(crate) fn hardware_probe(path: &Path, track: u32) -> Result<(TrackInfo, Came
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) fn hardware_probe(path: &Path, id: u32) -> Result<(TrackInfo, CameraFrame), ImportError> {
-    let (track, codec, samples) = crate::panorama_container::camera_track_format(path, id)?;
+    let (track, track_info) = mobile_track_info(path, id)?;
     let (info, frame) = crate::mobile_video::probe_track(path, id)?;
+    if (track.width, track.height) != (info.width, info.height) {
+        return Err("Camera track dimensions differ from the decoded picture".into());
+    }
+    Ok((track_info, CameraFrame(info, frame)))
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn mobile_track_info(path: &Path, id: u32) -> Result<(crate::panorama_container::VideoTrack, TrackInfo), ImportError> {
+    let (track, codec, samples) = crate::panorama_container::camera_track_format(path, id)?;
     let mut count = u64::from(samples) * u64::from(track.timescale);
     let mut duration = track.duration;
     while duration != 0 {
         (count, duration) = (duration, count % duration);
     }
-    if count == 0 || samples == 0 || track.duration == 0
-        || (track.width, track.height) != (info.width, info.height) {
-        return Err("Camera track has invalid dimensions or presentation timing".into());
+    if count == 0 || samples == 0 || track.duration == 0 {
+        return Err("Camera track has invalid presentation timing".into());
     }
     let fps = Rational::new(
         i32::try_from(u64::from(samples) * u64::from(track.timescale) / count)?,
         i32::try_from(track.duration / count)?,
     )?;
-    Ok((TrackInfo {
+    let info = TrackInfo {
         codec: codec.into(),
         start_pts: Some(0),
         duration_pts: Some(i64::try_from(track.duration)?),
         time_base: Rational::new(1, i32::try_from(track.timescale)?)?,
         average_frame_rate: Some(fps),
-    }, CameraFrame(info, frame)))
+    };
+    Ok((track, info))
 }

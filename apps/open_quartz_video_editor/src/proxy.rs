@@ -195,8 +195,12 @@ impl Proxies {
     }
 
     pub fn apply(&self, asset: &mut MediaAsset) {
+        #[cfg(target_os = "android")]
+        let requires_x4_proxy = !self.enabled && requires_x4_proxy(asset);
         if let Some(panorama) = &mut asset.panorama {
             panorama.preview_proxy = self.enabled || !asset.online;
+            #[cfg(target_os = "android")]
+            { panorama.preview_proxy |= requires_x4_proxy; }
             return;
         }
         if !asset.proxy_eligible() { return; }
@@ -214,6 +218,16 @@ impl Proxies {
         project.assets.iter_mut().for_each(|asset| self.apply(asset));
         project
     }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn requires_x4_proxy(asset: &MediaAsset) -> bool {
+    asset.online && asset.camera_proxy().is_some()
+        && asset.panorama.as_ref().is_some_and(|panorama| {
+            panorama.pipeline.graph().nodes.iter().any(|node|
+                node.data.shader_code.starts_with("// OpenQuartz X4 calibrated preview\n"))
+        })
+        && !crate::mobile_video::supports_x4_native_decode(std::path::Path::new(&asset.path), &asset.fingerprint)
 }
 
 fn proxy_directory() -> Option<PathBuf> {

@@ -51,13 +51,21 @@ pub(crate) fn import(
     }
     let identity = recording_identity(original)?;
     let lenses = read_x4_calibration(&mut std::fs::File::open(original)?)?;
+    let fingerprint = crate::document::fingerprint(original)?;
     let original_tracks = [tracks[0].id, tracks[1].id];
-    let (front, front_frame) = hardware_probe(original, original_tracks[0])?;
-    let (rear, rear_frame) = hardware_probe(original, original_tracks[1])?;
+    #[cfg(target_os = "android")]
+    let proxy_only = !crate::mobile_video::supports_x4_native_decode(original, &fingerprint);
+    #[cfg(not(target_os = "android"))]
+    let proxy_only = false;
+    let matched = requested_proxy.map(Path::to_path_buf).or_else(|| matching_file(original, false));
+    if proxy_only && matched.is_none() {
+        return Err("This device cannot hardware-decode the 3840 × 3840 X4 lens tracks. Keep the matching LRV beside the INSV to edit using its camera proxy.".into());
+    }
+    let (front, rear, decoded) = inspect_original_pair(original, original_tracks, proxy_only)?;
     if front.codec != "hevc" || rear.codec != "hevc"
         || front.time_base != rear.time_base || front.start_pts != rear.start_pts
         || front.average_frame_rate != rear.average_frame_rate
-        || front_frame.pts_ns() != rear_frame.pts_ns()
+        || decoded.as_ref().is_some_and(|(front, rear)| front.pts_ns() != rear.pts_ns())
     {
         return Err("X4 lens tracks must share a HEVC picture clock and first timestamp".into());
     }
@@ -67,19 +75,18 @@ pub(crate) fn import(
     let fps = Rational::new(fps.numerator, fps.denominator)?;
     let time_base = Rational::new(front.time_base.numerator, front.time_base.denominator)?;
     let audio = crate::media::audio_metadata(original)?;
-    let camera_proxy = if let Some(path) = requested_proxy {
-        Some(validate_proxy(path, &identity, &front, duration, audio.as_ref())?)
-    } else {
-        matching_file(original, false).and_then(|path| match validate_proxy(&path, &identity, &front, duration, audio.as_ref()) {
+    let camera_proxy = match matched {
+        Some(path) => match validate_proxy(&path, &identity, &front, duration, audio.as_ref()) {
             Ok(proxy) => Some(proxy),
-            Err(error) => {
+            Err(error) if requested_proxy.is_none() && !proxy_only => {
                 eprintln!("Skipping X4 camera proxy {}: {error}", path.display());
                 None
             }
-        })
+            Err(error) => return Err(error),
+        },
+        None => None,
     };
-    let fingerprint = crate::document::fingerprint(original)?;
-    let rear_roll = estimate_first_pair_roll(&lenses, &front_frame, &rear_frame)
+    let rear_roll = decoded.as_ref().and_then(|(front, rear)| estimate_first_pair_roll(&lenses, front, rear))
         .unwrap_or(0.0);
     let pipeline = stitch_pipeline(original, &lenses, rear_roll)?;
     Ok(MediaAsset {
@@ -104,10 +111,26 @@ pub(crate) fn import(
             original_fingerprint: fingerprint,
             original_tracks: Some(original_tracks),
             camera_proxy,
-            preview_proxy: requested_proxy.is_some(),
+            preview_proxy: requested_proxy.is_some() || proxy_only,
             pipeline,
         }),
     })
+}
+
+fn inspect_original_pair(
+    original: &Path, [front_id, rear_id]: [u32; 2], proxy_only: bool,
+) -> Result<(TrackInfo, TrackInfo, Option<(CameraFrame, CameraFrame)>), ImportError> {
+    #[cfg(target_os = "android")]
+    if proxy_only {
+        let (_, front) = crate::panorama_media::mobile_track_info(original, front_id)?;
+        let (_, rear) = crate::panorama_media::mobile_track_info(original, rear_id)?;
+        return Ok((front, rear, None));
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = proxy_only;
+    let (front, front_frame) = hardware_probe(original, front_id)?;
+    let (rear, rear_frame) = hardware_probe(original, rear_id)?;
+    Ok((front, rear, Some((front_frame, rear_frame))))
 }
 
 fn estimate_first_pair_roll(

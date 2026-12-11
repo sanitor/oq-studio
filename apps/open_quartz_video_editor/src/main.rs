@@ -175,6 +175,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("OPEN_QUARTZ_UI_DEVICE_RUN").is_some() {
         window.set_expose_mobile_playback_metrics(true);
     }
+    #[cfg(all(target_os = "android", feature = "ui-automation"))]
+    window.set_expose_mobile_playback_metrics(true);
     window.set_window_controls_on_left(controls_on_left);
     window.set_mac_style_controls(cfg!(target_os = "macos"));
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

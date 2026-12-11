@@ -15,11 +15,13 @@ component PanoramaOrbit inherits TouchArea {
     in property <string> target;
     in property <float> yaw;
     in property <float> pitch;
+    in property <bool> throttle-preview;
     private property <string> active-target;
     private property <length> start-x;
     private property <length> start-y;
     private property <float> start-yaw;
     private property <float> start-pitch;
+    private property <bool> pending-preview;
     callback edit(string, string, string, string);
     accessible-role: button;
     accessible-label: "Drag panorama to reframe";
@@ -33,15 +35,35 @@ component PanoramaOrbit inherits TouchArea {
     pointer-event(event) => {
         if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
             active-target = root.target;
+            pending-preview = false;
             start-x = self.mouse-x; start-y = self.mouse-y;
             start-yaw = root.yaw; start-pitch = root.pitch;
             root.edit(active-target, "begin", "panorama-view", "");
         } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+            pending-preview = false;
             if abs(self.mouse-x - start-x) > 1px || abs(self.mouse-y - start-y) > 1px { self.send("commit"); }
             else { root.edit(active-target, "cancel", "panorama-view", ""); }
-        } else if event.kind == PointerEventKind.cancel { root.edit(active-target, "cancel", "panorama-view", ""); }
+        } else if event.kind == PointerEventKind.cancel {
+            pending-preview = false;
+            root.edit(active-target, "cancel", "panorama-view", "");
+        }
     }
-    moved => { if self.pressed { self.send("preview"); } }
+    moved => {
+        if self.pressed {
+            if root.throttle-preview { pending-preview = true; }
+            else { self.send("preview"); }
+        }
+    }
+    Timer {
+        interval: 80ms;
+        running: root.throttle-preview && root.pressed;
+        triggered => {
+            if root.pending-preview {
+                root.pending-preview = false;
+                root.send("preview");
+            }
+        }
+    }
 }
 
 
@@ -1440,6 +1462,7 @@ export component EditorWindow inherits Window {
                             // Capture on the stationary viewport. The grips themselves
                             // move while the same pointer capture is active.
                             if root.nodes_open && root.has_monitor_image && !root.reference_viewing && root.pipeline_panorama_target != "": PanoramaOrbit {
+                                throttle-preview: root.mobile_ui;
                                 x: monitor_surface.origin_x; y: monitor_surface.origin_y;
                                 width: root.project_data_width * monitor_surface.fit * 1px;
                                 height: root.project_data_height * monitor_surface.fit * 1px;
@@ -2311,6 +2334,7 @@ export component EditorWindow inherits Window {
                                 background: #0a0b0c;
                                 Image { width: parent.width; height: parent.height; image-fit: contain; source: root.monitor_image; }
                                 if root.pipeline_panorama_target != "": PanoramaOrbit {
+                                    throttle-preview: root.mobile_ui;
                                     width: parent.width; height: parent.height; enabled: !root.pipeline_busy;
                                     target: root.pipeline_panorama_target;
                                     yaw: root.pipeline_panorama_yaw; pitch: root.pipeline_panorama_pitch;

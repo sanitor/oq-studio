@@ -100,7 +100,7 @@ Studio uses Rust and Slint for its native interface and wgpu for rendering. The 
 | iOS and iPadOS 17 or later | Download the Apple Development-signed IPA from [GitHub Releases](https://github.com/sanitor/oq-studio/releases). Use your own Apple Development certificate and provisioning profile to re-sign for a device that the bundled profile does not cover. | Metal and VideoToolbox |
 | Android 10 or later, ARM64 | Download and install the signed APK from [GitHub Releases](https://github.com/sanitor/oq-studio/releases). | Vulkan and MediaCodec |
 
-Starting with 0.22.0 Beta 1, each Studio release includes all four platform packages. The mobile E2E suite covers 138 scenarios, including hardware checks on iPhone and Android devices. [Mobile acceptance notes](apps/open_quartz_video_editor/MOBILE_UI_DESIGN.md#原生接入与验收)
+Starting with 0.22.0 Beta 1, each Studio release includes all four platform packages. The mobile E2E suite maps to all 148 desktop scenarios and includes an additional touch-specific parameter scenario. [Mobile acceptance notes](apps/open_quartz_video_editor/MOBILE_UI_DESIGN.md#原生接入与验收)
 
 ### Build from source
 

@@ -26,6 +26,7 @@ jobs:
         run: |
           'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> $env:GITHUB_ENV
       - run: npm ci
+      - run: npm run test:video-editor:mobile:ui -- --audit
       - run: npm run test:video-editor:portable
   hardware:
     if: github.event_name == 'workflow_dispatch'

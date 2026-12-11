@@ -956,7 +956,14 @@ impl Controller {
                 self.pause();
                 self.proxies.enabled = !self.proxies.enabled;
                 self.requested = None;
-                self.set_proxy_status(if self.proxies.enabled { "Proxy preview enabled" } else { "Original preview enabled" }.into());
+                let status = if self.proxies.enabled { "Proxy preview enabled" } else { "Original preview enabled" };
+                #[cfg(target_os = "android")]
+                let status = if !self.proxies.enabled && self.document.data.assets.iter().any(crate::proxy::requires_x4_proxy) {
+                    "This device still requires the camera proxy for some X4 clips"
+                } else {
+                    status
+                };
+                self.set_proxy_status(status.into());
                 self.request_preview();
             }
             "add-title" => match self.document.add_title(self.playhead) {

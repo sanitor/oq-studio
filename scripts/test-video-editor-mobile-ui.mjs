@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,9 +13,10 @@ import { addIosAppIcon } from './video-editor-ios-icon.mjs';
 import { openIosDevice } from './video-editor-ios-device.mjs';
 
 const [target, device, artifact, ...caseArgs] = process.argv.slice(2);
-if (!['ios', 'ios-device', 'android'].includes(target) || !device || !artifact ||
-    caseArgs.length % 2 || caseArgs.some((arg, index) => index % 2 ? !arg : arg !== '--case')) {
-  throw Error('Usage: test-video-editor-mobile-ui.mjs <ios|ios-device|android> <device> <artifact> [--case "exact case title"]...');
+const auditOnly = target === '--audit' && !device;
+if (!auditOnly && (!['ios', 'ios-device', 'android'].includes(target) || !device || !artifact ||
+    caseArgs.length % 2 || caseArgs.some((arg, index) => index % 2 ? !arg : arg !== '--case'))) {
+  throw Error('Usage: test-video-editor-mobile-ui.mjs --audit | <ios|ios-device|android> <device> <artifact> [--case "exact case title"]...');
 }
 const selectedCases = new Set(caseArgs.filter((_, index) => index % 2));
 const platform = target === 'ios-device' ? 'ios' : target;
@@ -28,9 +29,10 @@ const iPhoneOnly = new Map([
   ['Relink matching original and restore hardware image', 'relink and restore the hardware video decode session'],
   ['Create two real hardware-decoded clips through the native UI', 'two clips created with hardware video decode'],
 ]);
+const mobileOnly = new Set(['Touch dropdown commits the shader enum code and restores it on reopen']);
 const root = fileURLToPath(new URL('../', import.meta.url));
 const output = resolve(process.env.VIDEO_EDITOR_TEST_OUTPUT || join(root, 'test-results/mobile-ui-native', target));
-mkdirSync(output, { recursive: true });
+if (!auditOnly) mkdirSync(output, { recursive: true });
 const readSource = name => readFileSync(join(root, 'scripts', name), 'utf8');
 const id = platform === 'ios' ? `org.openquartz.StudioMobileE2E.p${process.pid}` : 'org.openquartz.studio.mobiletest';
 let port = 49183;
@@ -102,9 +104,14 @@ function stage(local, name) {
   } else if (platform === 'ios') {
     copyFileSync(local, join(directory, name));
   } else {
-    execFileSync(join(sdk, 'platform-tools/adb'), [
-      '-s', device, 'shell', '-T', 'run-as', id, 'tee', `${directory}/${name}`,
-    ], { input: readFileSync(local), stdio: ['pipe', 'ignore', 'pipe'], timeout: 60_000 });
+    const input = openSync(local, 'r');
+    try {
+      execFileSync(join(sdk, 'platform-tools/adb'), [
+        '-s', device, 'shell', '-T', 'run-as', id, 'tee', `${directory}/${name}`,
+      ], { stdio: [input, 'ignore', 'pipe'], timeout: 180_000 });
+    } finally {
+      closeSync(input);
+    }
   }
   return `${directory}/${name}`;
 }
@@ -156,11 +163,12 @@ function deviceFiles(parent = directory) {
   return names.filter(name => name !== '.' && name !== '..' && !/^[\da-f-]{36}\.response$/.test(name)).sort();
 }
 
-async function launch(project, { portrait = false } = {}) {
+async function launch(project, { portrait = false, parameterPresentation } = {}) {
   if (iosDevice) {
-    await iosDevice.launch();
+    await iosDevice.launch(undefined, { parameterPresentation });
   } else if (platform === 'ios') {
-    execFileSync('xcrun', ['simctl', 'launch', '--terminate-running-process', device, id],
+    execFileSync('xcrun', ['simctl', 'launch', '--terminate-running-process', device, id,
+      ...(parameterPresentation ? ['--parameter-presentation', parameterPresentation] : [])],
     { env: { ...process.env, SIMCTL_CHILD_SLINT_MCP_PORT: String(port),
       SIMCTL_CHILD_OPEN_QUARTZ_SIMULATOR_VIDEO_DECODE: simulatorVideo ? '1' : '0',
       SIMCTL_CHILD_OPEN_QUARTZ_EDITOR_RECOVERY_DIR: join(directory, 'recovery'),
@@ -169,7 +177,8 @@ async function launch(project, { portrait = false } = {}) {
       SIMCTL_CHILD_OPEN_QUARTZ_PROXY_CACHE_DIR: join(directory, 'proxies') } });
   } else {
     adb('shell', 'am', 'start', '-S', '-n', `${id}/android.app.NativeActivity`,
-      ...(portrait ? ['--ez', 'studio_test_portrait', 'true'] : []));
+      ...(portrait ? ['--ez', 'studio_test_portrait', 'true'] : []),
+      ...(parameterPresentation ? ['--es', 'studio_test_parameter_presentation', parameterPresentation] : []));
   }
   client = new SlintUiClient(`http://127.0.0.1:${port}/mcp`, {
     timeoutMs: uiTimeout,
@@ -333,6 +342,7 @@ async function seedLinkedVideo(name, { color = 'red', seconds = 5, hz = 440, off
   execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=320x180:r=30:d=${seconds}`,
     '-itsoffset', String(offset), '-f', 'lavfi', '-i',
     `sine=frequency=${hz}:sample_rate=48000:duration=${seconds - offset}`, '-c:v', 'libx264',
+    '-vf', 'scale=in_color_matrix=bt601:out_color_matrix=bt709',
     '-pix_fmt', 'yuv420p', '-color_primaries', 'bt709', '-colorspace', 'bt709', '-color_trc', 'bt709',
     '-threads', '2', '-c:a', 'aac', '-y', local]);
   await importVideoFile(local, name);
@@ -935,14 +945,14 @@ async function expectPreviewRgb(relativeX, relativeY, color) {
     { description: `RGB ${color} at monitor position ${relativeX},${relativeY}` });
 }
 
-async function readPreviewPixels(points) {
+async function readPreviewPixels(points, width = 320, height = 180) {
   const preview = await control('Video preview', 'Image');
   const viewport = await client.properties(client.rootHandle);
   const image = decodePng(await client.screenshot());
-  const fit = Math.min(preview.size.width / 320, preview.size.height / 180);
+  const fit = Math.min(preview.size.width / width, preview.size.height / height);
   return points.map(([relativeX, relativeY]) => {
-    const x = (preview.absolutePosition.x ?? 0) + (preview.size.width - 320 * fit) / 2 + 320 * fit * relativeX;
-    const y = (preview.absolutePosition.y ?? 0) + (preview.size.height - 180 * fit) / 2 + 180 * fit * relativeY;
+    const x = (preview.absolutePosition.x ?? 0) + (preview.size.width - width * fit) / 2 + width * fit * relativeX;
+    const y = (preview.absolutePosition.y ?? 0) + (preview.size.height - height * fit) / 2 + height * fit * relativeY;
     const col = Math.floor(x * image.width / viewport.size.width);
     const row = Math.floor(y * image.height / viewport.size.height);
     const offset = (row * image.width + col) * image.channels;
@@ -1354,20 +1364,49 @@ const addInvert = () => addGraphNode('Invert');
 async function revealNodeProperty(label, role = 'TextInput') {
   const panel = await client.waitFor(async () => (await client.byId('Inspector::properties-scroll'))[0],
     { description: 'the node inspector is open' });
-  const lookup = async () => (await client.byLabel(label, { role, root: panel })).find(item => {
-    const y = item.absolutePosition.y + item.size.height / 2;
-    return y >= panel.absolutePosition.y && y <= panel.absolutePosition.y + panel.size.height;
-  });
-  const visible = await lookup();
-  if (visible) return visible;
-  await scrollElement(panel, 0, 3000, 0.95);
+  const top = panel.absolutePosition.y ?? 0;
+  const bottom = top + panel.size.height;
   for (let step = 0; step < 8; step++) {
-    await delay(30);
-    const item = await lookup();
-    if (item) return item;
-    await scrollElement(panel, 0, -Math.floor(panel.size.height * 0.65), 0.95);
+    const [item] = await client.byLabel(label, { role, root: panel, visible: false });
+    const center = item && (item.absolutePosition.y ?? 0) + item.size.height / 2;
+    if (item && center > top + 4 && center < bottom - 4) return item;
+    const delta = item ? (top + bottom) / 2 - center
+      : step === 0 ? 3000 : -panel.size.height * 0.65;
+    await scrollElement(panel, 0, delta);
+    await delay(160);
   }
   throw Error(`Node inspector does not expose ${label}`);
+}
+
+async function tapNodeProperty(label, role = 'Button') {
+  await waitForPipeline();
+  const item = await client.waitFor(async () => {
+    const current = await revealNodeProperty(label, role);
+    return current.accessibleEnabled !== false && current;
+  }, { description: `enabled ${label}` });
+  // On iOS, Slint's simulated mouse position can miss scroll-view buttons.
+  // The Simulator's native touch path is exercised separately from this action.
+  if (platform === 'ios' || role === 'Switch') await client.activate(item);
+  else await client.click(item);
+}
+
+async function selectNodeOption(label, selected) {
+  // Tapping an already-selected option is idempotent. Reacquire the item
+  // after a pipeline update instead of reusing its briefly disabled handle.
+  await client.waitFor(async () => {
+    if (await selected()) return true;
+    await tapNodeProperty(label);
+    return false;
+  }, { description: `${label} takes effect`, intervalMs: 250 });
+}
+
+async function setNodeSwitch(label, checked) {
+  await client.waitFor(async () => {
+    const item = await revealNodeProperty(label, 'Switch');
+    if (Boolean(item.accessibleChecked) === checked) return true;
+    if (item.accessibleEnabled) await tapNodeProperty(label, 'Switch');
+    return false;
+  }, { description: `${label} is ${checked ? 'on' : 'off'}`, intervalMs: 250 });
 }
 
 async function gradeVersions() {
@@ -1438,15 +1477,19 @@ async function toggleNodeCheckbox(label) {
   await waitForPipeline();
 }
 
-async function editExposure(value) {
-  await click('Parameters');
-  await editNodeProperty(exposureLabel, value);
+async function applyCorrectorDraft() {
   const drafts = () => client.byLabel('Discard changes', { role: 'Button', visible: false });
   if ((await drafts()).length) {
     await activate(() => nodeProperty('Apply Color Corrector'));
     await client.waitFor(async () => !(await drafts()).length, { description: 'Color Corrector changes applied' });
     await waitForPipeline();
   }
+}
+
+async function editExposure(value) {
+  await click('Parameters');
+  await editNodeProperty(exposureLabel, value);
+  await applyCorrectorDraft();
   await click('Close inspector');
 }
 
@@ -1612,7 +1655,340 @@ async function expectSubtitlePixels() {
   }, { description: 'rendered subtitle glyphs on the program monitor' });
 }
 
+function cameraFixture(variable) {
+  const path = process.env[variable];
+  assert(path, `Provide the original camera sample with ${variable}`);
+  return resolve(path);
+}
+
+function cameraPair(dji) {
+  const original = cameraFixture(dji ? 'OPEN_QUARTZ_DJI_OSV_FIXTURE' : 'OPEN_QUARTZ_X4_MOTION_FIXTURE');
+  const proxy = cameraFixture(dji ? 'OPEN_QUARTZ_DJI_LRF_FIXTURE' : 'OPEN_QUARTZ_X4_PROXY_FIXTURE');
+  return { original, proxy, name: basename(original) };
+}
+
+async function importCameraPath(path) {
+  if (!(await client.byLabel('Media actions', { role: 'Button' })).length) await click('Media');
+  await click('Media actions');
+  await fileAction('Import media', path, 'Import media');
+}
+
+async function cameraImport(path, name) {
+  await importCameraPath(path);
+  await client.waitFor(async () => {
+    const current = await state();
+    if (/Cannot import|No hardware MediaCodec/.test(current)) throw Error(current);
+    return current.includes(`Imported ${name}`);
+  }, { description: `Imported ${name}`, timeoutMs: 90_000 });
+  await selectMediaCard(name, { video: true });
+  await waitForDecodedFirstFrame();
+}
+
+async function unsupportedX4Original(path, name) {
+  await importCameraPath(path);
+  const result = await client.waitFor(async () => {
+    const current = await state();
+    if (platform === 'android' && current.includes('cannot hardware-decode the 3840 × 3840 X4 lens tracks'))
+      return 'unsupported';
+    if (current.includes('Cannot import')) throw Error(current);
+    return current.includes(`Imported ${name}`) ? 'imported' : false;
+  }, { description: `native X4 import or verified codec limitation for ${name}`, timeoutMs: 90_000 });
+  if (result === 'unsupported') {
+    await waitState('assets 0; clips 0');
+    return true;
+  }
+  await selectMediaCard(name, { video: true });
+  await waitForDecodedFirstFrame();
+  return false;
+}
+
+const cameraPts = async () => Number(/source PTS (\d+) ns/.exec(await state())?.[1]);
+
+async function seekCameraSource(frame, expectedPts) {
+  const before = await cameraPts();
+  await enter('Source monitor frame', frame);
+  return client.waitFor(async () => {
+    const pts = await cameraPts();
+    if (expectedPts !== undefined) return Math.abs(pts - expectedPts) <= 2000 ? pts : false;
+    return Number.isFinite(pts) && before !== pts && pts > 0 ? pts : false;
+  }, { description: `camera source frame ${frame}`, timeoutMs: 30_000 });
+}
+
+async function addCameraClip() {
+  await click('Add selected media');
+  await waitState('assets 1; clips 1');
+}
+
+async function playCameraClip() {
+  await click('Play');
+  await client.waitFor(async () => {
+    const current = await state();
+    if (videoDecodeError.test(current) || current.includes('Current pipeline failed')) throw Error(current);
+    const image = /source PTS ([1-9]\d*) ns · CPU image bytes (\d+)/.exec(current);
+    return image && (platform !== 'ios' || Number(image[2]) === 0);
+  }, { description: 'camera timeline advances decoded lens pictures', timeoutMs: 30_000 });
+}
+
+async function verifyCameraDelivery(name) {
+  const movie = `${directory}/${name}.mp4`;
+  await beginMp4Range(movie, 0, 6);
+  await waitForMp4();
+  assert(statSync(downloadDeviceFile(movie, `${name}.mp4`)).size > 1000);
+}
+
+async function verifyOfflineCameraProxy(name, { audio = false } = {}) {
+  const { path } = await saveProject('camera-original');
+  const envelope = JSON.parse(readDeviceFile(path));
+  const asset = envelope.data.assets.find(asset => asset.name === name);
+  assert(asset?.panorama.camera_proxy);
+  asset.path = 'missing-camera-original';
+  const offline = join(output, 'camera-offline.oqvideo.json');
+  writeFileSync(offline, JSON.stringify(envelope));
+  await launch(stage(offline, basename(offline)));
+  await waitForDecodedFirstFrame();
+  await playCameraClip();
+  if (audio) await client.waitFor(async () => /Audio output [1-9][0-9]*%/.test(await state()),
+    { description: 'camera proxy plays the linked audio with the original offline' });
+  const [pause] = await client.byLabel('Pause', { role: 'Button' });
+  if (pause) await client.activate(pause);
+  if (envelope.data.audio_tracks.some(track => track.clips.length)) {
+    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Mute Audio 1');
+    await click('Close Audio mixer');
+  }
+  await beginMp4(`${directory}/camera-offline.mp4`);
+  await client.waitFor(async () => {
+    const current = await state();
+    return current.includes('Export failed') && current.includes(`Media offline: ${name}`)
+      && !current.includes(`Audio media offline: ${name}`);
+  }, { description: 'delivery requires the original camera video even without audio' });
+}
+
+const cameraSamplePoints = [0.3, 0.4, 0.5, 0.6, 0.7]
+  .flatMap(y => [0.3, 0.4, 0.5, 0.6, 0.7].map(x => [x, y]));
+
+async function cameraOrientationMatches(original, maxError) {
+  const proxy = await readPreviewPixels(cameraSamplePoints, 2, 1);
+  const error = original.reduce((total, pixel, i) =>
+    total + pixel.slice(0, 3).reduce((sum, value, channel) => sum + Math.abs(value - proxy[i][channel]), 0), 0);
+  assert(error / (original.length * 3) < maxError, `proxy framing and orientation differ by ${error / (original.length * 3)} RGB levels`);
+}
+
+function twoLensFixture(name, packed = false) {
+  const ffmpeg = process.env.OPEN_QUARTZ_TEST_FFMPEG_PATH || join(root, 'apps/open_quartz_slint/runtime/ffmpeg');
+  const path = join(output, name);
+  execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=64x64:r=30:d=1',
+    '-f', 'lavfi', '-i', 'color=blue:s=64x64:r=30:d=1',
+    ...(packed ? ['-filter_complex', '[0:v][1:v]hstack'] : ['-map', '0:v', '-map', '1:v']),
+    '-c:v', 'libx264', '-threads', '2', '-f', 'mp4', '-y', path]);
+  return stage(path, name);
+}
+
 const cases = [
+  ['Panoramic original cannot become a one-lens media card', async () => {
+    await launch();
+    await importCameraPath(twoLensFixture('ordinary-two-tracks.INSV'));
+    await waitState('multiple lens tracks');
+    await waitState('assets 0; clips 0');
+  }],
+  ['Standalone proxy cannot become a packed dual-fisheye clip', async () => {
+    await launch();
+    await importCameraPath(twoLensFixture('standalone.LRV', true));
+    await waitState('An LRV is a camera proxy');
+    const orphan = join(output, 'missing-original.LRF');
+    writeFileSync(orphan, Buffer.alloc(0));
+    await importCameraPath(stage(orphan, basename(orphan)));
+    await waitState('matching DJI OSV');
+    await waitState('assets 0; clips 0');
+  }],
+  ['Malformed camera media leaves the normal import and timeline intact', async () => {
+    await launch();
+    const malformed = join(output, 'malformed.insv');
+    writeFileSync(malformed, Buffer.from([0, 0, 0, 16, 0x6d, 0x6f, 0x6f, 0x76]));
+    await importCameraPath(stage(malformed, basename(malformed)));
+    await waitState('Cannot read camera video tracks');
+    await seedStill();
+    const { path } = await saveProject('after-malformed-camera-media');
+    await launch(path);
+    await waitState('assets 1; clips 1');
+    await expectColor('red');
+  }],
+  ['DJI OSV plays on its own without an LRF', async () => {
+    await launch();
+    const original = cameraFixture('OPEN_QUARTZ_DJI_UNPAIRED_OSV_FIXTURE');
+    const name = basename(original);
+    await cameraImport(stage(original, name), name);
+    await addCameraClip();
+    const { data } = await saveProject('unpaired-osv');
+    const asset = data.assets[0];
+    assert.deepEqual(asset.panorama.original_tracks, [1, 2]);
+    assert.equal(asset.panorama.camera_proxy, undefined);
+    await playCameraClip();
+  }],
+  ['DJI OSV stitches both lens tracks and switches to its camera proxy', async () => {
+    await launch();
+    const { original, proxy, name } = cameraPair(true);
+    await cameraImport(stage(original, name), name);
+    await seekCameraSource(3);
+    const native = await readPreviewPixels(cameraSamplePoints, 2, 1);
+    await importCameraPath(stage(proxy, basename(proxy)));
+    await waitState('Camera proxy preview enabled');
+    await waitState('assets 1; clips 0');
+    await seekCameraSource(15);
+    const pts = await seekCameraSource(3);
+    await cameraOrientationMatches(native, 26);
+    await addCameraClip();
+    const { data } = await saveProject('matched-dji');
+    const asset = data.assets[0];
+    assert.deepEqual(asset.panorama.original_tracks, [1, 2]);
+    const packed = asset.panorama.camera_proxy;
+    assert.equal(basename(packed.path), basename(proxy));
+    assert.equal(packed.left_is_first, true);
+    assert(Number.isSafeInteger(packed.audio_offset_samples));
+    const { fps, last_frame, source_offset_ns } = packed.timing;
+    const index = Math.min(last_frame, Math.floor((Math.max(0, 100_000_000 + source_offset_ns) + 1)
+      * fps.numerator / (1_000_000_000 * fps.denominator)));
+    assert(Math.abs(pts - Math.round(index * 1_000_000_000 * fps.denominator / fps.numerator)) < 2000);
+    await playCameraClip();
+    await verifyCameraDelivery('dji-from-original');
+  }],
+  ['DJI LRF can be imported first and remains playable with its saved OSV offline', async () => {
+    await launch();
+    const { original, proxy, name } = cameraPair(true);
+    stage(original, name);
+    await cameraImport(stage(proxy, basename(proxy)), name);
+    await waitState('Camera proxy preview enabled');
+    await addCameraClip();
+    await verifyOfflineCameraProxy(name, { audio: true });
+  }],
+  ['X4 first frame uses the two native tracks and no transcoded working file', async () => {
+    await launch();
+    const original = cameraFixture('OPEN_QUARTZ_X4_MOTION_FIXTURE');
+    const name = basename(original);
+    if (await unsupportedX4Original(stage(original, name), name)) {
+      return { requiresDevice: 'HEVC hardware decode of both native 3840 × 3840 lenses',
+        verified: 'unsupported original is rejected without a transcoded working file or one-lens asset' };
+    }
+    const imagesBeforePlacing = deviceFiles();
+    await addCameraClip();
+    const { path, data } = await saveProject('native-x4');
+    const asset = data.assets[0];
+    assert.equal(basename(asset.path), name);
+    assert.equal(asset.size_bytes, statSync(original).size);
+    assert.deepEqual(asset.panorama.original_tracks, [1, 2]);
+    assert.deepEqual(clipsOf(data)[0].pipeline, asset.panorama.pipeline);
+    assert(asset.panorama.pipeline.graph.nodes.some(node => node.data.x4PreviewAttitude));
+    assert(!imagesBeforePlacing.includes('panorama-media'));
+    const fps = asset.fps.numerator / asset.fps.denominator;
+    const sequenceFps = data.fps.numerator / data.fps.denominator;
+    if (!(await client.byLabel('Media actions', { role: 'Button' })).length) await click('Media');
+    await selectMediaCard(name, { video: true });
+    await seekCameraSource(4, Math.round(Math.floor(4 * fps / sequenceFps) * 1e9 / fps));
+    await launch(path);
+    await waitForDecodedFirstFrame();
+    await playCameraClip();
+  }],
+  ['X4 LRV stays paired to the original, preserves orientation, and exports from the original', async () => {
+    await launch();
+    const { original, proxy, name } = cameraPair(false);
+    const nativePath = stage(original, name);
+    if (await unsupportedX4Original(nativePath, name)) {
+      await cameraImport(stage(proxy, basename(proxy)), name);
+      await waitState('Camera proxy preview enabled');
+      await proxyAction('Toggle original / proxy preview', 'This device still requires the camera proxy for some X4 clips');
+      await seekCameraSource(4);
+      await addCameraClip();
+      const { data } = await saveProject('x4-proxy-on-limited-hardware');
+      assert.equal(basename(data.assets[0].path), name);
+      assert.equal(basename(data.assets[0].panorama.camera_proxy.path), basename(proxy));
+      const movie = `${directory}/x4-unsupported-original-export.mp4`;
+      await beginMp4Range(movie, 0, 6);
+      await client.waitFor(async () => {
+        const current = await state();
+        return current.includes('Export failed') && current.includes('No hardware MediaCodec accepted this video');
+      }, { description: 'export attempts to decode the online original and rejects unsupported hardware' });
+      assert(!deviceFileExists(movie));
+      await verifyOfflineCameraProxy(name);
+      return { requiresDevice: 'native X4 lens playback and successful original export require 3840 × 3840 hardware decode',
+        verified: 'matching LRV imports on hardware, stays paired and plays offline; delivery rejects an unsupported or missing original' };
+    }
+    await seekCameraSource(3);
+    const native = await readPreviewPixels(cameraSamplePoints, 2, 1);
+    await importCameraPath(stage(proxy, basename(proxy)));
+    await waitState('Camera proxy preview enabled');
+    await seekCameraSource(6);
+    await seekCameraSource(3);
+    await cameraOrientationMatches(native, 32);
+    await proxyAction('Toggle original / proxy preview', 'Original preview enabled');
+    await proxyAction('Toggle original / proxy preview', 'Proxy preview enabled');
+    await addCameraClip();
+    await verifyCameraDelivery('x4-from-original');
+    await launch();
+    await cameraImport(`${directory}/${basename(proxy)}`, name);
+    await waitState('Camera proxy preview enabled');
+    await addCameraClip();
+    await verifyOfflineCameraProxy(name);
+  }],
+  ['X4 projection controls and monitor drag save typed values', async () => {
+    let name;
+    const parameterProject = process.env.VIDEO_EDITOR_X4_PARAMETER_PROJECT;
+    if (parameterProject) {
+      const envelope = JSON.parse(readFileSync(resolve(parameterProject), 'utf8'));
+      const clip = clipsOf(envelope.data)[0];
+      const asset = envelope.data.assets.find(asset => asset.id === clip.asset_id);
+      assert(asset?.panorama.camera_proxy, 'The supplied X4 parameter project should have a paired LRV');
+      const proxy = cameraFixture(process.env.VIDEO_EDITOR_X4_PARAMETER_PROXY
+        ? 'VIDEO_EDITOR_X4_PARAMETER_PROXY' : 'OPEN_QUARTZ_X4_PROXY_FIXTURE');
+      asset.panorama.camera_proxy.path = basename(stage(proxy, basename(proxy)));
+      asset.panorama.camera_proxy.fingerprint = createHash('sha256').update(readFileSync(proxy)).digest('hex');
+      asset.path = 'missing-camera-original.insv';
+      name = asset.name;
+      const portable = join(output, 'x4-parameter-proxy-project.oqvideo.json');
+      writeFileSync(portable, JSON.stringify(envelope));
+      await launch(stage(portable, basename(portable)), { portrait: true });
+      await waitForDecodedFirstFrame();
+    } else {
+      await launch(undefined, { portrait: true });
+      const original = cameraFixture('OPEN_QUARTZ_X4_MOTION_FIXTURE');
+      name = basename(original);
+      if (platform === 'android' && process.env.OPEN_QUARTZ_X4_PROXY_FIXTURE) {
+        const proxy = cameraFixture('OPEN_QUARTZ_X4_PROXY_FIXTURE');
+        stage(proxy, basename(proxy));
+      }
+      await cameraImport(stage(original, name), name);
+      await addCameraClip();
+    }
+    const readNode = data => clipsOf(data)[0].pipeline.graph.nodes.find(node => node.data.shaderCode?.startsWith('// OpenQuartz X4 calibrated preview'));
+    const baseline = readNode((await saveProject('x4-parameters-before')).data);
+    assert(baseline?.data.x4PreviewAttitude);
+    await click('Nodes');
+    await click(`Pipeline for ${name}`);
+    await selectGraphNode(baseline.id);
+    await click('Parameters');
+    await selectNodeOption('Projection Perspective', async () =>
+      (await client.byLabel('Horizontal field of view', { role: 'TextInput', visible: false })).length > 0);
+    await waitForPipeline();
+    await editNodeProperty('Horizontal field of view', 75);
+    await setNodeSwitch('Heading lock', true);
+    await setNodeSwitch('Horizon lock', true);
+    await waitForPipeline();
+    await click('Close inspector');
+    const orbit = await control('Drag panorama to reframe', 'Button');
+    await client.drag(orbit, { x: orbit.absolutePosition.x + orbit.size.width * .36,
+      y: orbit.absolutePosition.y + orbit.size.height * .6 });
+    await waitForPipeline();
+    const { path, data } = await saveProject('x4-parameters-after');
+    const uniforms = readNode(data).data.uniforms;
+    assert.equal(uniforms.Perspective, 1);
+    assert.equal(uniforms.Horizontal_FOV, 75);
+    assert.equal(uniforms.Heading_Lock, true);
+    assert.equal(uniforms.Horizon_Lock, true);
+    assert.notEqual(uniforms.Yaw, baseline.data.uniforms.Yaw);
+    assert.notEqual(uniforms.Pitch, baseline.data.uniforms.Pitch);
+    await launch(path);
+    await waitForDecodedFirstFrame();
+    assert.deepEqual(readNode((await saveProject('x4-parameters-reopened')).data).data.uniforms, uniforms);
+  }],
   ['Empty native window', async () => {
     await launch();
     await waitState('assets 0; clips 0');
@@ -3382,7 +3758,7 @@ const cases = [
         const name = `hardware-${codec}.mp4`;
         const fixture = join(output, name);
         execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=640x360:r=30:d=1',
-          '-vf', "drawbox=color=blue:t=fill:enable='gte(t,0.5)'",
+          '-vf', "drawbox=color=blue:t=fill:enable='gte(t,0.5)',scale=in_color_matrix=bt601:out_color_matrix=bt709",
           '-an', '-pix_fmt', 'yuv420p', '-color_primaries', 'bt709', '-colorspace', 'bt709', '-color_trc', 'bt709',
           '-c:v', encoder, '-threads', '2', '-tag:v', codec === 'hevc' ? 'hvc1' : 'avc1', '-y', fixture]);
         const video = stage(fixture, name);
@@ -3866,12 +4242,11 @@ const cases = [
     await client.click(await timelineClip(asset.name));
     await click('Properties');
     await click('Expand');
-    await enter('Source in', asset.start_pts + scale / 2);
-    const out = await revealProperty('clip_properties', 'Source out');
-    await client.click(out);
-    await client.setValue(out, asset.start_pts + scale * 2);
-    await client.key('\n');
+    await setClipProperty('Source in', asset.start_pts + scale / 2);
+    await setClipProperty('Source out', asset.start_pts + scale * 2);
     await click('Close inspector');
+    await client.waitFor(async () => (await timelineClip(asset.name)).accessibleDescription.includes('start 155 frames; duration 45'),
+      { description: 'Source out trims the clip to 45 sequence frames' });
     const { data } = await saveProject('mobile-interaction');
     const clip = clipsOf(data).find(item => item.asset_id === asset.id);
     assert.equal(data.name, 'Mobile interaction coverage');
@@ -5373,7 +5748,7 @@ const cases = [
     const draft = await exposureInput();
     await client.click(draft);
     await client.setValue(draft, '-1');
-    await client.activate(await nodeProperty('Cancel Corrector gesture'));
+    await click('Discard changes');
     await client.waitFor(async () => Number((await exposureInput()).accessibleValue) === -2,
       { description: 'cancel restores the last committed exposure' });
     await click('Close inspector');
@@ -5477,8 +5852,9 @@ const cases = [
     const exposure = await exposureInput();
     await client.click(exposure);
     await client.setValue(exposure, '-1');
-    await client.activate(await nodeProperty('Cancel Corrector gesture'));
-    assert.equal(Number((await exposureInput()).accessibleValue), -2);
+    await click('Discard changes');
+    await client.waitFor(async () => Number((await exposureInput()).accessibleValue) === -2,
+      { description: 'discard restores the reopened exposure' });
     await click('Close inspector');
     assert.equal((await client.byLabel('Pause', { role: 'Button' })).length, 0);
     const reopened = (await saveProject('managed-native-corrector-reopened')).data;
@@ -5535,6 +5911,7 @@ const cases = [
     await click('Parameters');
     await client.activate(await nodeProperty('Corrector palette Curves'));
     await editNodeProperty('Corrector Mid grey (+0 EV)', -2);
+    await applyCorrectorDraft();
     for (const channel of ['Red', 'Green', 'Blue', 'Master']) {
       await client.activate(await nodeProperty(`Corrector curve ${channel}`));
       assert.equal(Number((await revealNodeProperty('Corrector Mid grey (+0 EV)')).accessibleValue), channel === 'Master' ? -2 : 0);
@@ -5977,6 +6354,129 @@ const cases = [
     await field('Search nodes', '');
     await client.waitFor(async () => (await tiles()).length > 3, { description: 'restored node catalog' });
   }],
+  ['Client presentation override and typed Corrector controls preserve render values', async () => {
+    const presentation = join(output, 'parameter-presentation.json');
+    writeFileSync(presentation, JSON.stringify({
+      corrector: { temperature: { label: 'Warmth override', description: 'Client white balance' } },
+    }));
+    const options = { portrait: true, parameterPresentation: stage(presentation, basename(presentation)) };
+    await launch(undefined, options);
+    await seedStill();
+    await click('Nodes');
+    await selectGraphNode('video');
+    const id = await addGraphNode('Color Corrector');
+    await selectGraphNode(id);
+    await click('Parameters');
+    const label = 'Corrector Warmth override';
+    const slider = async () => revealNodeProperty(`Drag ${label}`, 'Slider');
+    const input = async () => revealNodeProperty(label, 'TextInput');
+    const value = async () => Number((await input()).accessibleValue);
+    const visibleSlider = await slider();
+    assert(visibleSlider.size.height >= 44, 'mobile slider has a full touch target');
+    const x = visibleSlider.absolutePosition.x, y = visibleSlider.absolutePosition.y;
+    await client.drag(visibleSlider, { x: x + visibleSlider.size.width / 2, y: y - 25 });
+    assert.equal(await value(), 0, 'a vertical swipe over the slider leaves the parameter alone');
+    const horizontal = await slider();
+    await client.drag(horizontal, { x: horizontal.absolutePosition.x + horizontal.size.width * .8,
+      y: horizontal.absolutePosition.y + horizontal.size.height / 2 });
+    await waitForPipeline();
+    await client.waitFor(async () => (await value()) > 20, { description: 'horizontal drag commits the temperature' });
+    const reset = await revealNodeProperty('Reset Warmth override', 'Button');
+    assert(reset.size.width >= 44 && reset.size.height >= 44, 'reset meets the mobile touch target');
+    await selectNodeOption('Reset Warmth override', async () => (await value()) === 0);
+    await editNodeProperty(label, 25);
+    await tapNodeProperty('Corrector palette Qualifier');
+    await toggleNodeCheckbox('Qualifier enabled');
+    await selectNodeOption('Corrector Output Matte', async () =>
+      (await client.byLabel('Corrector Output Matte', { role: 'Button', visible: false }))
+        .some(item => item.accessibleChecked));
+    await waitForPipeline();
+    await click('Close inspector');
+    await expectRgbWhere((r, g, b) => Math.min(r, g, b) > 240, 'typed Qualifier shows a white matte');
+    const { path, data } = await saveProject('typed-corrector');
+    const config = clipsOf(data)[0].pipeline.graph.nodes.find(node => node.id === id).data.colorCorrector;
+    assert.deepEqual(config.primaries.whiteBalance, [0.25, 0]);
+    assert.equal(config.qualifier.matteOutput, 1);
+    await click('Undo');
+    await expectColor('red');
+    await click('Redo');
+    const redone = await saveProject('typed-corrector-redone');
+    assert.deepEqual(clipsOf(redone.data)[0].pipeline.graph.nodes.find(node => node.id === id).data.colorCorrector, config);
+    await launch(path, options);
+    await click('Nodes');
+    await click('Pipeline for red-still.png');
+    await selectGraphNode(id);
+    await click('Parameters');
+    await tapNodeProperty('Corrector palette Primaries');
+    assert.equal(await value(), 25);
+    await tapNodeProperty('Corrector palette Qualifier');
+    const range = await revealNodeProperty('Lightness range range', 'Slider');
+    assert(range.size.height >= 44);
+    await client.drag(range, { x: range.absolutePosition.x + range.size.width * 0.75,
+      y: range.absolutePosition.y + range.size.height / 2 });
+    await waitForPipeline();
+    await click('Close inspector');
+    const changed = await saveProject('typed-corrector-range');
+    const qualifier = clipsOf(changed.data)[0].pipeline.graph.nodes.find(node => node.id === id).data.colorCorrector.qualifier;
+    assert.equal(qualifier.lightnessMin, 0);
+    assert(qualifier.lightnessMax > 0.65 && qualifier.lightnessMax < 0.85);
+  }],
+  ['Touch dropdown commits the shader enum code and restores it on reopen', async () => {
+    const name = 'touch-enum.mp4';
+    await openNodeClip(name);
+    await selectGraphNode('video');
+    const shader = await addGraphNode('Custom Shader');
+    await selectGraphNode(shader);
+    await click('Parameters');
+    await changeShader(`
+@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var imageSampler: sampler;
+@group(0) @binding(2) var<uniform> Mode: i32;
+@fragment fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
+    if Mode == 7 { return vec4f(0.0, 1.0, 0.0, 1.0); }
+    return textureSample(image, imageSampler, uv);
+}`);
+    await waitForPipeline();
+    await client.waitFor(async () => (await client.byLabel(/^Input .* Mode$/, { role: 'Button', visible: false }))[0],
+      { description: 'compiled integer uniform port' });
+    await click('Collapse SHADER EDITOR');
+    await editNodeProperty('Uniform Mode', 0);
+    await expectColor('red');
+    await click('Close inspector');
+    const { path } = await saveProject('dropdown-seed');
+    const envelope = JSON.parse(readDeviceFile(path));
+    const shaderNode = data => clipForMedia(data, name).pipeline.graph.nodes.find(node => node.id === shader);
+    const node = shaderNode(envelope.data);
+    assert(node.data.inputs.some(port => port.label === 'Mode'));
+    node.data.parameterDefinitions = { Mode: { options: [[0, 'Original'], [7, 'Green']] } };
+    const fixture = join(output, 'dropdown-with-options.oqvideo.json');
+    writeFileSync(fixture, JSON.stringify(envelope));
+    const openMode = async saved => {
+      await launch(saved, { portrait: true });
+      await click('Nodes');
+      await click(`Pipeline for ${name}`);
+      await selectGraphNode(shader);
+      await click('Parameters');
+      return revealNodeProperty('Mode', 'Button');
+    };
+    const menu = await openMode(stage(fixture, basename(fixture)));
+    assert(menu.size.height >= 44);
+    assert.equal(menu.accessibleValue, 'Original');
+    await tapNodeProperty('Mode');
+    const green = await revealNodeProperty('Mode Green', 'Button');
+    assert(green.size.height >= 44);
+    await tapNodeProperty('Mode Green');
+    await waitForPipeline();
+    await click('Close inspector');
+    await greenPreview();
+    const saved = await saveProject('dropdown-committed');
+    assert.equal(shaderNode(saved.data).data.uniforms.Mode, 7);
+    await click('Undo');
+    await expectColor('red');
+    await click('Redo');
+    await greenPreview();
+    assert.equal((await openMode(saved.path)).accessibleValue, 'Green');
+  }],
   ['Source and output remain selectable, read-only and non-deletable', async () => {
     await launch();
     await seedStill();
@@ -6026,8 +6526,9 @@ function writeReport() {
   const valid = !report.setupError && !report.runError && !report.cleanupError && cases.length > 0 && !missing.length;
   const passed = valid && cases.every(result => result.status === 'passed');
   const profilePassed = valid && cases.every(result => {
-    if (selectedCases.size) return !selectedCases.has(result.title) || result.status === 'passed';
-    return result.status === 'passed' || (simulatorVideo && result.status === 'requires-device');
+    const verifiedAndroidLimit = platform === 'android' && result.status === 'requires-device' && Boolean(result.verified);
+    if (selectedCases.size) return !selectedCases.has(result.title) || result.status === 'passed' || verifiedAndroidLimit;
+    return result.status === 'passed' || ((simulatorVideo || verifiedAndroidLimit) && result.status === 'requires-device');
   });
   writeFileSync(join(output, 'result.json'), JSON.stringify({ ...report, cases, passed, profilePassed }, null, 2) + '\n');
   return { profilePassed, cases };
@@ -6055,15 +6556,31 @@ function prepareCase(index, attempt) {
 }
 
 function mobileAutomationDisconnected(error) {
-  return /fetch failed|socket closed|other side closed|ECONNRESET|EPIPE/i.test(
+  return error.cause?.name === 'TimeoutError' || /fetch failed|socket closed|other side closed|ECONNRESET|EPIPE/i.test(
     `${error.message} ${error.cause?.message ?? ''} ${error.cause?.cause?.message ?? ''}`);
 }
 
-try {
+function registerCases() {
+  const registered = new Set();
   for (const [title] of cases) {
-    assert(desktopCases.delete(title), `Unmatched or duplicate mobile case ID: ${title}`);
-    report.cases.push({ title, status: 'not-run' });
+    assert(!registered.has(title) && (desktopCases.delete(title) || mobileOnly.has(title)),
+      `Unmatched or duplicate mobile case ID: ${title}`);
+    registered.add(title);
   }
+  for (const title of mobileOnly) assert(registered.has(title), `Unregistered mobile-only case: ${title}`);
+  return registered;
+}
+
+if (auditOnly) {
+  const registered = registerCases();
+  console.log(JSON.stringify({ desktopCovered: registered.size - mobileOnly.size, mobileOnly: mobileOnly.size,
+    missing: [...desktopCases].sort() }, null, 2));
+  if (desktopCases.size) process.exitCode = 1;
+  process.exit();
+}
+
+try {
+  for (const title of registerCases()) report.cases.push({ title, status: 'not-run' });
   for (const title of iPhoneOnly.keys()) {
     assert(cases.some(([registered]) => registered === title), `Unknown iPhone-only case: ${title}`);
   }
@@ -6086,7 +6603,7 @@ try {
       writeReport();
       continue;
     }
-    uiTimeout = title.includes('resident Person Matte') ? 45_000 : 12_000;
+    uiTimeout = title.includes('resident Person Matte') || title.startsWith('X4 projection controls') ? 45_000 : 12_000;
     for (let attempt = 1; ; attempt++) {
       try {
         prepareCase(index, attempt);
@@ -6138,6 +6655,6 @@ try {
   try { cleanup(); } catch (error) { report.cleanupError = error.message; }
   const { profilePassed, cases } = writeReport();
   report.profilePassed = profilePassed;
-  console.log(`[${platform}] ${cases.filter(result => result.status === 'passed').length}/${cases.length} desktop cases passed. Evidence: ${output}`);
+  console.log(`[${platform}] ${cases.filter(result => result.status === 'passed').length}/${cases.length} scenarios passed. Evidence: ${output}`);
 }
 if (!report.profilePassed) process.exitCode = 1;

@@ -130,6 +130,26 @@ pub(crate) fn load_class<'local>(
     Ok(JClass::from(class))
 }
 
+pub(crate) fn supports_x4_native_decode(path: &Path, fingerprint: &str) -> bool {
+    static SUPPORTED: std::sync::LazyLock<Mutex<std::collections::BTreeMap<String, bool>>> =
+        std::sync::LazyLock::new(Default::default);
+    if let Some(supported) = SUPPORTED.lock().unwrap().get(fingerprint).copied() {
+        return supported;
+    }
+    // Some codecs report the dimensions as supported but reject the actual
+    // track format or cannot start both hardware sessions simultaneously.
+    let probe = Decoder::open_track(path, Some(1))
+        .and_then(|front| Decoder::open_track(path, Some(2)).map(|rear| (front, rear)));
+    let supported = match probe {
+        Ok(_) => true,
+        Err(error) if error.contains("No hardware MediaCodec accepted this video") => false,
+        // A temporary Activity or storage error should not permanently disable decoding.
+        Err(_) => return true,
+    };
+    SUPPORTED.lock().unwrap().insert(fingerprint.to_owned(), supported);
+    supported
+}
+
 pub(super) struct Decoder {
     pub(super) info: VideoInfo,
     instance: GlobalRef,

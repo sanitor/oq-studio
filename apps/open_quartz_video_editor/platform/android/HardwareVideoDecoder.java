@@ -35,7 +35,7 @@ public final class HardwareVideoDecoder implements AutoCloseable {
     private boolean inputEnded;
     private boolean outputEnded;
     private Frame previous;
-    private Frame next;
+    private OutputBuffer next;
     private long lastTargetUs = Long.MIN_VALUE;
 
     public HardwareVideoDecoder(String path, int videoOrdinal) throws IOException {
@@ -90,12 +90,20 @@ public final class HardwareVideoDecoder implements AutoCloseable {
             for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
                 if (info.isEncoder() || !info.isHardwareAccelerated() || info.isSoftwareOnly()) continue;
                 try {
-                    if (!info.getCapabilitiesForType(mime).isFormatSupported(format)) continue;
-                    if (reader != null) {
-                        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010);
+                    MediaCodecInfo.CodecCapabilities capabilities = info.getCapabilitiesForType(mime);
+                    MediaFormat configuration = new MediaFormat(format);
+                    if (!capabilities.isFormatSupported(configuration)) {
+                        // Some camera proxies advertise an AVC level above what
+                        // their picture size, rate and profile require. Keep those
+                        // limits in the query and let the hardware validate the SPS.
+                        if (!"video/avc".equals(mime) || !configuration.containsKey(MediaFormat.KEY_LEVEL)) continue;
+                        configuration.removeKey(MediaFormat.KEY_LEVEL);
+                        if (!capabilities.isFormatSupported(configuration)) continue;
                     }
+                    if (reader != null) configuration.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010);
                     candidate = MediaCodec.createByCodecName(info.getName());
-                    candidate.configure(format, reader == null ? null : reader.getSurface(), null, 0);
+                    candidate.configure(configuration, reader == null ? null : reader.getSurface(), null, 0);
                     candidate.start();
                     selectedName = info.getName();
                     break;
@@ -148,49 +156,76 @@ public final class HardwareVideoDecoder implements AutoCloseable {
             extractor.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
         }
         lastTargetUs = target;
-        while (next == null || next.ptsUs <= relativeUs) {
-            if (next != null) {
-                previous = next;
+        OutputBuffer selected = null;
+        try {
+            if (next == null) next = dequeuePicture();
+            while (next != null && next.ptsUs - originUs <= relativeUs) {
+                // Decode intervening reference pictures without copying their
+                // pixels. Only the final frame selected by PTS reaches the CPU.
+                OutputBuffer superseded = selected;
+                selected = next;
+                next = null;
+                if (superseded != null) codec.releaseOutputBuffer(superseded.index, false);
+                next = dequeuePicture();
             }
-            next = decodeNext(true);
-            if (next == null) break;
+            if (selected == null && previous == null) {
+                selected = next;
+                next = null;
+            }
+            if (selected != null) {
+                OutputBuffer picture = selected;
+                selected = null;
+                previous = readPicture(picture, true);
+            }
+        } finally {
+            if (selected != null) codec.releaseOutputBuffer(selected.index, false);
         }
-        Frame frame = previous != null ? previous : next;
-        if (frame == null) throw new IOException("Hardware codec produced no presentation frame");
-        return frame;
+        if (previous == null) throw new IOException("Hardware codec produced no presentation frame");
+        return previous;
     }
 
     public Frame nextFrame(boolean pixels) throws IOException {
-        return decodeNext(pixels);
+        if (next != null) {
+            codec.releaseOutputBuffer(next.index, false);
+            next = null;
+        }
+        OutputBuffer picture = dequeuePicture();
+        return picture == null ? null : readPicture(picture, pixels);
     }
 
-    private Frame decodeNext(boolean pixels) throws IOException {
+    private OutputBuffer dequeuePicture() throws IOException {
         long deadline = System.nanoTime() + TIMEOUT_NS;
         while (!outputEnded) {
             if (System.nanoTime() >= deadline) throw new IOException("Hardware decoder timed out");
             feed();
             int index = codec.dequeueOutputBuffer(output, 5_000);
             if (index < 0) continue;
-            boolean released = false;
-            try {
-                outputEnded = (output.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
-                if (output.size > 0 && (output.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                    if (!pixels) return new Frame(output.presentationTimeUs - originUs, null);
-                    MediaFormat outputFormat = codec.getOutputFormat(index);
-                    if (surfaceReader != null) {
-                        codec.releaseOutputBuffer(index, true);
-                        released = true;
-                    }
-                    try (Image image = surfaceReader == null ? codec.getOutputImage(index) : surfaceImage(deadline)) {
-                        if (image == null) throw new IOException("Hardware codec provided no video image");
-                        return convert(image, output.presentationTimeUs, outputFormat);
-                    }
-                }
-            } finally {
-                if (!released) codec.releaseOutputBuffer(index, false);
+            outputEnded = (output.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+            if (output.size > 0 && (output.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                return new OutputBuffer(index, output.presentationTimeUs);
             }
+            codec.releaseOutputBuffer(index, false);
         }
         return null;
+    }
+
+    private Frame readPicture(OutputBuffer picture, boolean pixels) throws IOException {
+        boolean released = false;
+        try {
+            if (!pixels) return new Frame(picture.ptsUs - originUs, null);
+            MediaFormat outputFormat = codec.getOutputFormat(picture.index);
+            if (surfaceReader != null) {
+                codec.releaseOutputBuffer(picture.index, true);
+                released = true;
+            }
+            try (Image image = surfaceReader == null ? codec.getOutputImage(picture.index)
+                    : surfaceImage(System.nanoTime() + TIMEOUT_NS)) {
+                if (image == null) throw new IOException("Hardware codec provided no video image");
+                return convert(image, picture.ptsUs, outputFormat);
+            }
+        } finally {
+            if (!released) codec.releaseOutputBuffer(picture.index, false);
+        }
     }
 
     private Image surfaceImage(long deadline) throws IOException {
@@ -286,6 +321,16 @@ public final class HardwareVideoDecoder implements AutoCloseable {
 
     private static byte clamp(int component) {
         return (byte) Math.max(0, Math.min(255, component));
+    }
+
+    private static final class OutputBuffer {
+        final int index;
+        final long ptsUs;
+
+        OutputBuffer(int index, long ptsUs) {
+            this.index = index;
+            this.ptsUs = ptsUs;
+        }
     }
 
     @Override

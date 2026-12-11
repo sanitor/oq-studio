@@ -176,7 +176,7 @@ export function openIosDevice(device, app) {
       directory = dirname(fileURLToPath(JSON.parse(readFileSync(copyResult, 'utf8')).result.destination));
       return directory;
     },
-    async launch(project) {
+    async launch(project, { parameterPresentation } = {}) {
       const environment = {
         SLINT_MCP_PORT: '49182',
         OPEN_QUARTZ_UI_DEVICE_RUN: run,
@@ -189,7 +189,8 @@ export function openIosDevice(device, app) {
         try {
           rmSync(launchResult, { force: true });
           dc('process', 'launch', '--timeout', '12', '--terminate-existing', '--environment-variables',
-            JSON.stringify(environment), '--json-output', launchResult, id, ...(project ? ['--project', project] : []));
+            JSON.stringify(environment), '--json-output', launchResult, id, ...(project ? ['--project', project] : []),
+            ...(parameterPresentation ? ['--parameter-presentation', parameterPresentation] : []));
           break;
         } catch (error) {
           if (attempt >= 2 || !error.stderr?.includes('process identifier of the launched application could not be determined')) {

@@ -146,6 +146,14 @@ npm run test:video-editor:mobile:unit -- android DEVICE_SERIAL
 
 移动 E2E 从两套桌面 Studio 用例读取功能清单。每条移动用例使用相同的用例名称和对应的移动端操作。失败和缺项都进入 `result.json`。iOS 模拟器清单通过时会记录 `profilePassed`，需要真机的用例标为 `requires-device`，全部用例通过后才记录 `passed`。
 
+`npm run test:video-editor:mobile:ui -- --audit` 在没有设备或测试包时也能检查桌面到移动端的映射，CI 会检查缺项和重复名称。当前清单有 148 条桌面对应用例和 1 条手机下拉控件用例。
+
+全景用例沿用桌面测试的相机素材环境变量。用 `OPEN_QUARTZ_X4_MOTION_FIXTURE` 和 `OPEN_QUARTZ_X4_PROXY_FIXTURE` 指定带姿态数据的 INSV 和配套 LRV，用 `OPEN_QUARTZ_DJI_OSV_FIXTURE` 和 `OPEN_QUARTZ_DJI_LRF_FIXTURE` 指定匹配的 DJI 主片和代理。用 `OPEN_QUARTZ_DJI_UNPAIRED_OSV_FIXTURE` 指定单独导入的 OSV。用例会把有配对关系的文件按原名放在同一目录；单独导入时只放 OSV。无效文件和不匹配的文件由运行器生成，不需要相机样本。
+
+Android 设备如果无法硬解 X4 的 3840 × 3840 镜头轨，可以通过匹配的 LRV 编辑。用例验证代理配对、离线播放和原片交付限制，并把该设备无法完成的原片画面比对和成功交付标为 `requires-device`。报告的 `passed` 要求执行全部原片步骤。
+
+测试 X4 参数时也可以用 `VIDEO_EDITOR_X4_PARAMETER_PROJECT` 指定已配对 LRV 的工程。默认使用 `OPEN_QUARTZ_X4_PROXY_FIXTURE`，可用 `VIDEO_EDITOR_X4_PARAMETER_PROXY` 指定同画面的兼容代理做控件回归。
+
 ```sh
 npm run build:video-editor:mobile -- ios-sim
 npm run test:video-editor:mobile:ui -- ios booted \

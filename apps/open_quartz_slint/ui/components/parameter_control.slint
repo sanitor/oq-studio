@@ -1,6 +1,5 @@
-import { Switch } from "std-widgets.slint";
-import { ActionSymbol, ToolButton } from "action_button.slint";
-import { Button, ComboBox, LineEdit } from "compact_widgets.slint";
+import { Switch, Button as StandardButton, ComboBox as StandardComboBox, LineEdit as StandardLineEdit } from "std-widgets.slint";
+import { ActionIcon, ActionSymbol, ToolButton } from "action_button.slint";
 import { Theme } from "../theme.slint";
 
 export struct ParameterControlModel {
@@ -21,19 +20,88 @@ export component ParameterTrack inherits Rectangle {
     border-radius: 2px;
 }
 
+component ParameterDrag inherits TouchArea {
+    in property <bool> touch-layout;
+    private property <length> start-x;
+    private property <length> start-y;
+    private property <bool> adjusting;
+    private property <bool> scrolling;
+    callback begin();
+    callback preview();
+    callback commit();
+    callback cancel();
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+            self.start-x = self.mouse-x;
+            self.start-y = self.mouse-y;
+            self.scrolling = false;
+            self.adjusting = !root.touch-layout;
+            if self.adjusting { root.begin(); root.preview(); }
+        } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+            if !self.scrolling {
+                if !self.adjusting { root.begin(); }
+                root.commit();
+            }
+            self.adjusting = false;
+        } else if event.kind == PointerEventKind.cancel {
+            if self.adjusting { root.cancel(); }
+            self.adjusting = false;
+        }
+    }
+    moved => {
+        if self.pressed && !self.adjusting && !self.scrolling {
+            let dx = abs(self.mouse-x - self.start-x);
+            let dy = abs(self.mouse-y - self.start-y);
+            if dx >= 6px && dx >= dy {
+                self.adjusting = true;
+                root.begin();
+            } else if dy >= 6px && dy > dx { self.scrolling = true; }
+        }
+        if self.pressed && self.adjusting { root.preview(); }
+    }
+}
+
 export component ParameterControl inherits VerticalLayout {
     in property <ParameterControlModel> model;
     in property <bool> editable: true;
     in property <bool> touch-layout: false;
     in property <string> accessible-prefix;
+    private property <bool> show-options;
     callback edit(string, string);
     spacing: 3px;
-    if root.model.widget == "switch": Switch {
+    if root.model.widget == "switch" && !root.touch-layout: Switch {
         text: root.model.label;
         accessible-label: root.accessible-prefix + root.model.label;
         checked: root.model.checked;
         enabled: root.editable;
         toggled => { root.edit("commit", self.checked ? "true" : "false"); }
+    }
+    if root.model.widget == "switch" && root.touch-layout: Rectangle {
+        height: 44px;
+        accessible-role: switch;
+        accessible-label: root.accessible-prefix + root.model.label;
+        accessible-enabled: root.editable;
+        accessible-checkable: true;
+        accessible-checked: root.model.checked;
+        accessible-action-default => { if root.editable { root.edit("commit", root.model.checked ? "false" : "true"); } }
+        HorizontalLayout {
+            spacing: 10px;
+            opacity: root.editable ? 1 : 0.55;
+            Rectangle {
+                width: 42px; height: 24px; border-radius: 12px;
+                background: root.model.checked ? Theme.accent : Theme.card;
+                Rectangle {
+                    width: 16px; height: 16px; border-radius: 8px;
+                    x: root.model.checked ? parent.width - self.width - 4px : 4px;
+                    y: 4px; background: Theme.foreground;
+                }
+            }
+            Text { text: root.model.label; color: Theme.foreground; vertical-alignment: center; }
+        }
+        TouchArea {
+            enabled: root.editable;
+            clicked => { root.edit("commit", root.model.checked ? "false" : "true"); }
+        }
     }
     if root.model.widget != "switch": Text {
         text: root.model.label;
@@ -41,7 +109,10 @@ export component ParameterControl inherits VerticalLayout {
         font-size: 11px;
         overflow: elide;
     }
-    if root.model.widget == "dropdown": ComboBox {
+    if root.model.widget == "dropdown" && !root.touch-layout: StandardComboBox {
+        min-height: 22px;
+        preferred-height: self.min-height;
+        max-height: self.min-height;
         accessible-label: root.accessible-prefix + root.model.label;
         model: root.model.options;
         current-index: root.model.choice;
@@ -52,9 +123,36 @@ export component ParameterControl inherits VerticalLayout {
             }
         }
     }
+    if root.model.widget == "dropdown" && root.touch-layout: StandardButton {
+        min-height: 44px;
+        text: root.model.choice >= 0 && root.model.choice < root.model.options.length
+            ? root.model.options[root.model.choice] : "Choose";
+        accessible-label: root.accessible-prefix + root.model.label;
+        accessible-value: self.text;
+        enabled: root.editable;
+        clicked => { root.show-options = !root.show-options; }
+    }
+    if root.model.widget == "dropdown" && root.touch-layout && root.show-options: VerticalLayout {
+        spacing: 3px;
+        for option[index] in root.model.options: StandardButton {
+            min-height: 44px;
+            text: option;
+            accessible-label: root.accessible-prefix + root.model.label + " " + option;
+            checkable: true;
+            checked: index == root.model.choice;
+            enabled: root.editable;
+            clicked => {
+                root.show-options = false;
+                root.edit("commit", root.model.option-values[index]);
+            }
+        }
+    }
     if root.model.widget == "segmented": HorizontalLayout {
         spacing: 4px;
-        for option[index] in root.model.options: Button {
+        for option[index] in root.model.options: StandardButton {
+            min-height: root.touch-layout ? 44px : 22px;
+            preferred-height: self.min-height;
+            max-height: self.min-height;
             text: option;
             checkable: true;
             checked: root.model.choice == index;
@@ -68,7 +166,7 @@ export component ParameterControl inherits VerticalLayout {
         if root.model.widget == "slider": bar := Rectangle {
             min-width: 50px;
             horizontal-stretch: 1;
-            height: root.touch-layout ? 36px : 24px;
+            height: root.touch-layout ? 44px : 24px;
             private property <float> span: max(0.000001, root.model.maximum - root.model.minimum);
             private property <float> position: clamp((root.model.value - root.model.minimum) / self.span, 0, 1);
             ParameterTrack { x: 5px; width: max(1px, parent.width - 10px); y: (parent.height - self.height) / 2; style: root.model.track; }
@@ -94,7 +192,8 @@ export component ParameterControl inherits VerticalLayout {
                     return reject;
                 }
             }
-            hit := TouchArea {
+            hit := ParameterDrag {
+                touch-layout: root.touch-layout;
                 enabled: root.editable;
                 accessible-role: slider;
                 accessible-label: "Drag " + root.accessible-prefix + root.model.label;
@@ -103,28 +202,23 @@ export component ParameterControl inherits VerticalLayout {
                     let value = clamp((self.mouse-x - 5px) / max(1px, self.width - 10px), 0, 1) * bar.span + root.model.minimum;
                     return root.model.step > 0 ? clamp(root.model.neutral + round((value - root.model.neutral) / root.model.step) * root.model.step, root.model.minimum, root.model.maximum) : value;
                 }
-                pointer-event(event) => {
-                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                        focus.focus();
-                        root.edit("begin", "");
-                        root.edit("preview", self.sample() + "");
-                    } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
-                        root.edit("commit", self.sample() + "");
-                    } else if event.kind == PointerEventKind.cancel { root.edit("cancel", ""); }
-                }
-                moved => { if self.pressed { root.edit("preview", self.sample() + ""); } }
+                begin => { if !root.touch-layout { focus.focus(); } root.edit("begin", ""); }
+                preview => { root.edit("preview", self.sample() + ""); }
+                commit => { root.edit("commit", self.sample() + ""); }
+                cancel => { root.edit("cancel", ""); }
             }
         }
         value-focus := FocusScope {
             width: root.model.widget == "slider" ? 68px : self.preferred-width;
             horizontal-stretch: root.model.widget == "slider" ? 0 : 1;
-            height: root.touch-layout ? 32px : 22px;
+            height: root.touch-layout ? 44px : 22px;
             key-pressed(event) => {
                 if event.text == Key.Escape { root.edit("cancel", ""); return accept; }
                 return reject;
             }
-            LineEdit {
+            StandardLineEdit {
                 width: parent.width;
+                height: parent.height;
                 text: root.model.text;
                 accessible-label: root.accessible-prefix + root.model.label;
                 enabled: root.editable;
@@ -135,10 +229,24 @@ export component ParameterControl inherits VerticalLayout {
         if root.model.unit != "": Text {
             text: root.model.unit; width: 20px; color: Theme.secondary; font-size: 11px; vertical-alignment: center;
         }
-        if root.model.widget == "slider": ToolButton {
+        if root.model.widget == "slider" && !root.touch-layout: ToolButton {
             label: "Reset " + root.model.label; symbol: ActionSymbol.history;
-            width: 24px; height: 24px; active: root.editable;
+            width: 24px; height: 24px;
+            active: root.editable;
             clicked => { root.edit("commit", root.model.neutral + ""); }
+        }
+        if root.model.widget == "slider" && root.touch-layout: Rectangle {
+            min-width: 44px; max-width: 44px; min-height: 44px;
+            StandardButton {
+                width: parent.width; height: parent.height;
+                accessible-label: "Reset " + root.model.label;
+                enabled: root.editable;
+                clicked => { root.edit("commit", root.model.neutral + ""); }
+            }
+            ActionIcon {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                symbol: ActionSymbol.history; width: 18px; height: 18px; stroke: Theme.foreground;
+            }
         }
     }
     if root.model.description != "": Text {
@@ -156,21 +264,23 @@ export component ParameterRange inherits VerticalLayout {
     in property <float> maximum;
     in property <float> gap;
     in property <bool> editable;
+    in property <bool> touch-layout;
     callback edit(string, float, float);
     spacing: 3px;
     Text { text: root.label; color: Theme.secondary; font-size: 11px; }
     bar := Rectangle {
-        height: 32px;
+        height: root.touch-layout ? 44px : 32px;
         private property <float> span: max(0.000001, root.maximum - root.minimum);
         private property <float> left: clamp((root.lower - root.minimum) / self.span, 0, 1);
         private property <float> right: clamp((root.upper - root.minimum) / self.span, 0, 1);
-        ParameterTrack { x: 5px; width: parent.width - 10px; y: 14px; style: root.track; }
-        Rectangle { x: 5px + (parent.width - 10px) * bar.left; y: 13px;
+        ParameterTrack { x: 5px; width: parent.width - 10px; y: (parent.height - self.height) / 2; style: root.track; }
+        Rectangle { x: 5px + (parent.width - 10px) * bar.left; y: (parent.height - self.height) / 2;
             width: (parent.width - 10px) * (bar.right - bar.left); height: 7px;
             background: transparent; border-width: 1px; border-color: Theme.foreground; }
-        Rectangle { x: (parent.width - 10px) * bar.left; y: 9px; width: 10px; height: 15px; border-radius: 3px; background: Theme.foreground; }
-        Rectangle { x: (parent.width - 10px) * bar.right; y: 9px; width: 10px; height: 15px; border-radius: 3px; background: Theme.foreground; }
-        hit := TouchArea {
+        Rectangle { x: (parent.width - 10px) * bar.left; y: (parent.height - self.height) / 2; width: 10px; height: 15px; border-radius: 3px; background: Theme.foreground; }
+        Rectangle { x: (parent.width - 10px) * bar.right; y: (parent.height - self.height) / 2; width: 10px; height: 15px; border-radius: 3px; background: Theme.foreground; }
+        hit := ParameterDrag {
+            touch-layout: root.touch-layout;
             enabled: root.editable;
             accessible-role: slider;
             accessible-label: root.label + " range";
@@ -182,21 +292,21 @@ export component ParameterRange inherits VerticalLayout {
                     self.move-lower ? min(self.sample(), root.upper - root.gap) : root.lower,
                     self.move-lower ? root.upper : max(self.sample(), root.lower + root.gap));
             }
-            pointer-event(event) => {
-                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                    self.move-lower = abs(self.sample() - root.lower) < abs(self.sample() - root.upper)
-                        || (root.lower == root.upper && self.sample() < root.lower);
-                    root.edit("begin", root.lower, root.upper);
-                    self.update("range");
-                } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left { self.update("range-commit"); }
-                else if event.kind == PointerEventKind.cancel { root.edit("cancel", root.lower, root.upper); }
+            begin => {
+                self.move-lower = abs(self.sample() - root.lower) < abs(self.sample() - root.upper)
+                    || (root.lower == root.upper && self.sample() < root.lower);
+                root.edit("begin", root.lower, root.upper);
             }
-            moved => { if self.pressed { self.update("range"); } }
+            preview => { self.update("range"); }
+            commit => { self.update("range-commit"); }
+            cancel => { root.edit("cancel", root.lower, root.upper); }
         }
     }
     HorizontalLayout {
         spacing: 6px;
-        LineEdit {
+        StandardLineEdit {
+            min-height: root.touch-layout ? 44px : 22px;
+            max-height: self.min-height;
             enabled: root.editable;
             accessible-label: root.label + " minimum";
             text: round(root.lower * 1000) / 1000 + "";
@@ -206,7 +316,9 @@ export component ParameterRange inherits VerticalLayout {
                 }
             }
         }
-        LineEdit {
+        StandardLineEdit {
+            min-height: root.touch-layout ? 44px : 22px;
+            max-height: self.min-height;
             enabled: root.editable;
             accessible-label: root.label + " maximum";
             text: round(root.upper * 1000) / 1000 + "";

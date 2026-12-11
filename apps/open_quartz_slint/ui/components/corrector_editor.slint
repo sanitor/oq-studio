@@ -283,6 +283,7 @@ export component CorrectorEditor inherits Rectangle {
                 track: field.key == "qualifier_saturation_min" ? "saturation" : "lightness";
                 lower: field.value; upper: field.pair-value; minimum: 0; maximum: 1;
                 editable: !root.busy;
+                touch-layout: root.touch-layout;
                 edit(action,lower,upper) => {
                     root.edit(root.target, action, field.key == "qualifier_saturation_min" ? "qualifier-saturation" : "qualifier-lightness", lower + "," + upper);
                 }
@@ -291,6 +292,7 @@ export component CorrectorEditor inherits Rectangle {
                 label: "Shadow and highlight centers (EV)"; track: "lightness";
                 lower: field.value; upper: field.pair-value; minimum: -12; maximum: 12; gap: 0.05;
                 editable: !root.busy;
+                touch-layout: root.touch-layout;
                 edit(action,lower,upper) => { root.edit(root.target, action, "zone-centers", lower + "," + upper); }
             }
             if field.stage == root.palette
