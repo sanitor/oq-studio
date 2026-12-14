@@ -181,6 +181,20 @@ fn delivery_shader(color: ExportColor) -> String {
 
 #[cfg(target_os = "android")]
 fn conversion(transfer: HdrTransfer, managed: bool) -> String {
+    let sample = if crate::android_video_surface::enabled() {
+        "let code = clamp(textureLoad(p010, position, 0).rgb, vec3f(0.0), vec3f(1.0));"
+    } else {
+        r#"
+            let bytes = vec4u(round(textureLoad(p010, position, 0) * 255.0));
+            let packed = bytes.r | (bytes.g << 8u) | (bytes.b << 16u) | (bytes.a << 24u);
+            let full = (packed & (1u << 30u)) != 0u;
+            let y = (f32(packed & 1023u) - select(64.0, 0.0, full)) / select(876.0, 1023.0, full);
+            let cb = (f32((packed >> 10u) & 1023u) - 512.0) / select(896.0, 1023.0, full);
+            let cr = (f32((packed >> 20u) & 1023u) - 512.0) / select(896.0, 1023.0, full);
+            let code = clamp(vec3f(y + 1.4746 * cr, y - 0.164553 * cb - 0.571353 * cr,
+                y + 1.8814 * cb), vec3f(0.0), vec3f(1.0));
+        "#
+    };
     let decode = match transfer {
         HdrTransfer::Pq => r#"
             let u = pow(code, vec3f(32.0 / 2523.0));
@@ -212,14 +226,7 @@ fn conversion(transfer: HdrTransfer, managed: bool) -> String {
         @fragment fn main(@location(0) uv: vec2f) -> @location(0) vec4f {{
             let size = textureDimensions(p010);
             let position = vec2i(clamp(uv * vec2f(size), vec2f(0.0), vec2f(size - 1u)));
-            let bytes = vec4u(round(textureLoad(p010, position, 0) * 255.0));
-            let packed = bytes.r | (bytes.g << 8u) | (bytes.b << 16u) | (bytes.a << 24u);
-            let full = (packed & (1u << 30u)) != 0u;
-            let y = (f32(packed & 1023u) - select(64.0, 0.0, full)) / select(876.0, 1023.0, full);
-            let cb = (f32((packed >> 10u) & 1023u) - 512.0) / select(896.0, 1023.0, full);
-            let cr = (f32((packed >> 20u) & 1023u) - 512.0) / select(896.0, 1023.0, full);
-            let code = clamp(vec3f(y + 1.4746 * cr, y - 0.164553 * cb - 0.571353 * cr,
-                y + 1.8814 * cb), vec3f(0.0), vec3f(1.0));
+            {sample}
             {decode}
             let rgb709 = vec3f(dot(linear, vec3f(1.660491, -0.587641, -0.072850)),
                 dot(linear, vec3f(-0.124550, 1.132900, -0.008349)),

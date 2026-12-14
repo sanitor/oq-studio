@@ -24,6 +24,8 @@ mod mobile_video;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile_audio;
 mod preview;
+#[cfg(target_os = "android")]
+mod android_video_surface;
 #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 mod proxy;
 #[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]

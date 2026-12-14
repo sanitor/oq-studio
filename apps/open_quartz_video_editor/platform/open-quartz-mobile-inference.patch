@@ -1047,3 +1047,17 @@ index a6c60b1..64e8492 100644
 @@ -945 +945 @@ fn build_session(
 -        BackendPreference::MetalGpu | BackendPreference::Dx12Gpu => {
 +        BackendPreference::MetalGpu | BackendPreference::Dx12Gpu | BackendPreference::VulkanGpu => {
+diff --git a/crates/open_quartz/src/execution/pipeline.rs b/crates/open_quartz/src/execution/pipeline.rs
+--- a/crates/open_quartz/src/execution/pipeline.rs
++++ b/crates/open_quartz/src/execution/pipeline.rs
+@@ -477,0 +478,10 @@
++    /// Bind a frame rendered on this pipeline's device by a platform importer.
++    pub fn upload_gpu_input(&mut self, node_id: &str, frame: GpuOutputHandle) -> Result<(), String> {
++        self.session.node_generation(node_id).map_err(runtime_error)?;
++        self.cancel_pending();
++        self.latest = None;
++        self.render_device.register_external_texture(node_id, frame).map_err(|error| error.to_string())?;
++        self.bump_input(node_id);
++        self.session.mark_dirty(node_id).map_err(runtime_error)
++    }
++

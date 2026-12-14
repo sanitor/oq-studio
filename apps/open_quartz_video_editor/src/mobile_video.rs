@@ -159,6 +159,8 @@ struct Source {
     fingerprint: String,
     track: Option<u32>,
     decoder: platform::Decoder,
+    #[cfg(target_os = "android")]
+    converter: Option<crate::android_video_surface::SurfaceConverter>,
     uploaded_target: Option<(u64, i64)>,
 }
 
@@ -197,7 +199,7 @@ impl PreviewSources {
                 &source.path == path && &source.fingerprint == fingerprint && source.track == track
             }) {
                 #[cfg(target_os = "android")]
-                let decoder = platform::Decoder::open_track(Path::new(path), track)?;
+                let decoder = platform::Decoder::open_output(Path::new(path), track, crate::android_video_surface::enabled())?;
                 #[cfg(target_os = "ios")]
                 let decoder = platform::Decoder::open_surface(Path::new(path), track)?;
                 let transfer = crate::panorama_input::preview_proxy(asset)
@@ -217,6 +219,11 @@ impl PreviewSources {
                         path: path.clone(),
                         fingerprint: fingerprint.clone(),
                         track,
+                        #[cfg(target_os = "android")]
+                        converter: crate::android_video_surface::enabled().then(|| {
+                            crate::android_video_surface::SurfaceConverter::new(pipeline.backend(),
+                                decoder.info.width, decoder.info.height, transfer.is_some())
+                        }).transpose()?,
                         decoder,
                         uploaded_target: None,
                     },
@@ -229,9 +236,17 @@ impl PreviewSources {
                 Some((last, pts)) if last == target && pipeline.has_output_texture(&node) => pts,
                 _ => {
                     #[cfg(target_os = "android")]
-                    let pts = {
+                    let pts = if let Some(converter) = &mut source.converter {
+                        pipeline.backend().device.poll(wgpu::PollType::Poll).map_err(|error| error.to_string())?;
+                        let last = source.uploaded_target.map(|(_, pts)| pts)
+                            .filter(|_| pipeline.has_output_texture(&node));
+                        let (pts, frame) = source.decoder.surface_at(target, converter, last)?;
+                        if let Some(frame) = frame { pipeline.upload_gpu_input(&node, frame)?; }
+                        pts
+                    } else {
                         let frame = source.decoder.frame_at(target)?;
                         pipeline.upload_image(&node, &frame.rgba, width, height)?;
+                        uploaded += u64::from(width) * u64::from(height) * 4;
                         frame.pts_ns
                     };
                     #[cfg(target_os = "ios")]
@@ -244,8 +259,6 @@ impl PreviewSources {
                     pts
                 }
             };
-            #[cfg(target_os = "android")]
-            { uploaded += u64::from(width) * u64::from(height) * 4; }
             if let Some(front) = crate::panorama_input::primary_source(&node) {
                 let first = self.sources.get(front).and_then(|source| source.uploaded_target)
                     .ok_or("Missing the matching front lens frame")?;

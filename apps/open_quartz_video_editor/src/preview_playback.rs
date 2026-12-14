@@ -17,6 +17,7 @@ struct PlaybackLimits {
     window: FrameWindowConfig,
     stable: StableFrameBudget,
     adaptive: bool,
+    startup_frames: usize,
 }
 
 fn request_limits(request: &PreviewRequest, fps: Rational) -> Result<PlaybackLimits, String> {
@@ -40,7 +41,13 @@ fn request_limits(request: &PreviewRequest, fps: Rational) -> Result<PlaybackLim
     let display_slots = (1024_u64 * 1024 * 1024).checked_div(preview_bytes).unwrap_or(0).min(8) as usize;
     let ios_single_large_source = cfg!(target_os = "ios") && source_count == 1
         && window.high_water == 2 && preview_bytes <= 32 * 1024 * 1024;
-    if (dual_lens || ios_single_large_source) && display_slots >= 5 {
+    #[cfg(target_os = "android")]
+    let android_single_large_source = crate::android_video_surface::enabled() && source_count == 1
+        && u64::from(width) * u64::from(height) >= 8_000_000 && preview_bytes <= 32 * 1024 * 1024;
+    #[cfg(not(target_os = "android"))]
+    let android_single_large_source = false;
+    let adaptive = ios_single_large_source || android_single_large_source;
+    if (dual_lens || adaptive) && display_slots >= 5 {
         // Keep enough display-sized frames ready to absorb bursts of work
         // from dual-lens or reordered high-resolution decoding.
         window.high_water = display_slots - 2;
@@ -60,7 +67,8 @@ fn request_limits(request: &PreviewRequest, fps: Rational) -> Result<PlaybackLim
     if stable.max_bytes > 1024 * 1024 * 1024 {
         return Err("Full-resolution outputs exceed the bounded 1 GiB preview pool".into());
     }
-    Ok(PlaybackLimits { window, stable, adaptive: ios_single_large_source })
+    let startup_frames = if ios_single_large_source { 2 } else if android_single_large_source { 3 } else { window.prefill };
+    Ok(PlaybackLimits { window, stable, adaptive, startup_frames })
 }
 pub(super) fn configure_limits(pipeline: &mut FramePipeline, request: &PreviewRequest, fps: Rational) -> Result<FrameWindowConfig, String> {
     let limits = request_limits(request, fps)?;
@@ -210,8 +218,7 @@ impl PlaybackSession {
         Ok(())
     }
     fn prefill_required(&self) -> usize {
-        let startup_frames = if self.adaptive.is_some() { 2 } else { self.limits.window.prefill };
-        startup_frames.min((self.end - self.start_frame) as usize)
+        self.limits.startup_frames.min((self.end - self.start_frame) as usize)
     }
     fn prefill_satisfied(&self, ready: usize) -> bool { ready >= self.prefill_required() }
     fn prefilled(&self) -> bool {

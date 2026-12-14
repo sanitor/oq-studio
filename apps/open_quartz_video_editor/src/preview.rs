@@ -516,7 +516,7 @@ pub struct PreviewBridge {
     pub backend: Arc<open_quartz::rendering::GpuBackend>,
 }
 fn create_render_device() -> Result<(RenderDevice, WGPUConfiguration, open_quartz::rendering::RenderDeviceInfo), String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let descriptor = wgpu::InstanceDescriptor {
         backends: if cfg!(target_os = "macos") {
             wgpu::Backends::METAL
         } else if cfg!(windows) {
@@ -525,7 +525,11 @@ fn create_render_device() -> Result<(RenderDevice, WGPUConfiguration, open_quart
             wgpu::Backends::PRIMARY
         },
         ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
+    };
+    #[cfg(target_os = "android")]
+    let instance = crate::android_video_surface::create_instance(&descriptor)?;
+    #[cfg(not(target_os = "android"))]
+    let instance = wgpu::Instance::new(descriptor);
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         force_fallback_adapter: false,
@@ -554,6 +558,9 @@ fn create_render_device() -> Result<(RenderDevice, WGPUConfiguration, open_quart
             .max_inter_stage_shader_variables
             .min(adapter.limits().max_inter_stage_shader_variables);
     }
+    #[cfg(target_os = "android")]
+    let (device, queue) = crate::android_video_surface::create_device(&adapter, &descriptor)?;
+    #[cfg(not(target_os = "android"))]
     let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))
         .map_err(|e| e.to_string())?;
     let (render, info) =
@@ -602,6 +609,12 @@ impl PreviewBridge {
             "platform hardware decode"
         } else {
             "resident video only"
+        };
+        #[cfg(target_os = "android")]
+        let decode_mode = if crate::android_video_surface::enabled() {
+            "platform hardware decode (GPU surfaces)"
+        } else {
+            decode_mode
         };
         #[cfg(target_os = "ios")]
         let decode_mode = if crate::mobile_video::simulator_video_decode_enabled() {

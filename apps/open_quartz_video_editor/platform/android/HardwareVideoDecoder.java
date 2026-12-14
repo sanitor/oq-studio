@@ -12,6 +12,7 @@ import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.os.Build;
 import android.util.Log;
+import android.view.Surface;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -31,39 +32,56 @@ public final class HardwareVideoDecoder implements AutoCloseable {
     private final MediaCodec codec;
     private final MediaFormat format;
     private final ImageReader surfaceReader;
+    private final boolean gpuOutput;
     private final MediaCodec.BufferInfo output = new MediaCodec.BufferInfo();
     private boolean inputEnded;
     private boolean outputEnded;
+    private long surfaceSequence;
     private Frame previous;
     private OutputBuffer next;
     private long lastTargetUs = Long.MIN_VALUE;
 
     public HardwareVideoDecoder(String path, int videoOrdinal) throws IOException {
+        this(path, videoOrdinal, null);
+    }
+
+    private static MediaFormat findTrack(MediaExtractor extractor, int videoOrdinal) throws IOException {
+        int ordinal = 0;
+        for (int i = 0; i < extractor.getTrackCount(); i++) {
+            MediaFormat track = extractor.getTrackFormat(i);
+            String mime = track.getString(MediaFormat.KEY_MIME);
+            if (videoOrdinal >= 0 && (mime == null || !mime.startsWith("video/") || ordinal++ != videoOrdinal)) continue;
+            if ("video/avc".equals(mime) || "video/hevc".equals(mime)) {
+                extractor.selectTrack(i);
+                return track;
+            }
+            if (videoOrdinal >= 0) break;
+        }
+        throw new IOException("No H.264 or HEVC video track");
+    }
+
+    public static int[] videoSize(String path, int videoOrdinal) throws IOException {
+        MediaExtractor extractor = new MediaExtractor();
+        try {
+            extractor.setDataSource(path);
+            MediaFormat format = findTrack(extractor, videoOrdinal);
+            return new int[] {format.getInteger(MediaFormat.KEY_WIDTH), format.getInteger(MediaFormat.KEY_HEIGHT)};
+        } finally {
+            extractor.release();
+        }
+    }
+
+    public HardwareVideoDecoder(String path, int videoOrdinal, Surface gpuSurface) throws IOException {
         if (Build.VERSION.SDK_INT < 29) {
             throw new IOException("Verified hardware decoding requires Android 10 (API 29)");
         }
+        this.gpuOutput = gpuSurface != null;
         extractor = new MediaExtractor();
         MediaCodec candidate = null;
         ImageReader reader = null;
         try {
             extractor.setDataSource(path);
-            MediaFormat selected = null;
-            int ordinal = 0;
-            for (int i = 0; i < extractor.getTrackCount(); i++) {
-                MediaFormat track = extractor.getTrackFormat(i);
-                String mime = track.getString(MediaFormat.KEY_MIME);
-                if (videoOrdinal >= 0 && (mime == null || !mime.startsWith("video/") || ordinal++ != videoOrdinal)) {
-                    continue;
-                }
-                if ("video/avc".equals(mime) || "video/hevc".equals(mime)) {
-                    extractor.selectTrack(i);
-                    selected = track;
-                    break;
-                }
-                if (videoOrdinal >= 0) break;
-            }
-            if (selected == null) throw new IOException("No H.264 or HEVC video track");
-            format = selected;
+            format = findTrack(extractor, videoOrdinal);
             width = format.getInteger(MediaFormat.KEY_WIDTH);
             height = format.getInteger(MediaFormat.KEY_HEIGHT);
             long reportedDurationUs = format.getLong(MediaFormat.KEY_DURATION);
@@ -78,12 +96,14 @@ public final class HardwareVideoDecoder implements AutoCloseable {
             if (hdrTransfer != 0 && Build.VERSION.SDK_INT < 33) {
                 throw new IOException("10-bit hardware preview requires Android 13");
             }
-            if (hdrTransfer == 0) {
-                format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
-            } else {
-                // A hardware component may expose P010 only through its image surface.
-                reader = ImageReader.newInstance(width, height, ImageFormat.YCBCR_P010, 2,
-                    HardwareBuffer.USAGE_CPU_READ_OFTEN);
+            if (!gpuOutput) {
+                if (hdrTransfer == 0) {
+                    format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
+                } else {
+                    // A hardware component may expose P010 only through its image surface.
+                    reader = ImageReader.newInstance(width, height, ImageFormat.YCBCR_P010, 2,
+                        HardwareBuffer.USAGE_CPU_READ_OFTEN);
+                }
             }
             String mime = format.getString(MediaFormat.KEY_MIME);
             String selectedName = null;
@@ -100,10 +120,11 @@ public final class HardwareVideoDecoder implements AutoCloseable {
                         configuration.removeKey(MediaFormat.KEY_LEVEL);
                         if (!capabilities.isFormatSupported(configuration)) continue;
                     }
-                    if (reader != null) configuration.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                    if (reader != null && !gpuOutput) configuration.setInteger(MediaFormat.KEY_COLOR_FORMAT,
                         MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010);
                     candidate = MediaCodec.createByCodecName(info.getName());
-                    candidate.configure(configuration, reader == null ? null : reader.getSurface(), null, 0);
+                    Surface output = gpuOutput ? gpuSurface : reader == null ? null : reader.getSurface();
+                    candidate.configure(configuration, output, null, 0);
                     candidate.start();
                     selectedName = info.getName();
                     break;
@@ -161,7 +182,7 @@ public final class HardwareVideoDecoder implements AutoCloseable {
             if (next == null) next = dequeuePicture();
             while (next != null && next.ptsUs - originUs <= relativeUs) {
                 // Decode intervening reference pictures without copying their
-                // pixels. Only the final frame selected by PTS reaches the CPU.
+                // pixels. Only the final frame selected by PTS reaches the importer.
                 OutputBuffer superseded = selected;
                 selected = next;
                 next = null;
@@ -214,9 +235,18 @@ public final class HardwareVideoDecoder implements AutoCloseable {
         try {
             if (!pixels) return new Frame(picture.ptsUs - originUs, null);
             MediaFormat outputFormat = codec.getOutputFormat(picture.index);
-            if (surfaceReader != null) {
+            if (gpuOutput || surfaceReader != null) {
                 codec.releaseOutputBuffer(picture.index, true);
                 released = true;
+            }
+            if (gpuOutput) {
+                int standard = outputFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD,
+                    format.getInteger(MediaFormat.KEY_COLOR_STANDARD, height >= 720
+                        ? MediaFormat.COLOR_STANDARD_BT709 : MediaFormat.COLOR_STANDARD_BT601_PAL));
+                boolean full = outputFormat.getInteger(MediaFormat.KEY_COLOR_RANGE,
+                    format.getInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED))
+                    == MediaFormat.COLOR_RANGE_FULL;
+                return new Frame(picture.ptsUs - originUs, null, ++surfaceSequence, standard, full);
             }
             try (Image image = surfaceReader == null ? codec.getOutputImage(picture.index)
                     : surfaceImage(System.nanoTime() + TIMEOUT_NS)) {
@@ -367,9 +397,18 @@ public final class HardwareVideoDecoder implements AutoCloseable {
     public static final class Frame {
         public final long ptsUs;
         public final byte[] rgba;
+        public final long surfaceSequence;
+        public final int standard;
+        public final boolean full;
         Frame(long ptsUs, byte[] rgba) {
+            this(ptsUs, rgba, 0, 0, false);
+        }
+        Frame(long ptsUs, byte[] rgba, long surfaceSequence, int standard, boolean full) {
             this.ptsUs = ptsUs;
             this.rgba = rgba;
+            this.surfaceSequence = surfaceSequence;
+            this.standard = standard;
+            this.full = full;
         }
     }
 }

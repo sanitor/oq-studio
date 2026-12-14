@@ -514,6 +514,16 @@ impl FramePipeline {
         self.session.mark_dirty(node_id).map_err(runtime_error)
     }
 
+    /// Bind a frame rendered on this pipeline's device by a platform importer.
+    pub fn upload_gpu_input(&mut self, node_id: &str, frame: GpuOutputHandle) -> Result<(), String> {
+        self.session.node_generation(node_id).map_err(runtime_error)?;
+        self.cancel_pending();
+        self.latest = None;
+        self.render_device.register_external_texture(node_id, frame).map_err(|error| error.to_string())?;
+        self.bump_input(node_id);
+        self.session.mark_dirty(node_id).map_err(runtime_error)
+    }
+
     pub fn remove_texture(&mut self, node_id: &str) {
         self.cancel_pending();
         self.latest = None;

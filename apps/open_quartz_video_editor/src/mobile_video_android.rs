@@ -153,6 +153,7 @@ pub(crate) fn supports_x4_native_decode(path: &Path, fingerprint: &str) -> bool 
 pub(super) struct Decoder {
     pub(super) info: VideoInfo,
     instance: GlobalRef,
+    surface: Option<crate::android_video_surface::SurfaceReader>,
 }
 
 impl Decoder {
@@ -161,6 +162,10 @@ impl Decoder {
     }
 
     pub(super) fn open_track(path: &Path, track_id: Option<u32>) -> std::result::Result<Self, String> {
+        Self::open_output(path, track_id, false)
+    }
+
+    pub(super) fn open_output(path: &Path, track_id: Option<u32>, gpu: bool) -> std::result::Result<Self, String> {
         let ordinal = match track_id {
             Some(track_id) => crate::panorama_container::video_tracks(path).map_err(|error| error.to_string())?
                 .iter().position(|track| track.id == track_id)
@@ -171,8 +176,25 @@ impl Decoder {
         with_jni(|env, activity| {
             let class = load_class(env, activity, "org.openquartz.studio.HardwareVideoDecoder")?;
             let path = env.new_string(path)?;
-            let object =
-                env.new_object(class, "(Ljava/lang/String;I)V", &[JValue::Object(&path), JValue::Int(ordinal)])?;
+            let surface = if gpu {
+                let size = env.call_static_method(&class, "videoSize", "(Ljava/lang/String;I)[I",
+                    &[JValue::Object(&path), JValue::Int(ordinal)])?.l()?;
+                let mut extent = [0; 2];
+                env.get_int_array_region(&jni::objects::JIntArray::from(size), 0, &mut extent)?;
+                match crate::android_video_surface::SurfaceReader::new(extent[0], extent[1]) {
+                    Ok(surface) => Some(surface),
+                    Err(error) => return Ok(Err(error)),
+                }
+            } else { None };
+            let java_surface = match &surface {
+                Some(reader) => match reader.surface(env) {
+                    Ok(surface) => surface,
+                    Err(error) => return Ok(Err(error)),
+                },
+                None => JObject::null(),
+            };
+            let object = env.new_object(class, "(Ljava/lang/String;ILandroid/view/Surface;)V",
+                &[JValue::Object(&path), JValue::Int(ordinal), JValue::Object(&java_surface)])?;
             let instance = env.new_global_ref(&object)?;
             let width = env.get_field(&object, "width", "I")?.i()? as u32;
             let height = env.get_field(&object, "height", "I")?.i()? as u32;
@@ -181,16 +203,17 @@ impl Decoder {
             let duration_ns = duration
                 .checked_mul(1000)
                 .ok_or(Error::NullPtr("video duration exceeds nanosecond range"))?;
-            Ok(Self {
+            Ok(Ok(Self {
                 instance,
+                surface,
                 info: VideoInfo {
                     width,
                     height,
                     duration_ns,
                     hdr_transfer,
                 },
-            })
-        })
+            }))
+        })?
     }
 
     pub(super) fn frame_at(&mut self, target_ns: u64) -> std::result::Result<VideoFrame, String> {
@@ -201,6 +224,25 @@ impl Decoder {
             "(J)Lorg/openquartz/studio/HardwareVideoDecoder$Frame;",
             &[JValue::Long(target_us)],
         )?.ok_or_else(|| "Hardware codec produced no presentation frame".into())
+    }
+
+    pub(super) fn surface_at(&mut self, target_ns: u64, converter: &mut crate::android_video_surface::SurfaceConverter,
+        last: Option<i64>,
+    ) -> std::result::Result<(i64, Option<open_quartz::rendering::GpuOutputHandle>), String> {
+        let target_us = i64::try_from(target_ns / 1000).map_err(|_| "Video timestamp exceeds supported range")?;
+        let (pts, sequence, standard, full) = with_jni(|env, _| {
+            let frame = env.call_method(self.instance.as_obj(), "frameAt",
+                "(J)Lorg/openquartz/studio/HardwareVideoDecoder$Frame;", &[JValue::Long(target_us)])?.l()?;
+            let pts = env.get_field(&frame, "ptsUs", "J")?.j()?.checked_mul(1000)
+                .ok_or(Error::NullPtr("video timestamp exceeds nanosecond range"))?;
+            let sequence = env.get_field(&frame, "surfaceSequence", "J")?.j()?;
+            let standard = env.get_field(&frame, "standard", "I")?.i()?;
+            let full = env.get_field(&frame, "full", "Z")?.z()?;
+            Ok((pts, sequence, standard, full))
+        })?;
+        let image = self.surface.as_mut().ok_or("Missing MediaCodec image reader")?.image(sequence)?;
+        if last == Some(pts) { return Ok((pts, None)); }
+        converter.convert(image, standard, full).map(|output| (pts, Some(output)))
     }
 
     pub(super) fn next_frame(&mut self, pixels: bool) -> std::result::Result<Option<VideoFrame>, String> {

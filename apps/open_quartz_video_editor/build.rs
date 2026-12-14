@@ -1,4 +1,7 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        build_android_video_surface();
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
         let source = "platform/ios/hardware_video.m";
         println!("cargo:rerun-if-changed={source}");
@@ -44,6 +47,42 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         embed_windows_icon();
     }
+}
+
+fn build_android_video_surface() {
+    use std::{env, fs, path::PathBuf, process::Command};
+    const DIRECTORY: &str = "platform/android";
+    println!("cargo:rerun-if-env-changed=ANDROID_NDK_HOME");
+    println!("cargo:rerun-if-env-changed=ANDROID_NDK_ROOT");
+    let ndk = env::var_os("ANDROID_NDK_HOME").or_else(|| env::var_os("ANDROID_NDK_ROOT"))
+        .map(PathBuf::from).expect("Android NDK is required to compile video shaders");
+    let tools = ndk.join("shader-tools");
+    let executable = if cfg!(windows) { "glslc.exe" } else { "glslc" };
+    let compiler = fs::read_dir(&tools).expect("Android NDK shader tools")
+        .filter_map(Result::ok).map(|entry| entry.path().join(executable))
+        .find(|path| path.is_file()).expect("glslc is missing from the Android NDK");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mut header = String::new();
+    for (stage, name) in [("vert", "video_vertex"), ("frag", "video_fragment")] {
+        let source = format!("{DIRECTORY}/video_surface.{stage}");
+        println!("cargo:rerun-if-changed={source}");
+        let output = out.join(format!("{name}.spv"));
+        let status = Command::new(&compiler).args(["--target-env=vulkan1.1", "-O", &source, "-o"])
+            .arg(&output).status().expect("Run Android shader compiler");
+        assert!(status.success(), "Cannot compile {source}");
+        let bytes = fs::read(output).expect("Read compiled Android shader");
+        header.push_str(&format!("static const uint32_t {name}[] = {{\n"));
+        for word in bytes.chunks_exact(4) {
+            header.push_str(&format!("0x{:08x},\n", u32::from_le_bytes(word.try_into().unwrap())));
+        }
+        header.push_str("};\n");
+    }
+    fs::write(out.join("video_surface_shaders.h"), header).expect("Write Android shader header");
+    let source = format!("{DIRECTORY}/video_surface.c");
+    println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    cc::Build::new().cargo_metadata(false).include(out).define("VK_USE_PLATFORM_ANDROID_KHR", None)
+        .file(source).compile("oq_android_video_surface");
 }
 
 #[cfg(windows)]
