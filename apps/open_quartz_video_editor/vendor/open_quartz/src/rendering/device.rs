@@ -139,7 +139,11 @@ impl RenderDevice {
         adapter: &wgpu::Adapter,
     ) -> Result<(Self, RenderDeviceInfo), String> {
         let adapter_info = adapter.get_info();
-        if adapter_info.device_type == wgpu::DeviceType::Cpu {
+        // Hosted UI tests can exercise editing without a physical GPU. The
+        // opt-in is compiled into an automation build, never read at runtime.
+        let hosted_ui_tests = cfg!(debug_assertions)
+            && option_env!("OPEN_QUARTZ_CI_SOFTWARE_RENDERING") == Some("1");
+        if adapter_info.device_type == wgpu::DeviceType::Cpu && !hosted_ui_tests {
             return Err("Hardware GPU rendering is required; software CPU adapters are forbidden".to_owned());
         }
         let backend = Arc::new(GpuBackend::from_device(device, queue));

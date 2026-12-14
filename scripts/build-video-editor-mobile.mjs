@@ -38,6 +38,7 @@ const [, repository, revision] = dependency;
 const digest = createHash('sha256').update(readFileSync(patch)).digest('hex');
 const sdk = join(cache, `open-quartz-${revision}-${digest.slice(0, 16)}`);
 const env = { ...process.env, CARGO_TARGET_DIR: targetDirectory };
+if (emulator) env.OPEN_QUARTZ_CI_SOFTWARE_RENDERING = '1';
 const run = (command, args, options = {}) => execFileSync(command, args, { env, stdio: 'inherit', ...options });
 mkdirSync(cache, { recursive: true });
 

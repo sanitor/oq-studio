@@ -147,14 +147,12 @@ jobs:
           if-no-files-found: error
 
   publish:
+    name: Validate packages and publish version tags
     needs: [verify, version, package, android, ios]
-    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
       STUDIO_VERSION: ${{ needs.version.outputs.studio }}
     steps:
       - uses: actions/download-artifact@v4
@@ -162,7 +160,7 @@ jobs:
           pattern: studio-*
           merge-multiple: true
           path: release-assets
-      - name: Verify and publish the four platform packages
+      - name: Verify all four packages
         shell: bash
         run: |
           prefix="release-assets/OpenQuartz-Studio-${STUDIO_VERSION}"
@@ -171,6 +169,15 @@ jobs:
             test -s "$file"
             unzip -tq "$file"
           done
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          prefix="release-assets/OpenQuartz-Studio-${STUDIO_VERSION}"
+          files=("$prefix-windows-x64.zip" "$prefix-macos-arm64.zip" "$prefix-android-arm64.apk" "$prefix-ios-arm64-development.ipa")
           cat > release-notes.md <<'NOTES'
           Studio now ships native Windows x64, macOS Apple Silicon, Android ARM64, and iOS/iPadOS builds together.
 

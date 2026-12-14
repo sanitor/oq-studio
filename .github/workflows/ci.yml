@@ -40,6 +40,8 @@ jobs:
       - run: npm run test:video-editor:portable
       - name: Run native window E2E
         run: node scripts/video-editor.mjs test-ui-ci
+        env:
+          OPEN_QUARTZ_CI_SOFTWARE_RENDERING: '1'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -73,7 +75,7 @@ jobs:
       - name: Run native Rust tests
         run: |
           node scripts/test-video-editor-mobile-unit.mjs ios "$SIMULATOR" -- --test-threads=1
-          rg '^test result: ok\. [1-9][0-9]* passed; 0 failed;' test-results/mobile-unit/ios/unit.log
+          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed;' test-results/mobile-unit/ios/unit.log
         env:
           SIMULATOR: ${{ steps.simulator.outputs.device }}
       - name: Build the iOS simulator app
@@ -97,6 +99,7 @@ jobs:
     timeout-minutes: 75
     env:
       VIDEO_EDITOR_ANDROID_TEST_ABI: x86_64
+      OPEN_QUARTZ_CI_SOFTWARE_RENDERING: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -136,7 +139,7 @@ jobs:
           test "$("$adb" -s "$device" shell getprop sys.boot_completed)" = 1
           "$adb" -s "$device" shell input keyevent 82
           node scripts/test-video-editor-mobile-unit.mjs android "$device" -- --test-threads=1
-          rg '^test result: ok\. [1-9][0-9]* passed; 0 failed;' test-results/mobile-unit/android/unit.log
+          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed;' test-results/mobile-unit/android/unit.log
           node scripts/test-video-editor-mobile-ci.mjs android "$device" "$RUNNER_TEMP/studio-emulator.apk"
       - uses: actions/upload-artifact@v4
         if: always()
