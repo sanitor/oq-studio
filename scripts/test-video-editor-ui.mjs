@@ -12,6 +12,9 @@ import { writeHtmlReport } from './slint-ui-report.mjs';
 const args = process.argv.slice(2);
 const smoke = args.includes('--smoke');
 const ciUiOnly = args.includes('--ci-ui');
+// On the hosted Windows adapter the Slint software screenshot painter cannot
+// read the native preview texture. Keep the UI assertions and tree diagnostics.
+const captureSnapshots = !ciUiOnly || process.platform !== 'win32';
 const mobileOnly = args.includes('--mobile-only');
 const audioOnly = args.includes('--audio-only');
 const previewOnly = args.includes('--preview-only');
@@ -458,7 +461,7 @@ async function proxyCacheAndCancellation() {
 }
 
 async function runVideoCases() {
- await step('Empty native window',async()=>{await launch();await waitState('assets 0; clips 0');await click('EXPORT');await waitState('Add media to the timeline before exporting');await snapshot('01-empty');}, { core: true });
+ await step('Empty native window',async()=>{await launch();await waitState('assets 0; clips 0');await click('EXPORT');await waitState('Add media to the timeline before exporting');if (captureSnapshots) await snapshot('01-empty');}, { core: true });
  if (!ciUiOnly) await step('Frameless window controls follow configuration and maximize/restore',async()=>{
   const labels=['Close window','Minimize window','Maximize window'];
   const controls=await Promise.all(labels.map(label=>client.find({label,role:'Button'})));
@@ -486,7 +489,7 @@ async function runVideoCases() {
   }, { description: 'native window returns to its resizable size' });
   await snapshot('01-window-controls');
  }, { core: true });
- await step('Sequence settings',async()=>{await click('SEQUENCE');for(const [label,value]of [['Sequence width','640'],['Sequence height','360'],['FPS numerator','30'],['FPS denominator','1']])await client.setValue(await client.find({label,role:'TextInput'}),value);await click('Apply settings');await snapshot('02-sequence');
+ await step('Sequence settings',async()=>{await click('SEQUENCE');for(const [label,value]of [['Sequence width','640'],['Sequence height','360'],['FPS numerator','30'],['FPS denominator','1']])await client.setValue(await client.find({label,role:'TextInput'}),value);await click('Apply settings');if (captureSnapshots) await snapshot('02-sequence');
    if (ciUiOnly) {
      await fileAction('SAVE AS', project, 'Save project');
      await waitState('Project saved');
@@ -4482,8 +4485,8 @@ try {
   report.error = error.stack;
   if (child) await writeFile(join(output, 'application-failure.log'), stdout + stderr).catch(() => {});
   try {
-    await client.screenshot(join(output, 'failure.png'));
     await writeFile(join(output, 'failure-tree.json'), JSON.stringify(await client.tree(), null, 2));
+    if (captureSnapshots) await client.screenshot(join(output, 'failure.png'));
   } catch {}
   throw error;
 }finally{await writeFile(join(output,'result.json'),JSON.stringify(report,null,2));await writeHtmlReport(output,report,{...report,caseDefinitions:report.caseDefinitions});if(child)child.kill('SIGTERM');console.log(`[video-editor] Evidence: ${output}`);}
