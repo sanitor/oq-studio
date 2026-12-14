@@ -1,10 +1,10 @@
 use crate::output_queue::{ExportSpec, OutputQueue, Phase as JobPhase};
 use crate::ExportJobRow;
 use crate::timeline_viewport::TimelineViewport;
-use crate::delivery::{ExportColor, ExportOptions};
+use crate::delivery::{Cadence, ExportColor, ExportOptions};
 use crate::document::{self, AudioDestination, ClipTransform, EditorDocument, MediaAsset, Placement, Rational};
 use crate::preview::{asset_request, sequence_request, PlaybackRequest, PreviewBridge};
-use crate::{AssetRow, AudioClipRow, AudioTrackRow, ClipRow, DissolveRow, EditorWindow, MarkerRow, SnapResult, TrackRow};
+use crate::{AssetRow, AudioClipRow, AudioTrackRow, ClipRow, DissolveRow, EditorWindow, MarkerRow, OverviewBand, SnapResult, TrackRow};
 use open_quartz::rendering::{GpuBackend, GpuOutputHandle, TextureFormat};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
@@ -95,6 +95,17 @@ struct Thumbnail {
     image: slint::Image,
     _owner: GpuOutputHandle,
 }
+struct CutComparison {
+    cut: u64,
+    project: document::ProjectData,
+    outgoing: Option<crate::hdr_monitor::DisplayFrame>,
+    incoming: Option<crate::hdr_monitor::DisplayFrame>,
+}
+struct ExportReview {
+    project: document::ProjectData,
+    frames: [u64; 3],
+    images: Vec<GpuOutputHandle>,
+}
 pub struct Controller {
     window: slint::Weak<EditorWindow>,
     delivery_queue: OutputQueue,
@@ -102,8 +113,6 @@ pub struct Controller {
     pub document: EditorDocument,
     preview: PreviewBridge,
     backend: Arc<GpuBackend>,
-    #[cfg(target_os = "android")]
-    monitor_readback: open_quartz::rendering::GpuPreviewReader,
     io_send: mpsc::Sender<IoResult>,
     io_receive: mpsc::Receiver<IoResult>,
     ui_send: mpsc::Sender<UiCommand>,
@@ -115,6 +124,9 @@ pub struct Controller {
     selected_audio: Option<String>,
     extra_selection: BTreeSet<String>,
     selected_track: String,
+    cut_loop: Option<Range<u64>>,
+    cut_comparison: Option<CutComparison>,
+    export_review: Option<ExportReview>,
     monitor_gesture: Option<MonitorGesture>,
     motion: MotionEditor,
     timeline_viewport: TimelineViewport,
@@ -194,8 +206,6 @@ impl Controller {
             delivery_queue: OutputQueue::open(),
             delivery_model,
             preview,
-            #[cfg(target_os = "android")]
-            monitor_readback: open_quartz::rendering::GpuPreviewReader::new(backend.clone()),
             backend,
             io_send,
             io_receive,
@@ -208,6 +218,9 @@ impl Controller {
             selected_audio: None,
             extra_selection: BTreeSet::new(),
             selected_track: crate::document::DEFAULT_TRACK.into(),
+            cut_loop: None,
+            cut_comparison: None,
+            export_review: None,
             monitor_gesture: None,
             motion: MotionEditor::default(),
             timeline_viewport: TimelineViewport::default(), timeline_window_dirty: false,
@@ -338,6 +351,12 @@ impl Controller {
         let selection_sender = this.borrow().ui_send.clone();
         window.on_clip_select_more(move |clip_id| {
             let _ = selection_sender.send(UiCommand::SelectClip(clip_id.to_string(), true));
+        });
+        let weak = Rc::downgrade(this);
+        window.on_cut_action(move |action, value| {
+            if let Some(controller) = weak.upgrade() {
+                controller.borrow_mut().cut_action(&action, &value);
+            }
         });
         let weak = Rc::downgrade(this);
         window.on_marker_name_changed(move |name| {
@@ -690,10 +709,36 @@ impl Controller {
                     .file_submit(&kind, PathBuf::from(path.as_str()));
             }
         });
+        window.on_export_summary(|start, end, resolution, frame_rate, quality, profile, width, height, duration, fps_num, fps_den| {
+            let range = match export_frames(&start, &end, duration.max(0) as u64) {
+                Ok(range) => range,
+                Err(error) => return error.into(),
+            };
+            let fps = match Rational::new(fps_num.parse().unwrap_or(0), fps_den.parse().unwrap_or(0)) {
+                Ok(fps) => fps,
+                Err(error) => return error.into(),
+            };
+            let options = ExportOptions { resolution, frame_rate, quality, color: ExportColor::from_index(profile) };
+            options.summary(width.max(1) as u32, height.max(1) as u32, fps, range).into()
+        });
+        let weak = Rc::downgrade(this);
+        window.on_review_export(move || {
+            if let Some(controller) = weak.upgrade() {
+                controller.borrow_mut().review_export();
+            }
+        });
     }
     fn status(&self, text: impl Into<String>) {
         if let Some(window) = self.window.upgrade() {
             window.set_io_status(text.into().into());
+        }
+    }
+    fn set_cut_preview_active(&self, active: bool) {
+        if let Some(window) = self.window.upgrade() {
+            if !active && window.get_cut_preview_active() {
+                window.set_io_status("".into());
+            }
+            window.set_cut_preview_active(active);
         }
     }
     fn finish_edit(&mut self, result: Result<(), String>) {
@@ -706,11 +751,17 @@ impl Controller {
         }
     }
     fn changed(&mut self) {
+        self.changed_with_source(false);
+    }
+
+    fn changed_with_source(&mut self, keep_source: bool) {
+        self.set_cut_preview_active(false);
         self.monitor_gesture = None;
         self.timeline_capture = None;
         self.pause();
-        self.playhead = self.playhead.min(self.document.duration_frames().saturating_sub(1));
-        self.asset_preview = false;
+        let duration = self.document.duration_frames();
+        self.playhead = self.playhead.min(if keep_source { duration } else { duration.saturating_sub(1) });
+        self.asset_preview = keep_source;
         self.requested = None;
         self.extra_selection.retain(|id| self.document.clip(id).is_some());
         if self.selected_clip.as_ref().is_some_and(|id| self.document.clip(id).is_none()) {
@@ -757,7 +808,7 @@ impl Controller {
         self.status("Clip added · unsaved changes");
     }
 
-    fn place_at_playhead(&mut self, insert: bool) {
+    fn place_at_playhead(&mut self, insert: bool, keep_source: bool) {
         let Some(asset) = self.selected_asset.clone() else { return };
         if !self.document.asset(&asset).is_some_and(|asset| asset.can_preview() && asset.has_visual()) {
             return;
@@ -770,6 +821,15 @@ impl Controller {
             self.source_state(&asset).range(duration)
         });
         match self.document.place_visual_range(&asset, &track, placement, range, &self.audio_destination) {
+            Ok(id) if keep_source => {
+                let Some(end) = self.document.clip(&id).and_then(|clip| clip.timeline_end().ok()) else { return; };
+                self.selected_clip = Some(id);
+                self.selected_audio = None;
+                self.extra_selection.clear();
+                self.playhead = end;
+                self.changed_with_source(true);
+                self.status("Placed range · source preview kept");
+            }
             Ok(clip) => self.focus_placed_clip(Some(&asset), &track, clip),
             Err(error) => self.status(error),
         }
@@ -1107,8 +1167,10 @@ impl Controller {
                 }
             }
             "delete" => self.lift(),
-            "insert" => self.place_at_playhead(true),
-            "overwrite" => self.place_at_playhead(false),
+            "insert" => self.place_at_playhead(true, false),
+            "overwrite" => self.place_at_playhead(false, false),
+            "source-insert-continue" => self.place_at_playhead(true, self.asset_preview),
+            "source-overwrite-continue" => self.place_at_playhead(false, self.asset_preview),
             "ripple-delete" => {
                 if let Some(id) = self.selected_clip.clone() {
                     self.pause();
@@ -1686,11 +1748,15 @@ impl Controller {
             }
             _ => Err("Unknown clip timing field".into()),
         })();
+        let dissolve_updated = result.is_ok() && field == "dissolve";
         self.finish_edit(result);
+        if dissolve_updated { self.status("Dissolve updated"); }
     }
     fn pause(&mut self) {
         let was_playing = self.playing;
         self.playing = false;
+        self.cut_loop = None;
+        self.clear_cut_comparison();
         #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         self.audio.take();
         if was_playing {
@@ -1703,28 +1769,42 @@ impl Controller {
         }
     }
     fn seek(&mut self, frame: u64) {
+        self.seek_with_preview(frame, None);
+    }
+
+    fn seek_with_preview(&mut self, frame: u64, candidate: Option<&document::ProjectData>) {
+        self.set_cut_preview_active(candidate.is_some());
         self.monitor_gesture = None;
         self.pause();
         self.asset_preview = false;
         self.playhead = frame.min(self.document.duration_frames().saturating_sub(1));
         self.requested = None;
         self.refresh();
-        self.request_preview();
+        self.request_preview_for(candidate);
     }
     fn play(&mut self) {
+        self.cut_loop = None;
+        self.start_playback();
+    }
+
+    fn start_playback(&mut self) {
+        self.clear_cut_comparison();
+        self.set_cut_preview_active(false);
         self.monitor_gesture = None;
-        if self.document.duration_frames() == 0 {
+        let end_frame = self.cut_loop.as_ref().map_or_else(|| self.document.duration_frames(), |range| range.end);
+        if end_frame == 0 {
             self.status("Add media to the timeline first");
             return;
         }
         self.asset_preview = false;
         #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
-        match crate::audio_output::AudioPlayback::start(&self.document.data, self.playhead) {
+        match crate::audio_output::AudioPlayback::start(&self.document.data, self.playhead, end_frame) {
             Ok(playback) => self.audio = playback,
-            Err(error) => { self.status(error); return; }
+            Err(error) => { self.cut_loop = None; self.status(error); return; }
         }
         self.pipeline_editor.monitor = None;
         self.pipeline_editor.comparison = None;
+        self.pipeline_editor.audition = None;
         self.hide_reference();
         self.playing = true;
         self.requested = None;
@@ -1908,10 +1988,7 @@ impl Controller {
     fn source_action(&mut self, action: &str, value: &str) {
         if action == "program" {
             if self.asset_preview {
-                self.asset_preview = false;
-                self.requested = None;
-                self.refresh_source();
-                self.request_preview();
+                self.seek(self.playhead);
             }
             return;
         }
@@ -1970,10 +2047,14 @@ impl Controller {
         window.set_source_visible(source.is_some());
         if let Some((marks, duration, audio)) = source {
             window.set_source_frame(marks.cursor.to_string().into());
+            window.set_source_position(marks.cursor.min(i32::MAX as u64) as i32);
+            window.set_source_duration(duration.min(i32::MAX as u64) as i32);
             window.set_source_can_previous(marks.cursor > 0);
             window.set_source_can_next(marks.cursor + 1 < duration);
             window.set_source_marks_set(marks.start.or(marks.end).is_some());
             let range = marks.range(duration).unwrap_or(0..duration);
+            window.set_source_in_frame(range.start.min(i32::MAX as u64) as i32);
+            window.set_source_out_frame(range.end.min(i32::MAX as u64) as i32);
             window.set_source_range(format!("Source {}–{} / {} frames", range.start, range.end, duration).into());
             window.set_source_has_audio(audio);
             if audio {
@@ -1994,16 +2075,110 @@ impl Controller {
         }
     }
 
+    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
+    fn refresh_source_waveform(&self, window: &EditorWindow) {
+        let waveform = self.selected_asset.as_deref().filter(|_| window.get_source_visible())
+            .and_then(|id| self.document.asset(id))
+            .and_then(|asset| {
+                let fps = self.document.data.fps;
+                self.waveforms.source_path(asset, asset.source_duration_frames(fps).ok()?, fps)
+            });
+        window.set_source_waveform(waveform.unwrap_or_default().into());
+    }
+
     fn request_preview(&mut self) {
+        self.request_preview_for(None);
+    }
+
+    fn clear_cut_comparison(&mut self) {
+        if self.cut_comparison.take().is_some() {
+            if let Some(window) = self.window.upgrade() {
+                window.set_cut_compare_active(false);
+                window.set_cut_outgoing(slint::Image::default());
+                window.set_cut_incoming(slint::Image::default());
+            }
+        }
+    }
+
+    fn cut_action(&mut self, action: &str, value: &str) {
+        if action == "open" {
+            if !self.document.can_roll_end(value) { return; }
+            let Some(clip) = self.document.clip(value) else { return; };
+            let Ok(frame) = clip.timeline_end() else { return; };
+            self.selected_asset = clip.title.is_none().then(|| clip.asset_id.clone());
+            if let Some(track) = self.document.clip_track(value) { self.selected_track = track.id.clone(); }
+            self.selected_clip = Some(value.into());
+            self.selected_audio = None;
+            self.extra_selection.clear();
+            self.seek(frame);
+            return;
+        }
+        if action == "restore" {
+            if self.cut_loop.is_some() { self.pause(); self.refresh_time(); }
+            if self.cut_comparison.is_some()
+                || self.window.upgrade().is_some_and(|window| window.get_cut_preview_active()) {
+                self.seek(self.playhead);
+                self.status("Showing the current edit");
+            }
+            return;
+        }
+        let Some(id) = self.selected_clip.as_deref() else { return; };
+        let Some(frame) = self.document.clip(id).and_then(|clip| clip.timeline_end().ok()) else { return; };
+        if action == "compare" {
+            if self.cut_comparison.is_some() {
+                self.seek(frame);
+                return;
+            }
+            if !self.document.can_roll_end(id) { return; }
+            match self.document.dissolve_candidate(id, 0) {
+                Ok(project) => {
+                    self.seek_with_preview(frame.saturating_sub(1), Some(&project));
+                    self.set_cut_preview_active(false);
+                    self.cut_comparison = Some(CutComparison { cut: frame, project, outgoing: None, incoming: None });
+                    if let Some(window) = self.window.upgrade() { window.set_cut_compare_active(true); }
+                }
+                Err(error) => self.status(error),
+            }
+            return;
+        }
+        if action == "loop" {
+            if self.cut_loop.is_some() {
+                self.pause();
+                self.refresh_time();
+                return;
+            }
+            if !self.document.can_roll_end(id) { return; }
+            let radius = self.document.data.fps.ns_to_frames_floor(500_000_000).unwrap_or(0).max(1);
+            let end = frame.saturating_add(radius).min(self.document.duration_frames());
+            self.pause();
+            self.playhead = frame.saturating_sub(radius);
+            self.cut_loop = Some(self.playhead..end);
+            self.start_playback();
+            return;
+        }
+        let result = value.trim().parse().map_err(|_| "Enter a dissolve duration in frames".to_owned())
+            .and_then(|frames| self.document.dissolve_candidate(id, frames));
+        match result {
+            Ok(candidate) => {
+                self.status("Preview only · apply the duration to keep it");
+                self.seek_with_preview(frame, Some(&candidate));
+            }
+            Err(error) => self.status(error),
+        }
+    }
+
+    fn request_preview_for(&mut self, candidate: Option<&document::ProjectData>) {
+        if self.export_review.is_some() { return; }
         let angles = self.window.upgrade().filter(|window| window.get_multicam_open())
             .and_then(|_| self.selected_clip.as_deref())
             .and_then(|id| self.document.data.angle_preview(id));
-        let visual_project = angles.as_ref().unwrap_or(&self.document.data);
+        let visual_project = candidate.or(angles.as_ref()).unwrap_or(&self.document.data);
         if self.playing {
             if self.requested.is_some_and(|(revision, _, asset)| revision == self.document.revision && !asset) { return; }
             self.ticket += 1;
             let request = PlaybackRequest { ticket: self.ticket, revision: self.document.revision,
                 start_frame: self.playhead,
+                end_frame: self.cut_loop.as_ref().map(|range| range.end),
                 scene_linear_monitor: self.hdr_monitor_open,
                 #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
                 project: self.proxies.project(visual_project),
@@ -2140,6 +2315,60 @@ impl Controller {
         }
     }
 
+    fn review_export(&mut self) {
+        let Some(window) = self.window.upgrade() else { return; };
+        let result = (|| {
+            let range = export_frames(&window.get_export_start_frame(), &window.get_export_end_frame(),
+                self.document.duration_frames())?;
+            let options = ExportOptions {
+                resolution: window.get_export_resolution(),
+                frame_rate: window.get_export_frame_rate(),
+                quality: window.get_export_quality(),
+                color: ExportColor::from_index(window.get_export_profile()),
+            };
+            #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
+            if options.color != ExportColor::Sdr {
+                crate::delivery::validate_hdr_range(&self.document.data, &range)?;
+            }
+            let mut project = self.document.data.clone();
+            let (width, height) = options.extent(project.width, project.height);
+            let scale = 960.0 / f64::from(width.max(height).max(960));
+            project.width = (f64::from(width) * scale).round().max(1.0) as u32;
+            project.height = (f64::from(height) * scale).round().max(1.0) as u32;
+            project.managed_color |= options.color != ExportColor::Sdr;
+            let cadence = Cadence::new(range.start, project.fps, options.fps(project.fps));
+            let last = cadence.boundary(range.end)?.saturating_sub(1);
+            let frames = [cadence.sample(0)?, cadence.sample(last.div_ceil(2))?, cadence.sample(last)?];
+            self.request_export_review_frame(&project, frames[0])?;
+            window.set_export_review_frames(ModelRc::default());
+            window.set_export_review_open(true);
+            window.set_export_review_status("Rendering representative frames…".into());
+            self.export_review = Some(ExportReview { project, frames, images: Vec::with_capacity(3) });
+            Ok::<_, String>(())
+        })();
+        if let Err(error) = result {
+            self.status(error);
+        }
+    }
+
+    fn request_export_review_frame(&mut self, project: &document::ProjectData, frame: u64) -> Result<(), String> {
+        let ticket = self.ticket + 1;
+        let request = sequence_request(project, ticket, self.document.revision, frame, |_| None, None)?;
+        self.preview.request(request)?;
+        self.ticket = ticket;
+        Ok(())
+    }
+
+    fn clear_export_review(&mut self, window: &EditorWindow) {
+        if self.export_review.is_some() {
+            window.set_export_review_open(false);
+            window.set_export_review_frames(ModelRc::default());
+            self.export_review = None;
+            self.requested = None;
+            self.request_preview();
+        }
+    }
+
     fn begin_recovery(&mut self, path: PathBuf, autosave: bool) {
         if self.busy { return; }
         self.pause();
@@ -2244,6 +2473,13 @@ impl Controller {
 
     fn tick(&mut self) {
         self.poll_transcript();
+        if self.export_review.is_some() {
+            if let Some(window) = self.window.upgrade() {
+                if !window.get_export_review_open() || !window.get_file_dialog_open() {
+                    self.clear_export_review(&window);
+                }
+            }
+        }
         let (status, open) = self.hdr_monitor.status();
         if let Some(window) = self.window.upgrade() {
             if window.get_hdr_monitor_status().as_str() != status {
@@ -2290,9 +2526,10 @@ impl Controller {
             }
         }
         #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
-        if self.waveforms.poll(&self.document.data) {
+        if self.waveforms.poll(&self.document.data, self.selected_asset.as_deref().filter(|_| self.asset_preview)) {
             if let Some(window) = self.window.upgrade() {
                 self.refresh_audio(&window);
+                self.refresh_source_waveform(&window);
             }
         }
         #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
@@ -2363,6 +2600,7 @@ impl Controller {
                 }
                 UiCommand::Pipeline(command) => self.pipeline_command(command),
                 UiCommand::SelectAsset(id) => {
+                    self.cut_action("restore", "");
                     self.selected_asset = Some(id);
                     self.selected_clip = None;
                     self.extra_selection.clear();
@@ -2376,6 +2614,7 @@ impl Controller {
                 UiCommand::AddAsset(id) => self.add_asset_from_card(&id),
                 UiCommand::AddSelectedAsset => self.add_clip(),
                 UiCommand::SelectClip(id, additive) => {
+                    self.cut_action("restore", "");
                     if let Some(clip) = self.document.clip(&id).cloned() {
                         if additive {
                             self.toggle_selection(id);
@@ -2602,6 +2841,12 @@ impl Controller {
             }
         }
         self.present_preview_update();
+        if progress.ticket == self.ticket && progress.revision == self.document.revision && !self.playing {
+            if let Some(range) = self.cut_loop.clone() {
+                self.playhead = range.start;
+                self.start_playback();
+            }
+        }
         self.refresh_timeline_window();
     }
 
@@ -2614,6 +2859,32 @@ impl Controller {
                 == self.document.clip_at(self.playhead).map(|clip| &clip.id);
             if update.ticket == self.ticket && update.revision == self.document.revision
                 && update.epoch >= progress_epoch && (current_clip || update.image.is_err()) {
+                if let Some(mut review) = self.export_review.take() {
+                    if let Some(window) = self.window.upgrade() {
+                        let result = (|| {
+                            let output = update.image?.into_output();
+                            let image = slint::Image::try_from((*output.texture).clone())
+                                .map_err(|error| format!("Cannot present delivery frame: {error:?}"))?;
+                            review.images.push(output);
+                            let model = window.get_export_review_frames();
+                            let mut rows = model.iter().collect::<Vec<_>>();
+                            rows.push(crate::ExportReviewFrame { frame: update.frame as i32, image });
+                            window.set_export_review_frames(ModelRc::new(VecModel::from(rows)));
+                            self.preview.acknowledge_presented();
+                            if let Some(frame) = review.frames.get(review.images.len()).copied() {
+                                self.request_export_review_frame(&review.project, frame)?;
+                            } else {
+                                window.set_export_review_status("".into());
+                            }
+                            Ok::<_, String>(())
+                        })();
+                        if let Err(error) = result {
+                            window.set_export_review_status(error.into());
+                        }
+                    }
+                    self.export_review = Some(review);
+                    return;
+                }
                 match update.image {
                     Ok(frame) => {
                         let frame = match self.hdr_monitor.present(&self.backend, frame) {
@@ -2621,21 +2892,41 @@ impl Controller {
                             Err(error) => { self.pause(); self.status(error); return; }
                         };
                         let cpu_copy_bytes = update.cpu_copy_bytes;
-                        #[cfg(target_os = "android")]
-                        let mut cpu_copy_bytes = cpu_copy_bytes;
+                        if let Some(mut comparison) = self.cut_comparison.take() {
+                            if comparison.incoming.is_none() {
+                                let image = match slint::Image::try_from((*frame.output().texture).clone()) {
+                                    Ok(image) => image,
+                                    Err(error) => {
+                                        self.cut_comparison = Some(comparison);
+                                        self.clear_cut_comparison();
+                                        self.status(format!("Cannot present comparison frame: {error:?}"));
+                                        return;
+                                    }
+                                };
+                                if comparison.outgoing.is_none() && update.frame + 1 == comparison.cut {
+                                    if let Some(window) = self.window.upgrade() { window.set_cut_outgoing(image); }
+                                    comparison.outgoing = Some(frame);
+                                    self.playhead = comparison.cut;
+                                    self.requested = None;
+                                    self.refresh_time();
+                                    self.preview.acknowledge_presented();
+                                    self.request_preview_for(Some(&comparison.project));
+                                    self.cut_comparison = Some(comparison);
+                                    return;
+                                }
+                                if comparison.outgoing.is_some() && update.frame == comparison.cut {
+                                    if let Some(window) = self.window.upgrade() { window.set_cut_incoming(image); }
+                                    comparison.incoming = Some(frame);
+                                    self.preview.acknowledge_presented();
+                                    self.cut_comparison = Some(comparison);
+                                    return;
+                                }
+                            }
+                            self.cut_comparison = Some(comparison);
+                        }
                         if let Some(window) = self.window.upgrade() {
-                            #[cfg(not(target_os = "android"))]
                             let image = slint::Image::try_from((*frame.output().texture).clone())
                                 .map_err(|error| format!("{error:?}"));
-                            #[cfg(target_os = "android")]
-                            let image = pollster::block_on(self.monitor_readback.read(frame.output(), 1024))
-                                .map(|preview| {
-                                    // The Android preview backend consumes owned CPU pixels.
-                                    cpu_copy_bytes += preview.rgba.len() as u64;
-                                    slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
-                                        &preview.rgba, preview.width, preview.height,
-                                    ))
-                                });
                             match image {
                                 Ok(image) => {
                                     window.set_monitor_image(image);
@@ -2693,6 +2984,8 @@ impl Controller {
                     }
                     Err(error) => {
                         self.playing = false;
+                        self.cut_loop = None;
+                        self.clear_cut_comparison();
                         self.refresh_monitor();
                         self.pipeline_editor.error = format!("Current pipeline failed; showing previous frame: {error}");
                         self.publish_pipeline();
@@ -2767,6 +3060,7 @@ impl Controller {
     }
     fn refresh_time(&self) {
         if let Some(window) = self.window.upgrade() {
+            window.set_cut_loop_active(self.cut_loop.is_some());
             let marker = self.document.data.markers.iter().find(|marker| marker.frame == self.playhead);
             window.set_marker_here(marker.is_some());
             window.set_marker_name(marker.map_or("", |marker| marker.name.as_str()).into());
@@ -2866,6 +3160,8 @@ impl Controller {
             self.audio_destination = AudioDestination::Automatic;
         }
         self.refresh_source();
+        #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
+        self.refresh_source_waveform(&window);
         self.refresh_motion();
         #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         self.refresh_proxy_controls();
@@ -2891,7 +3187,18 @@ impl Controller {
         window.set_can_undo(self.document.can_undo());
         window.set_can_redo(self.document.can_redo());
         self.refresh_audio(&window);
-        window.set_sequence_duration(self.document.duration_frames().min(i32::MAX as u64) as i32);
+        let video_ranges = self.document.data.tracks.iter().flat_map(|track| &track.clips)
+            .filter_map(|clip| Some((clip.timeline_start as f64, clip.timeline_end().ok()? as f64)));
+        let audio_ranges = self.audio_clip_model.iter().map(|row| {
+            let start = f64::from(row.start);
+            (start, start + f64::from(row.duration))
+        });
+        let bands = overview_bands(video_ranges, duration, false)
+            .chain(overview_bands(audio_ranges, duration, true)).collect::<Vec<_>>();
+        if window.get_overview_bands().iter().ne(bands.iter().cloned()) {
+            window.set_overview_bands(ModelRc::new(VecModel::from(bands)));
+        }
+        window.set_sequence_duration(duration.min(i32::MAX as u64) as i32);
         window.set_sequence_timecode(
             timecode(self.document.duration_frames(), self.document.data.fps).into(),
         );
@@ -2980,8 +3287,8 @@ impl Controller {
             window.set_tracks(ModelRc::new(VecModel::from(tracks_model)));
         }
         let clips = tracks.iter().enumerate().flat_map(|(lane, track)| {
-            track.clips.iter().map(move |clip| (lane, track, clip))
-        }).map(|(lane, track, clip)| {
+            track.clips.iter().enumerate().map(move |(index, clip)| (lane, track, index, clip))
+        }).map(|(lane, track, index, clip)| {
                 let asset = self.document.asset(&clip.asset_id);
                 let thumbnail = self.thumbnails.get(&clip.asset_id);
                 let title = clip.title.as_ref();
@@ -2990,6 +3297,8 @@ impl Controller {
                     lane: lane as i32,
                     track: track.id.clone().into(),
                     locked: track.locked,
+                    cut_after: !track.locked && title.is_none() && track.clips.get(index + 1)
+                        .is_some_and(|next| next.title.is_none() && clip.timeline_end() == Ok(next.timeline_start)),
                     asset_name: title.map(|text| {
                         if text.subtitle { text.text.lines().next().unwrap_or_default() } else { &text.text }
                     }).or_else(|| asset.map(|a| a.name.as_str())).unwrap_or("Missing").into(),
@@ -3183,6 +3492,7 @@ fn same_clip_row(a: &ClipRow, b: &ClipRow) -> bool {
         && a.lane == b.lane
         && a.track == b.track
         && a.locked == b.locked
+        && a.cut_after == b.cut_after
         && a.is_title == b.is_title
         && a.is_subtitle == b.is_subtitle
         && a.is_still == b.is_still
@@ -3195,6 +3505,38 @@ fn same_clip_row(a: &ClipRow, b: &ClipRow) -> bool {
         && a.selected == b.selected
         && a.has_thumbnail == b.has_thumbnail
         && same_image(&a.thumbnail, &b.thumbnail)
+}
+
+fn overview_bands(
+    ranges: impl IntoIterator<Item = (f64, f64)>,
+    duration: u64,
+    audio: bool,
+) -> impl Iterator<Item = OverviewBand> {
+    const BINS: usize = 100;
+    let scale = BINS as f64 / duration.max(1) as f64;
+    let mut changes = [0i64; BINS + 1];
+    for (start, end) in ranges {
+        let start = ((start * scale).floor() as usize).min(BINS);
+        let end = ((end * scale).ceil() as usize).min(BINS);
+        if start < end {
+            changes[start] += 1;
+            changes[end] -= 1;
+        }
+    }
+    let mut depth = 0;
+    let mut start = 0;
+    changes.into_iter().enumerate().filter_map(move |(index, change)| {
+        let previous = depth;
+        depth += change;
+        if previous == 0 && depth > 0 {
+            start = index;
+        }
+        (previous > 0 && depth == 0).then(|| OverviewBand {
+            start: start as f32 / BINS as f32,
+            end: index as f32 / BINS as f32,
+            audio,
+        })
+    })
 }
 
 fn reconcile<T: Clone + 'static>(
@@ -3335,14 +3677,12 @@ mod native_dialog_tests {
         let (ui_send, ui_receive) = mpsc::channel();
         let mut controller = Controller {
             window: slint::Weak::default(), document, preview,
-            #[cfg(target_os = "android")]
-            monitor_readback: open_quartz::rendering::GpuPreviewReader::new(backend.clone()),
             backend, delivery_queue: Default::default(),
             delivery_model: Rc::new(VecModel::default()),
             io_send, io_receive, ui_send, ui_receive, generation: 0, ticket: 0,
             selected_asset: None, selected_clip: Some(first), asset_preview: false,
             source_marks: HashMap::new(), audio_destination: AudioDestination::Automatic,
-            selected_audio: None,
+            selected_audio: None, cut_loop: None, cut_comparison: None, export_review: None,
             extra_selection: BTreeSet::new(),
             playhead: 0, playing: false, requested: None,
             displayed: None,

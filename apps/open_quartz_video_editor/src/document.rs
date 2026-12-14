@@ -1696,6 +1696,12 @@ mod tests {
         doc.trim_right(&outgoing, 12).unwrap();
         let incoming = doc.add_clip("asset-1").unwrap();
         doc.set_timing(&incoming, 12, 12, 9030).unwrap();
+        let revision = doc.revision;
+        let candidate = doc.dissolve_candidate(&outgoing, 4).unwrap();
+        assert_eq!(candidate.tracks[0].dissolve_duration(&outgoing), 4);
+        assert!(doc.data.tracks[0].dissolves.is_empty());
+        assert_eq!(doc.revision, revision);
+        assert!(doc.dissolve_candidate(&outgoing, 1).is_err());
         doc.set_dissolve(&outgoing, 4).unwrap();
         assert_eq!(doc.data.tracks[0].next_video_boundary(9), Some(10));
         assert_eq!(doc.data.tracks[0].next_video_boundary(10), Some(14));

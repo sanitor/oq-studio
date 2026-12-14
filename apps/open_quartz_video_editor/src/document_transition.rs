@@ -156,32 +156,31 @@ impl EditorDocument {
 
     /// A zero duration removes the dissolve on the selected outgoing clip.
     pub fn set_dissolve(&mut self, id: &str, frames: u64) -> Result<(), String> {
-        self.transact(|data| {
-            let (lane, index) = data.writable_clip(id)?;
-            let track = &mut data.tracks[lane];
-            let existing = track.dissolves.iter().position(|item| item.outgoing == id);
-            if frames == 0 {
-                if let Some(index) = existing {
-                    track.dissolves.remove(index);
-                }
-                return Ok(());
-            }
-            if let Some(index) = existing {
-                track.dissolves[index].frames = frames;
-                return Ok(());
-            }
-            let next = track
-                .clips
-                .get(index + 1)
-                .ok_or("A dissolve needs a following clip")?;
-            track.dissolves.push(Dissolve {
-                outgoing: id.into(),
-                incoming: next.id.clone(),
-                frames,
-            });
-            Ok(())
-        })
+        self.transact(|data| edit_dissolve(data, id, frames))
     }
+
+    pub(crate) fn dissolve_candidate(&self, id: &str, frames: u64) -> Result<ProjectData, String> {
+        let mut candidate = self.data.clone();
+        edit_dissolve(&mut candidate, id, frames)?;
+        super::validate(&candidate)?;
+        Ok(candidate)
+    }
+}
+
+fn edit_dissolve(data: &mut ProjectData, id: &str, frames: u64) -> Result<(), String> {
+    let (lane, index) = data.writable_clip(id)?;
+    let track = &mut data.tracks[lane];
+    let existing = track.dissolves.iter().position(|item| item.outgoing == id);
+    match (frames, existing) {
+        (0, Some(index)) => { track.dissolves.remove(index); }
+        (0, None) => {}
+        (frames, Some(index)) => track.dissolves[index].frames = frames,
+        (frames, None) => {
+            let next = track.clips.get(index + 1).ok_or("A dissolve needs a following clip")?;
+            track.dissolves.push(Dissolve { outgoing: id.into(), incoming: next.id.clone(), frames });
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn validate_dissolves(data: &ProjectData, track: &VideoTrack) -> Result<(), String> {

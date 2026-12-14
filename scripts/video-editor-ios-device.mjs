@@ -176,7 +176,7 @@ export function openIosDevice(device, app) {
       directory = dirname(fileURLToPath(JSON.parse(readFileSync(copyResult, 'utf8')).result.destination));
       return directory;
     },
-    async launch(project, { parameterPresentation } = {}) {
+    async launch(project, { parameterPresentation, compactWorkspace = false } = {}) {
       const environment = {
         SLINT_MCP_PORT: '49182',
         OPEN_QUARTZ_UI_DEVICE_RUN: run,
@@ -190,6 +190,7 @@ export function openIosDevice(device, app) {
           rmSync(launchResult, { force: true });
           dc('process', 'launch', '--timeout', '12', '--terminate-existing', '--environment-variables',
             JSON.stringify(environment), '--json-output', launchResult, id, ...(project ? ['--project', project] : []),
+            ...(compactWorkspace ? ['--mobile-ui'] : []),
             ...(parameterPresentation ? ['--parameter-presentation', parameterPresentation] : []));
           break;
         } catch (error) {

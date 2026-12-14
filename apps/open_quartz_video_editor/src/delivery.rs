@@ -83,6 +83,22 @@ impl ExportOptions {
             .saturating_mul(quality)
             .clamp(2_000_000, 80_000_000)
     }
+
+    pub fn summary(self, width: u32, height: u32, sequence_fps: Rational, frames: Range<u64>) -> String {
+        let (width, height) = self.extent(width, height);
+        let fps = self.fps(sequence_fps);
+        let cadence = Cadence::new(frames.start, sequence_fps, fps);
+        let Ok(count) = cadence.boundary(frames.end) else { return "Export range is too long".into() };
+        let seconds = count as f64 * f64::from(fps.denominator) / f64::from(fps.numerator);
+        let megabytes = self.bitrate(width, height) as f64 * seconds / 8_000_000.0;
+        let color = match self.color {
+            ExportColor::Sdr => "H.264",
+            ExportColor::Hdr10 => "HEVC HDR10 PQ",
+            ExportColor::Hlg => "HEVC HLG",
+        };
+        let fps = f64::from(fps.numerator) / f64::from(fps.denominator);
+        format!("{width} × {height} · {fps:.2} fps · {color}\n{count} frames · ~{megabytes:.2} MB video")
+    }
 }
 
 /// Output frame zero samples the start of the selected sequence range.

@@ -439,6 +439,7 @@ pub struct PlaybackRequest {
     pub ticket: u64,
     pub revision: u64,
     pub start_frame: u64,
+    pub end_frame: Option<u64>,
     pub project: ProjectData,
     pub scene_linear_monitor: bool,
     #[cfg(any(test, target_os = "macos", windows, target_os = "ios", target_os = "android"))]

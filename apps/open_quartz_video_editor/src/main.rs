@@ -130,7 +130,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .select()?;
     let window = EditorWindow::new()?;
     let mobile_platform = cfg!(any(target_os = "ios", target_os = "android"));
-    window.set_mobile_ui(mobile_ui || mobile_platform);
+    #[cfg(all(target_os = "android", feature = "android-app", feature = "ui-automation"))]
+    let mobile_ui = mobile_ui || mobile_video::force_test_compact_workspace()?;
+    window.set_force_compact_workspace(mobile_ui);
     window.set_mobile_file_dialogs(mobile_platform);
     if mobile_ui && !mobile_platform {
         window.window().set_size(slint::LogicalSize::new(390.0, 760.0));

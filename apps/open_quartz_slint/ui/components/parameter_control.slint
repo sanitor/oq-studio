@@ -217,9 +217,13 @@ export component ParameterControl inherits VerticalLayout {
                 return reject;
             }
             StandardLineEdit {
+                in property <string> host-text: root.model.text;
                 width: parent.width;
                 height: parent.height;
-                text: root.model.text;
+                text: self.host-text;
+                changed host-text => {
+                    if self.text != self.host-text { self.text = self.host-text; }
+                }
                 accessible-label: root.accessible-prefix + root.model.label;
                 enabled: root.editable;
                 edited => { root.edit("text", self.text); }

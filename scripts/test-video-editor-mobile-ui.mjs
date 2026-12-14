@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { SlintUiClient } from './slint-ui-client.mjs';
@@ -42,6 +43,32 @@ const simctl = (...args) => execFileSync('xcrun', ['simctl', ...args], { encodin
 const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || join(homedir(), 'Library/Android/sdk');
 const adb = (...args) => execFileSync(join(sdk, 'platform-tools/adb'), ['-s', device, ...args],
   { encoding: 'utf8', timeout: 60_000, maxBuffer: 64 * 1024 * 1024 }).trim();
+
+async function screenshot(path) {
+  if (simulator) {
+    // GPU images can publish after the Slint snapshot's CPU painter caches an
+    // empty image. Read what the simulated display actually presented.
+    const destination = path ?? join(output, 'simulator-monitor.png');
+    execFileSync('xcrun', ['simctl', 'io', device, 'screenshot', destination],
+      { stdio: 'pipe', timeout: 12_000 });
+    return readFileSync(destination);
+  }
+  if (platform !== 'android') return client.screenshot(path);
+  // The Slint snapshot re-renders through a CPU canvas. Capture the
+  // Android compositor so assertions see the presented Vulkan image.
+  const png = execFileSync(join(sdk, 'platform-tools/adb'), ['-s', device, 'exec-out', 'screencap', '-p'],
+    { maxBuffer: 16 * 1024 * 1024, timeout: 12_000 });
+  if (path) writeFileSync(path, png);
+  return png;
+}
+
+async function signalScreenshot() {
+  if (simulator) return screenshot();
+  // System display filters can change captured RGB values. Let Android
+  // present the surface before taking the window snapshot for signal checks.
+  if (platform === 'android') await screenshot();
+  return client.screenshot();
+}
 
 // These are the literal case IDs already written to the desktop test reports.
 // Keep the audit complete even when a desktop run stops at its first failure.
@@ -163,11 +190,12 @@ function deviceFiles(parent = directory) {
   return names.filter(name => name !== '.' && name !== '..' && !/^[\da-f-]{36}\.response$/.test(name)).sort();
 }
 
-async function launch(project, { portrait = false, parameterPresentation } = {}) {
+async function launch(project, { portrait = false, automaticWorkspace = false, parameterPresentation } = {}) {
   if (iosDevice) {
-    await iosDevice.launch(undefined, { parameterPresentation });
+    await iosDevice.launch(undefined, { parameterPresentation, compactWorkspace: !automaticWorkspace });
   } else if (platform === 'ios') {
     execFileSync('xcrun', ['simctl', 'launch', '--terminate-running-process', device, id,
+      ...(automaticWorkspace ? [] : ['--mobile-ui']),
       ...(parameterPresentation ? ['--parameter-presentation', parameterPresentation] : [])],
     { env: { ...process.env, SIMCTL_CHILD_SLINT_MCP_PORT: String(port),
       SIMCTL_CHILD_OPEN_QUARTZ_SIMULATOR_VIDEO_DECODE: simulatorVideo ? '1' : '0',
@@ -178,6 +206,7 @@ async function launch(project, { portrait = false, parameterPresentation } = {})
   } else {
     adb('shell', 'am', 'start', '-S', '-n', `${id}/android.app.NativeActivity`,
       ...(portrait ? ['--ez', 'studio_test_portrait', 'true'] : []),
+      ...(automaticWorkspace ? [] : ['--ez', 'studio_test_compact_workspace', 'true']),
       ...(parameterPresentation ? ['--es', 'studio_test_parameter_presentation', parameterPresentation] : []));
   }
   client = new SlintUiClient(`http://127.0.0.1:${port}/mcp`, {
@@ -274,6 +303,8 @@ async function seek(frame) {
 }
 
 const videoDecodeError = /No hardware (?:VideoToolbox|MediaCodec) decoder|Cannot start (?:hardware|simulator) VideoToolbox|(?:Hardware|Simulator) VideoToolbox frame failed|Verified hardware decoding requires|VideoToolbox did not confirm hardware/i;
+const gpuOnlyVideo = state => platform === 'ios' || state.includes('platform hardware decode (GPU surfaces)')
+  || (platform === 'android' && process.env.OPEN_QUARTZ_TEST_REQUIRE_ANDROID_GPU_SURFACES === '1');
 
 async function waitForDecodedFirstFrame() {
   await client.waitFor(async () => {
@@ -281,11 +312,51 @@ async function waitForDecodedFirstFrame() {
     if (videoDecodeError.test(current)) throw Error(current);
     const firstFrame = /source PTS 0 ns · CPU image bytes (\d+)/.exec(current);
     if (!firstFrame) return false;
-    if (platform === 'ios') {
-      assert.equal(Number(firstFrame[1]), 0, 'iOS preview must keep decoded pixels on the GPU');
+    if (gpuOnlyVideo(current)) {
+      assert.equal(Number(firstFrame[1]), 0, `${platform} preview must keep decoded pixels on the GPU`);
     }
     return true;
   }, { description: 'decoded first video frame' });
+}
+
+async function verifyAndroid4KPlayback(fixture) {
+  await launch();
+  await importVideoFile(fixture, 'android-4k30.mp4');
+  await click('Add selected media');
+  await waitState('clips 1');
+  const { data } = await saveProject('android-4k30-playback');
+  const asset = data.assets.find(asset => asset.name === 'android-4k30.mp4');
+  assert.equal(asset?.width, 3840, '4K acceptance requires a 3840-pixel video source');
+  assert.equal(asset.height, 2160, '4K acceptance requires a 2160-line video source');
+  const readMetrics = async () => {
+    const status = await state();
+    const prefix = '; Playback metrics ';
+    const start = status.lastIndexOf(prefix);
+    assert(start >= 0, 'Android 4K acceptance requires native playback counters');
+    return JSON.parse(status.slice(start + prefix.length));
+  };
+  const baseline = await readMetrics();
+  const started = performance.now();
+  await click('Play');
+  const samples = [];
+  let running = false;
+  await client.waitFor(async () => {
+    const metrics = await readMetrics();
+    samples.push({ ms: performance.now() - started, ...metrics });
+    running ||= metrics.playing && !metrics.preparing;
+    return running && !metrics.playing && !metrics.preparing;
+  }, { description: '20-second 4K30 monitor playback completes', timeoutMs: 30_000, intervalMs: 250 });
+  const final = samples.at(-1);
+  const active = samples.filter(sample => sample.playing && !sample.preparing && sample.ticket === final.ticket);
+  const first = active[0];
+  const last = active.at(-1);
+  const displayed = final.displayed - baseline.displayed;
+  const fps = first && last && last.ms > first.ms ? 1000 * (last.displayed - first.displayed) / (last.ms - first.ms) : 0;
+  writeFileSync(join(output, 'android-4k30-playback.json'), JSON.stringify({ displayed, fps, baseline, samples }, null, 2));
+  assert.equal(final.displayed_frame, 599, 'The 20-second 30 fps fixture must reach frame 599');
+  assert(displayed >= 594, `4K30 monitor delivered ${displayed} of 600 frames`);
+  assert(fps >= 29, `4K30 monitor delivered ${fps.toFixed(2)} fps`);
+  assert(samples.every(sample => sample.cpu_copy_bytes === 0), '4K30 preview must keep decoded pixels on the GPU');
 }
 
 function videoFixture(name, color, seconds = 3, size = '320x180', fps = 30) {
@@ -324,12 +395,20 @@ async function importVideoFile(local, name) {
 }
 
 async function selectMediaCard(name, { video = false } = {}) {
+  let atTop = false;
   const media = await client.waitFor(async () => {
-    const card = (await client.byLabel(name, { role: 'Button', visible: false }))
+    const [library] = await client.byId('EditorWindow::media_asset_scroll');
+    const card = (await client.byLabel(name, { role: 'Button', visible: false, root: library }))
       .find(item => item.typeNamesAndIds?.some(type => type.typeName === 'AssetCard'));
-    if (card || !video) return card;
-    const current = await state();
-    if (videoDecodeError.test(current)) throw Error(current);
+    if (card) return card;
+    if (video) {
+      const current = await state();
+      if (videoDecodeError.test(current)) throw Error(current);
+    }
+    if (library?.size.height > 48) {
+      await scrollElement(library, 0, atTop ? -Math.floor(library.size.height * 0.75) : 10000);
+      atTop = true;
+    }
     return undefined;
   }, { description: `media card for ${name}` });
   await client.activate(media);
@@ -846,7 +925,7 @@ async function expectTitlePixels() {
   await client.waitFor(async () => {
     const preview = await control('Video preview', 'Image');
     const viewport = await client.properties(client.rootHandle);
-    const image = decodePng(await client.screenshot());
+    const image = decodePng(await screenshot());
     const sx = image.width / viewport.size.width, sy = image.height / viewport.size.height;
     const x = preview.absolutePosition.x ?? 0, y = preview.absolutePosition.y ?? 0;
     let white = 0;
@@ -891,6 +970,7 @@ async function timelineClip(name) {
 }
 
 async function fitTimeline() {
+  if (!(await client.byLabel('Fit timeline', { role: 'Button' })).length) await click('Timeline');
   await click('Fit timeline');
 }
 
@@ -940,15 +1020,18 @@ function framePixel(pixels, x = 160, y = 90, width = 320) {
   return pixels.subarray(at, at + 3);
 }
 
-async function expectPreviewRgb(relativeX, relativeY, color) {
-  await client.waitFor(async () => matchesRgb(await readPreviewPixel(relativeX, relativeY), color, 44),
+async function expectPreviewRgb(relativeX, relativeY, color, capture = screenshot) {
+  await client.waitFor(async () => {
+    const [pixel] = await readPreviewPixels([[relativeX, relativeY]], 320, 180, capture);
+    return matchesRgb(pixel, color, 44);
+  },
     { description: `RGB ${color} at monitor position ${relativeX},${relativeY}` });
 }
 
-async function readPreviewPixels(points, width = 320, height = 180) {
+async function readPreviewPixels(points, width = 320, height = 180, capture = screenshot) {
   const preview = await control('Video preview', 'Image');
   const viewport = await client.properties(client.rootHandle);
-  const image = decodePng(await client.screenshot());
+  const image = decodePng(await capture());
   const fit = Math.min(preview.size.width / width, preview.size.height / height);
   return points.map(([relativeX, relativeY]) => {
     const x = (preview.absolutePosition.x ?? 0) + (preview.size.width - width * fit) / 2 + width * fit * relativeX;
@@ -962,11 +1045,15 @@ async function readPreviewPixels(points, width = 320, height = 180) {
 
 const readPreviewPixel = async (x, y) => (await readPreviewPixels([[x, y]]))[0];
 
+async function readPreviewSignal(x, y) {
+  return (await readPreviewPixels([[x, y]], 320, 180, signalScreenshot))[0];
+}
+
 async function expectNeutral(minimum, maximum) {
   await client.waitFor(async () => {
     const current = await state();
     if (/No hardware MediaCodec|no video image|hardware codec image format|VideoToolbox.*return/.test(current)) throw Error(current);
-    const [r, g, b] = await readPreviewPixel(0.5, 0.5);
+    const [r, g, b] = await readPreviewSignal(0.5, 0.5);
     const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     // The tablet's P010 surface returns neutral Cb/Cr as 514 instead of 512.
     const chromaTolerance = platform === 'android' ? 7 : 2;
@@ -1380,14 +1467,14 @@ async function revealNodeProperty(label, role = 'TextInput') {
 
 async function tapNodeProperty(label, role = 'Button') {
   await waitForPipeline();
-  const item = await client.waitFor(async () => {
+  const enabledItem = () => client.waitFor(async () => {
     const current = await revealNodeProperty(label, role);
     return current.accessibleEnabled !== false && current;
   }, { description: `enabled ${label}` });
   // On iOS, Slint's simulated mouse position can miss scroll-view buttons.
   // The Simulator's native touch path is exercised separately from this action.
-  if (platform === 'ios' || role === 'Switch') await client.activate(item);
-  else await client.click(item);
+  if (platform === 'ios' || role === 'Switch') await activate(enabledItem);
+  else await client.click(await enabledItem());
 }
 
 async function selectNodeOption(label, selected) {
@@ -1611,7 +1698,7 @@ async function importStillFile(file, name = basename(file)) {
 
 async function expectColor(color) {
   await client.waitFor(async () => {
-    const image = decodePng(await client.screenshot());
+    const image = decodePng(await (color === 'black' ? signalScreenshot() : screenshot()));
     // Sample the central top half of the phone view. The monitor occupies this
     // region in both orientations, above clip thumbnails and the node catalog.
     let hits = 0;
@@ -1634,7 +1721,7 @@ async function expectSubtitlePixels() {
   await client.waitFor(async () => {
     const preview = await control('Video preview', 'Image');
     const viewport = await client.properties(client.rootHandle);
-    const image = decodePng(await client.screenshot());
+    const image = decodePng(await screenshot());
     const scaleX = image.width / viewport.size.width;
     const scaleY = image.height / viewport.size.height;
     const x = preview.absolutePosition.x ?? 0;
@@ -1725,7 +1812,7 @@ async function playCameraClip() {
     const current = await state();
     if (videoDecodeError.test(current) || current.includes('Current pipeline failed')) throw Error(current);
     const image = /source PTS ([1-9]\d*) ns · CPU image bytes (\d+)/.exec(current);
-    return image && (platform !== 'ios' || Number(image[2]) === 0);
+    return image && (!gpuOnlyVideo(current) || Number(image[2]) === 0);
   }, { description: 'camera timeline advances decoded lens pictures', timeoutMs: 30_000 });
 }
 
@@ -1808,10 +1895,12 @@ const cases = [
     await importCameraPath(stage(malformed, basename(malformed)));
     await waitState('Cannot read camera video tracks');
     await seedStill();
+    await expectPreviewRgb(0.5, 0.5, [255, 0, 0]);
     const { path } = await saveProject('after-malformed-camera-media');
     await launch(path);
     await waitState('assets 1; clips 1');
-    await expectColor('red');
+    await waitState('Frame 0 · source PTS');
+    await expectPreviewRgb(0.5, 0.5, [255, 0, 0]);
   }],
   ['DJI OSV plays on its own without an LRF', async () => {
     await launch();
@@ -1995,6 +2084,80 @@ const cases = [
     await click('Delivery');
     await click('Export MP4');
     await waitState('Add media to the timeline before exporting');
+    if (platform === 'android') {
+      const originalRotation = adb('shell', 'cmd', 'window', 'user-rotation').split(/\s+/);
+      assert(['free', 'lock'].includes(originalRotation[0]), 'Android rotation mode is observable');
+      try {
+        adb('shell', 'cmd', 'window', 'user-rotation', 'lock', '1');
+        await launch(undefined, { automaticWorkspace: true });
+        await waitState('assets 0; clips 0');
+        const divider = await control('Resize timeline');
+        const before = divider.absolutePosition.y;
+        await client.drag(divider, {
+          x: divider.absolutePosition.x + divider.size.width / 2,
+          y: before + divider.size.height / 2 - 48,
+        });
+        await client.waitFor(async () => (await control('Resize timeline')).absolutePosition.y < before - 20,
+          { description: 'landscape timeline grows when its divider is dragged up' });
+        const panel = await control('Toggle media panel');
+        await client.click(panel);
+        const mediaShown = (await client.byLabel('Search media', { role: 'TextInput' })).length;
+        await click('Toggle media panel');
+        await client.waitFor(async () => (await client.byLabel('Search media', { role: 'TextInput' })).length !== mediaShown,
+          { description: 'the landscape media panel can be toggled without leaving Edit' });
+        await click('EXPORT');
+        await click('Export MP4');
+        await waitState('Add media to the timeline before exporting');
+        if (!(await client.byLabel('Search media', { role: 'TextInput' })).length) {
+          await click('Toggle media panel');
+        }
+        const name = 'wide-workspace.mp4';
+        await fileAction('IMPORT', stage(videoFixture(name, 'red'), name), 'Import media');
+        await selectMediaCard(name, { video: true });
+        await click('ADD CLIP');
+        await waitState('clips 1');
+        await client.click(await timelineClip(name));
+        if (!(await client.byLabel('Timeline start', { role: 'TextInput' })).length) {
+          await click('Toggle inspector panel');
+        }
+        await control('Timeline start', 'TextInput');
+        const track = await control(/^Options for /);
+        await client.click(track);
+        await control('Lock track');
+        await click('Close Video track');
+        await client.waitFor(async () => (await state()).includes('Frame 0 · source PTS'), {
+          description: 'the wide workspace keeps the selected picture while opening track controls',
+        });
+        await click('NEXT');
+        await waitState('playhead 1 frames');
+        adb('shell', 'cmd', 'window', 'user-rotation', 'lock', '0');
+        await client.waitFor(async () => {
+          const { size } = await client.windowProperties();
+          return size.height > size.width;
+        }, { description: 'Android resizes this running editor to portrait' });
+        await control('Edit');
+        await waitState('playhead 1 frames');
+        await control('Search media', 'TextInput');
+        await expectColor('red');
+        await click('Close media');
+        await click('Properties');
+        await control('Timeline start', 'TextInput');
+        adb('shell', 'cmd', 'window', 'user-rotation', 'lock', '1');
+        await client.waitFor(async () => {
+          const { size } = await client.windowProperties();
+          return size.width > size.height;
+        }, { description: 'Android resizes the same editor back to landscape' });
+        await control('Resize timeline');
+        await waitState('playhead 1 frames');
+        await control('Timeline start', 'TextInput');
+        await expectColor('red');
+      } catch (error) {
+        await client.tree({ path: join(output, 'rotation-failure.json') }).catch(() => {});
+        throw error;
+      } finally {
+        adb('shell', 'cmd', 'window', 'user-rotation', ...originalRotation);
+      }
+    }
   }],
   ['Mobile workspace edits and exports through the native editor', async () => {
     await launch(undefined, { portrait: true });
@@ -2351,7 +2514,7 @@ const cases = [
     await setClipProperty('Exposure (EV)', -1);
     await click('Close inspector');
     const check = (minimum, maximum) => client.waitFor(async () => {
-      const [r, g, b] = await readPreviewPixel(0.43, 0.5);
+      const [r, g, b] = await readPreviewSignal(0.43, 0.5);
       const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
       return luma >= minimum && luma <= maximum;
     }, { description: `managed exposure produces display level ${minimum}–${maximum}` });
@@ -2710,7 +2873,10 @@ const cases = [
     await click('Undo');
     await waitState('audio clips 2');
     await timelineCommand('Monitoring', 'Audio mixer');
-    await enter('Audio 1 gain (%)', 25);
+    await field('Audio 1 gain (%)', '25');
+    await click('Apply Audio 1 gain (%)');
+    await client.waitFor(async () => (await client.byLabel('Apply Audio 1 gain (%)', { role: 'Button' }))
+      .some(button => !button.accessibleEnabled), { description: 'mixer commits the new gain' });
     await click('Close Audio mixer');
     const render = async filename => {
       const path = `${directory}/${filename}`;
@@ -2744,6 +2910,7 @@ const cases = [
   }],
   ['Mark a source range, insert it to selected audio and video tracks, then overwrite video only', async () => {
     await setupSourceMarks('source-range', false, 1);
+    await control('Source audio waveform', 'Image');
     await sourceFrame(5);
     await click('Mark In');
     await click('Next source frame');
@@ -2775,6 +2942,27 @@ const cases = [
     const replaced = (await saveProject('video-only-overwrite')).data;
     assert.equal(replaced.tracks.find(track => track.id === 'source-target-v2').clips[0].duration, 10);
     assert.equal(replaced.audio_tracks[1].clips.length, 0);
+    await seek(1);
+    await click('Media');
+    await selectMediaCard('linked-tone.mp4');
+    await click('Close media');
+    const scrub = await control('Scrub source', 'Slider');
+    await client.drag(scrub, { x: scrub.absolutePosition.x + scrub.size.width * 0.75, y: scrub.absolutePosition.y + scrub.size.height / 2 });
+    await client.waitFor(async () => (await control('Source monitor frame', 'TextInput')).accessibleValue !== '14',
+      { description: 'scrubbing changes the displayed source frame' });
+    await sourceFrame(14);
+    await click('Insert and continue in source');
+    await waitState('playhead 11 frames');
+    await control('Source monitor frame', 'TextInput');
+    await click('Overwrite and continue in source');
+    await waitState('playhead 21 frames');
+    await click('Insert and continue in source');
+    await waitState('playhead 31 frames');
+    assert.equal((await control('Source monitor frame', 'TextInput')).accessibleValue, '14');
+    const continued = (await saveProject('continued-source-inserts')).data;
+    const placements = continued.tracks.find(track => track.id === 'source-target-v2').clips;
+    assert.deepEqual(placements.map(clip => [clip.timeline_start, clip.duration]), [[1, 10], [11, 10], [21, 10]]);
+    assert(placements.every(placed => placed.source_in_pts === clip.source_in_pts));
   }],
   ['Reject reversed source marks and an insertion into a locked audio target', async () => {
     await setupSourceMarks('source-locked', true);
@@ -3253,7 +3441,7 @@ const cases = [
       await click('Close Source options');
     };
     const grey = (x, y, expected, tolerance = 10) => client.waitFor(async () =>
-      matchesRgb(await readPreviewPixel(x, y), [expected, expected, expected], tolerance),
+      matchesRgb(await readPreviewSignal(x, y), [expected, expected, expected], tolerance),
     { description: `Sony chart reference at ${x},${y} reads ${expected} ±${tolerance}` });
     await launch();
     await importVideoFile(local, name);
@@ -3261,8 +3449,8 @@ const cases = [
     await click('Source options');
     await control(`Input color · ${auto}`, 'Text');
     await click('Close Source options');
-    const metadata = await readPreviewPixel(0.25, 0.5);
-    const autoHighlight = await readPreviewPixel(0.75, 0.5);
+    const metadata = await readPreviewSignal(0.25, 0.5);
+    const autoHighlight = await readPreviewSignal(0.75, 0.5);
     await setInputColor(cine);
     await grey(0.25, 0.5, 109);
     await grey(0.75, 0.5, 178, 13);
@@ -3437,9 +3625,7 @@ const cases = [
     if (process.env.OPEN_QUARTZ_EXPECT_HDR_MONITOR) assert.equal(mode, process.env.OPEN_QUARTZ_EXPECT_HDR_MONITOR);
     report.hdrMonitorMode = mode;
     if (platform === 'android') {
-      const png = execFileSync(join(sdk, 'platform-tools/adb'), ['-s', device, 'exec-out', 'screencap', '-p'],
-        { maxBuffer: 16 * 1024 * 1024, timeout: 12_000 });
-      writeFileSync(join(output, 'android-native-program-monitor.png'), png);
+      const png = await screenshot(join(output, 'android-native-program-monitor.png'));
       const view = decodePng(png);
       let pixels = 0;
       for (let y = Math.round(view.height * 0.08); y < view.height * 0.25; y += 4) {
@@ -3778,7 +3964,7 @@ const cases = [
         await expectColor('blue');
         await seekHardware(0);
         await expectColor('red');
-        await client.screenshot(join(output, `hardware-${codec}.png`));
+        await screenshot(join(output, `hardware-${codec}.png`));
         await click('Play');
         await waitState('playhead 29 frames');
         await expectColor('blue');
@@ -4278,6 +4464,21 @@ const cases = [
     await expectColor('blue');
     const mounted = async () => (await client.byLabel(name, { role: 'Button' }))
       .filter(item => item.accessibleDescription?.startsWith('Timeline start'));
+    const jumpFromOverview = async fraction => {
+      const slider = await client.find({ label: 'Sequence overview', role: 'Slider' });
+      await client.drag(slider, { x: slider.absolutePosition.x + slider.size.width * fraction,
+        y: slider.absolutePosition.y + slider.size.height / 2 });
+    };
+    await timelineCommand('Timeline', 'Toggle sequence overview');
+    await jumpFromOverview(0.75);
+    await client.waitFor(async () => (await mounted()).some(item =>
+      Number(/^Timeline start (\d+)/.exec(item.accessibleDescription)?.[1]) > 12000),
+    { description: 'sequence overview jumps the timeline viewport to a distant edit' });
+    await jumpFromOverview(0.01);
+    await client.waitFor(async () => (await mounted()).some(item =>
+      Number(/^Timeline start (\d+)/.exec(item.accessibleDescription)?.[1]) < 500),
+    { description: 'sequence overview returns to early clips without changing zoom' });
+    await timelineCommand('Timeline', 'Toggle sequence overview');
     await scrollArea('timeline_scroll', -64000, 0);
     const later = await client.waitFor(async () => {
       const view = await client.find({ id: 'EditorWindow::timeline_scroll' });
@@ -4306,6 +4507,16 @@ const cases = [
     await importVideo('pause-blue.mp4', 'blue', seconds);
     await click('Add selected media');
     await waitState('clips 1');
+    if (platform === 'android') {
+      await client.waitFor(async () => {
+        const current = await state();
+        const bytes = /CPU image bytes (\d+)/.exec(current);
+        // On older Android versions one input upload is possible. Neither
+        // input mode should read the composed monitor back to the CPU.
+        return bytes && (gpuOnlyVideo(current) ? Number(bytes[1]) === 0
+          : [0, 320 * 180 * 4].includes(Number(bytes[1])));
+      }, { description: 'Android monitor adds no CPU pixel readback' });
+    }
     await click('Play');
     await client.waitFor(async () => /playhead [1-9]\d* frames/.test(await state()), { description: 'playhead advanced' });
     await click('Pause');
@@ -4315,6 +4526,8 @@ const cases = [
     assert(current && Number(current) < seconds * 30 - 1, 'Paused before reaching the last frame');
     await new Promise(resolve => setTimeout(resolve, 250));
     assert.equal((await state()).match(/playhead (\d+) frames/)?.[1], current);
+    const fixture = process.env.OPEN_QUARTZ_TEST_ANDROID_4K30_FIXTURE;
+    if (platform === 'android' && fixture) await verifyAndroid4KPlayback(fixture);
   }],
   ['Close the native window immediately after a backward seek', async () => {
     await launch();
@@ -4579,6 +4792,12 @@ const cases = [
     await enter('Timeline end', 4);
     await click('Close inspector');
     await expectSubtitlePixels();
+    await timelineCommand('Monitoring', 'Show safe areas');
+    const actionSafe = await control('Action safe area', 'Image');
+    const titleSafe = await control('Title safe area', 'Image');
+    assert(Math.abs(titleSafe.size.width / actionSafe.size.width - 8 / 9) < 0.025);
+    await timelineCommand('Monitoring', 'Hide safe areas');
+    assert.equal((await client.byLabel('Title safe area', { role: 'Image' })).length, 0);
     assert((await timelineClip('Handwritten cue')).accessibleDescription.includes('start 2 frames; duration 2'));
     const srt = join(output, 'burned-subtitles.srt');
     const imported = 'First SRT cue\n另一个段落';
@@ -4858,17 +5077,66 @@ const cases = [
     assert(!deviceFiles().some(name => name.startsWith('.oq-export-')), 'Cancelled export removed its staged output');
   }],
   ['Dissolve real adjacent media in scrub, playback and independently decoded MP4', async () => {
+    const capture = screenshot;
+    const color = rgb => expectPreviewRgb(0.5, 0.5, rgb, capture);
     const { outgoing, incoming, red } = await openDissolveFixture('authored-dissolve');
-    await changeDissolve(red, 4);
+    await click(`Edit cut after ${red}`);
+    await waitState('playhead 6 frames');
+    await color([0, 0, 255]);
+    await click('Compare sides');
+    await client.waitFor(async () => {
+      const [left, right] = await readPreviewPixels([[0.25, 0.55], [0.75, 0.55]], 320, 180, capture);
+      return matchesRgb(left, [255, 0, 0], 40) && matchesRgb(right, [0, 0, 255], 40);
+    }, { description: 'outgoing and incoming source pictures are visible together' });
+    writeFileSync(join(output, 'cut-comparison.png'), await capture());
+    await click('Close comparison');
+    await click('Loop cut');
+    await control('Stop cut loop');
+    const ticket = async () => Number(/"ticket":(\d+)/.exec(await state())?.[1]);
+    if (platform === 'android') {
+      const first = await ticket();
+      assert(Number.isInteger(first), 'native playback counters are available');
+      await client.waitFor(async () => await ticket() >= first + 2, { description: 'cut playback repeats at least twice' });
+    } else {
+      let previous = -1;
+      let wraps = 0;
+      await client.waitFor(async () => {
+        const frame = Number(/; Frame (\d+) · source PTS /.exec(await state())?.[1]);
+        if (!Number.isInteger(frame)) return false;
+        if (previous >= 8 && frame <= 4) wraps++;
+        previous = frame;
+        return wraps >= 2;
+      }, { intervalMs: 32, description: 'the iOS monitor visibly presents two new loop passes' });
+    }
+    await click('Stop cut loop');
+    await control('Loop cut');
+    await revealProperty('clip_properties', 'Dissolve (frames)');
+    await field('Dissolve (frames)', '4');
+    await revealProperty('clip_properties', 'Preview dissolve', 'Button');
+    await click('Preview dissolve');
+    await waitState('Preview only');
+    await color([188, 0, 188]);
+    assert.equal((await dissolveRows()).length, 0);
+    writeFileSync(join(output, 'dissolve-before-apply.png'), await capture());
+    await revealProperty('clip_properties', 'Show saved cut', 'Button');
+    await click('Show saved cut');
+    await color([0, 0, 255]);
+    await setClipProperty('Dissolve (frames)', 4);
+    await waitState('Dissolve updated');
+    await click('Close inspector');
+    await waitDissolve(4, 7);
+    await click('Undo');
+    await client.waitFor(async () => !(await dissolveRows()).length, { description: 'one undo removes the applied dissolve' });
+    await click('Redo');
     await waitDissolve(4, 7);
     await seek(5);
-    await expectPreviewRgb(0.5, 0.5, [225, 0, 137]);
+    await color([225, 0, 137]);
     await seek(6);
-    await expectPreviewRgb(0.5, 0.5, [188, 0, 188]);
+    await color([188, 0, 188]);
     await seek(0);
     await click('Play');
     await waitState('Frame 11 ');
-    await expectColor('blue');
+    await color([0, 0, 255]);
     const { data } = await saveProject('authored-dissolve');
     assert.deepEqual(data.tracks[0].dissolves, [{ outgoing: outgoing.id, incoming: incoming.id, frames: 4 }]);
     assert.deepEqual(clipsOf(data).map(clip => [clip.timeline_start, clip.duration]), [[0, 6], [6, 6]]);
@@ -4883,7 +5151,7 @@ const cases = [
     await openFlatOverlay('mobile-track-blend');
     await expectPreviewPoint(0.5, 0.5, 'red');
     const blend = async (steps, mode) => {
-      await click('Track Overlay');
+      await client.click(await control('Track Overlay'));
       await chooseCombo(trackBlend, steps, mode);
       await click('Close Video track');
     };
@@ -4900,7 +5168,7 @@ const cases = [
     const { path } = await saveProject('track-blend-screen');
     await launch(path);
     await waitState('clips 3');
-    await click('Track Overlay');
+    await client.click(await control('Track Overlay'));
     assert.equal((await trackBlend()).accessibleValue, 'Screen');
     await click('Lock track');
     assert.equal(Boolean((await trackBlend()).accessibleEnabled), false);
@@ -5337,14 +5605,53 @@ const cases = [
     await click('Export MP4');
     await field('Export start frame', '1');
     await field('Export end frame (exclusive)', '11');
+    assert.equal((await control('Export preset', 'Combobox')).accessibleValue, 'Match sequence');
+    await client.click(await control('Export preset', 'Combobox'));
+    await client.key('\uf701');
+    await client.key('\uf701');
+    await client.key('\n');
+    assert.equal((await control('Export preset', 'Combobox')).accessibleValue, 'High quality 1080p');
+    assert.equal((await control('Export resolution', 'Combobox')).accessibleValue, 'Fit 1080p');
+    assert.equal((await control('Export bitrate', 'Combobox')).accessibleValue, 'High');
+    await client.click(await control('Export preset', 'Combobox'));
+    await client.key('\uf700');
+    await client.key('\n');
+    assert.equal((await control('Export preset', 'Combobox')).accessibleValue, 'Compact share');
+    assert.equal((await control('Export resolution', 'Combobox')).accessibleValue, 'Fit 720p');
+    assert.equal((await control('Export bitrate', 'Combobox')).accessibleValue, 'Compact');
     for (const [label, count, value] of [
-      ['Export resolution', 1, 'Fit 720p'], ['Export frame rate', 1, '24 fps'], ['Export bitrate', 2, 'High'],
+      ['Export frame rate', 1, '24 fps'], ['Export bitrate', 1, 'High'],
     ]) {
       await client.click(await control(label, 'Combobox'));
       for (let i = 0; i < count; i++) await client.key('\uf701');
       await client.key('\n');
       assert.equal((await control(label, 'Combobox')).accessibleValue, value);
     }
+    assert.equal((await control('Export preset', 'Combobox')).accessibleValue, 'Custom');
+    const summary = await control('Export summary', 'Text');
+    assert.match(summary.accessibleDescription, /1280 × 720 · 24\.00 fps · H\.264\s+8 frames · ~0\.31 MB video/);
+    await click('Review export frames');
+    await client.waitFor(async () => {
+      const [panel] = await client.byId('EditorWindow::export_review_panel');
+      if (!panel) return false;
+      const tree = await client.tree({ root: panel.handle });
+      const review = tree.elements.filter(item => /^Export sample [123]$/.test(item.accessibleLabel));
+      if (review.length !== 3) return false;
+      assert.deepEqual(review.map(frame => frame.accessibleDescription),
+        ['Sequence frame 1', 'Sequence frame 6', 'Sequence frame 9']);
+      const display = decodePng(await screenshot());
+      const viewport = await client.properties(client.rootHandle);
+      const samples = review.map(item => {
+        const x = Math.floor((item.absolutePosition.x + item.size.width / 2) * display.width / viewport.size.width);
+        const y = Math.floor((item.absolutePosition.y + item.size.height / 2) * display.height / viewport.size.height);
+        const offset = (y * display.width + x) * display.channels;
+        return display.pixels.subarray(offset, offset + 3);
+      });
+      return samples.slice(0, 2).every(pixel => matchesRgb(pixel, [0, 0, 255], 40))
+        && matchesRgb(samples[2], [0, 0, 0], 15);
+    }, { description: 'export review shows the two blue frames and black gap sampled by the selected cadence' });
+    await click('Close export frame review');
+    assert((await state()).includes('playhead 0 frames'));
     const destination = `${directory}/export-scaled.mp4`;
     await field('File path', destination);
     await click('Export MP4');
@@ -5401,31 +5708,30 @@ const cases = [
     await seedStill('blue');
     await seedStill('red', 2);
     await seek(0);
-    const choose = async (key, count = 1) => {
+    const choose = async name => {
       await timelineCommand('Monitoring', 'Color scopes');
-      await client.click(await control('Color scope', 'Combobox'));
-      for (let i = 0; i < count; i++) await client.key(key);
-      await client.key('\n');
-      await click('Close Monitor');
+      await client.click(await control(name));
+      await client.waitFor(async () => !(await client.byLabel('Close Color scopes', { role: 'Button' })).length,
+        { description: 'choosing a scope returns to the video monitor' });
     };
     const plot = async (pattern, check) => client.waitFor(async () => {
       const result = pattern.exec((await control('Color scope plot', 'Image')).accessibleDescription);
       return result && check(result.slice(1).map(Number));
     }, { description: String(pattern) });
     const peaks = /RGB peak levels · R (\d+) · G (\d+) · B (\d+)/;
-    await choose('\uf701');
+    await choose('RGB histogram');
     await plot(peaks, ([r, g, b]) => b > 220 && r < 25 && g < 25);
     await seek(90);
     await plot(peaks, ([r, g, b]) => r > 220 && g < 25 && b < 25);
-    await choose('\uf701');
+    await choose('Luma waveform');
     await plot(/Luma levels · (\d+)–(\d+)/, ([low, high]) => low >= 45 && high <= 65);
-    await choose('\uf701');
+    await choose('RGB parade');
     await plot(/RGB parade levels · R (\d+)–(\d+) · G (\d+)–(\d+) · B (\d+)–(\d+)/,
       ([, r, , g, , b]) => r > 220 && g < 25 && b < 25);
-    await choose('\uf701');
+    await choose('Vectorscope');
     await plot(/Vectorscope · Cb (-?\d+)–(-?\d+) · Cr (-?\d+)–(-?\d+)/,
       ([cb, , , cr]) => cb < -20 && cr > 100);
-    await choose('\uf700', 4);
+    await choose('Scopes off');
     assert.equal((await client.byLabel('Color scope plot', { role: 'Image' })).length, 0);
   }],
   ['Create, rename, duplicate and reopen independent sequences sharing one media library', async () => {
@@ -5481,10 +5787,28 @@ const cases = [
     await waitState('clips 1');
     await click('Nodes');
     await click('Add node');
-    await field('Search nodes', 'invert');
-    await client.click(await control('Add Invert node'));
+    await click('Try effects on clip');
+    const audition = async (effect, color) => {
+      await field('Search nodes', effect);
+      await client.click(await control(`Preview ${effect} node`));
+      await control(`Previewing ${effect}`, 'Text');
+      await expectPreviewRgb(0.5, 0.5, color, screenshot);
+    };
+    await audition('Grayscale', [76, 76, 76]);
+    await audition('Threshold', [255, 255, 255]);
+    await audition('Invert', [0, 255, 255]);
     await click('Close node catalog');
+    const draftGraph = clipsOf((await saveProject('invert-audition')).data)[0].pipeline.graph;
+    assert.deepEqual(draftGraph.nodes.map(node => node.id).sort(), ['output', 'video']);
+    await click('Cancel effect preview');
+    await expectColor('red');
+    await click('Add node');
+    await audition('Invert', [0, 255, 255]);
+    await click('Close node catalog');
+    await click('Apply previewed effect');
     await expectColor('cyan');
+    await click('Undo'); await expectColor('red');
+    await click('Redo'); await expectColor('cyan');
     assert.equal((await client.byLabel('Shader source', { role: 'TextInput', visible: false })).length, 0);
     assert.equal((await client.byLabel('Apply shader', { role: 'Button', visible: false })).length, 0);
     const graph = clipsOf((await saveProject('invert-hardware')).data)[0].pipeline.graph;
@@ -5530,8 +5854,8 @@ const cases = [
     const downstream = await addInvert();
     const magenta = () => expectPreviewRgb(0.5, 0.5, [255, 0, 255]);
     await magenta();
-    await client.activate(await portForNode(custom, 'Output', 'fragColor'));
-    await client.activate(await portForNode('output', 'Input', 'image'));
+    await activate(() => portForNode(custom, 'Output', 'fragColor'));
+    await activate(() => portForNode('output', 'Input', 'image'));
     await greenPreview();
     const graph = (await saveProject('mobile-shader-reconnected')).data;
     assert(clipForMedia(graph, name).pipeline.graph.edges.some(edge => edge.source === custom && edge.target === 'output'));
@@ -5898,6 +6222,9 @@ const cases = [
   }],
   ['Shape master and per-channel curves from the native grade inspector', async () => {
     const name = 'curves-neutral.mp4';
+    // The simulator's display screenshot applies its managed SDR display
+    // conversion to the identity grey. The authored curve values stay exact.
+    const identityGrey = simulator ? [123, 140] : [123, 132];
     await launch();
     await importVideo(name, '0x808080');
     await click('Add selected media');
@@ -5907,7 +6234,7 @@ const cases = [
     await selectGraphNode('video');
     const corrector = await addGraphNode('Color Corrector');
     await selectGraphNode(corrector);
-    await expectNeutral(123, 132);
+    await expectNeutral(...identityGrey);
     await click('Parameters');
     await client.activate(await nodeProperty('Corrector palette Curves'));
     await editNodeProperty('Corrector Mid grey (+0 EV)', -2);
@@ -5927,13 +6254,13 @@ const cases = [
       await click('Close inspector');
     };
     await clickCurveToggle();
-    await expectNeutral(123, 132);
+    await expectNeutral(...identityGrey);
     await clickCurveToggle();
     await expectNeutral(59, 77);
     await click('Parameters');
     await client.activate(await nodeProperty('Reset Curves'));
     await click('Close inspector');
-    await expectNeutral(123, 132);
+    await expectNeutral(...identityGrey);
     await click('Undo');
     await expectNeutral(59, 77);
     await launch(path);
@@ -5956,8 +6283,7 @@ const cases = [
       await client.setValue(input, value);
       await client.waitFor(async () => Number((await nodeProperty(label, 'TextInput')).accessibleValue) === value,
         { description: `${label} shows the requested value` });
-      await activate(() => nodeProperty('Apply Color Corrector'));
-      await waitForPipeline();
+      await applyCorrectorDraft();
     };
     await setField('Corrector Hue half-width', 36);
     await click('Close inspector');
@@ -6591,8 +6917,16 @@ try {
   }
   if (target === 'ios-device') {
     iosDevice = openIosDevice(device, resolve(artifact));
-  } else if (platform === 'ios') installIos();
-  else installAndroid();
+  } else if (platform === 'ios') {
+    const socket = createServer();
+    await new Promise((ready, fail) => {
+      socket.once('error', fail);
+      socket.listen(0, '127.0.0.1', ready);
+    });
+    port = socket.address().port;
+    await new Promise(done => socket.close(done));
+    installIos();
+  } else installAndroid();
   writeReport();
   for (const [index, [title, run]] of cases.entries()) {
     if (selectedCases.size && !selectedCases.has(title)) continue;
@@ -6612,7 +6946,7 @@ try {
           Object.assign(result, { status: 'requires-device', reason: outcome.requiresDevice, verified: outcome.verified });
         } else {
           result.status = 'passed';
-          try { await client.screenshot(join(output, `passed-${index + 1}.png`)); } catch {}
+          try { await screenshot(join(output, `passed-${index + 1}.png`)); } catch {}
         }
         break;
       } catch (error) {
@@ -6636,7 +6970,7 @@ try {
         }
         Object.assign(result, { status: 'failed', ...diagnostic });
         if (reachable) {
-          try { await client.screenshot(join(output, `failure-${index + 1}.png`)); } catch {}
+          try { await screenshot(join(output, `failure-${index + 1}.png`)); } catch {}
           try { await client.tree({ path: join(output, `failure-${index + 1}.json`) }); } catch {}
         } else {
           report.runError = 'Android transport stopped responding';

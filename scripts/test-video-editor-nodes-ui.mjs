@@ -224,17 +224,18 @@ async function scrollInspector(deltaY) {
   });
 }
 async function revealInspector(label, role = 'TextInput') {
+  const viewport = await client.find({id:'Inspector::properties-scroll'});
   await scrollInspector(10000);
   for(let attempt=0;attempt<12;attempt++){
     let inputs=[];
-    try{inputs=await client.byLabel(label,{role,visible:false});}catch(error){if(!/destroyed|stale/i.test(error.message))throw error;}
+    try{inputs=await client.byLabel(label,{root:viewport.handle,role,visible:false});}catch(error){if(!/destroyed|stale/i.test(error.message))throw error;}
     if(inputs.length===1){
-      const input=inputs[0],viewport=await client.find({id:'Inspector::properties-scroll'});
+      const input=inputs[0];
       const center=input.absolutePosition.y+input.size.height/2;
       if(input.size.height>0&&center>viewport.absolutePosition.y+4&&center<viewport.absolutePosition.y+viewport.size.height-4)return input;
       const delta=viewport.absolutePosition.y+viewport.size.height/2-center;
       await scrollInspector(Math.abs(delta)<10?-100:delta);
-    }else{await scrollInspector(-600);}
+    }else{await scrollInspector(-Math.floor(viewport.size.height * 0.6));}
   }
   throw Error(`Inspector did not reveal ${label} after real scrolling`);
 }
@@ -281,6 +282,7 @@ async function previewMatches(png, color) {
       : color === 'masked-cyan' ? r < 20 && g >= 75 && g < 165 && b >= 75 && b < 165
       : color === 'middle-gray' ? r >= 123 && r <= 132 && Math.abs(r-g) < 4 && Math.abs(r-b) < 4
       : color === 'dark-gray' ? r >= 59 && r <= 73 && Math.abs(r-g) < 4 && Math.abs(r-b) < 4
+      : color === 'grayscale-red' ? r >= 65 && r <= 90 && Math.abs(r-g) < 4 && Math.abs(r-b) < 4
       : color === 'dim-cyan' ? r < 25 && g >= 50 && g <= 160 && b >= 50 && b <= 160
       : color === 'white' ? r > 242 && g > 242 && b > 242
       : color === 'black' ? r < 12 && g < 12 && b < 12
@@ -427,7 +429,31 @@ async function runVideoCases() {
 
   await step('The real catalog Invert transforms red GPU video to cyan', async () => {
     await selectNode('video');
-    const invert = await addEffect('Invert'); invertId = invert.id;
+    const before = new Set((await headers()).map(element => nodeState(element).id));
+    const search = (await client.byLabel('Search nodes', { role: 'TextInput' }))[0];
+    const audition = async (name, color) => {
+      await client.setValue(search, name);
+      const tile = await client.waitFor(async () => (await client.byLabel(`Preview ${name} node`, { role: 'Button' }))[0],
+        { description: `catalog exposes a preview tile for ${name}` });
+      await client.click(tile);
+      await waitColor(color);
+      await waitNodeCount(2);
+    };
+    await click('Try effects on clip');
+    await audition('Grayscale', 'grayscale-red');
+    await audition('Threshold', 'white');
+    await audition('Invert', 'cyan');
+    assert.deepEqual(graphFor(await save(), 'red.mp4'), graphFor(originalData, 'red.mp4'));
+    await click('Cancel effect preview');
+    await waitColor('red');
+    await audition('Invert', 'cyan');
+    await click('Apply previewed effect');
+    const invert = await oneNewNode(before);
+    invertId = invert.id;
+    await click('UNDO'); await waitNodeCount(2); await waitColor('red');
+    await click('REDO'); await waitNodeCount(3); await waitColor('cyan');
+    await click('Add effects directly');
+    await client.setValue(search, '');
     await waitNodeCount(3); await snapshot('03-invert-red-to-cyan', 'cyan');
     await selectNode(invertId);
     assert.equal((await client.byLabel('Shader source', { role: 'TextInput', visible: false })).length, 0);
@@ -585,8 +611,13 @@ async function runVideoCases() {
     await click('UNDO'); await correctorValue(-2); await waitColor('dim-green');
     const beforeCancel = await save();
     const input = await revealInspector(CORRECTOR_EXPOSURE);
-    await client.click(input); await client.setValue(input, '-1');
-    await client.activate(await revealInspector('Cancel Corrector gesture', 'Button'));
+    await client.click(input);
+    await primaryKey('a');
+    await client.key('-');
+    await client.key('1');
+    await client.waitFor(async () => (await client.byLabel('Discard changes', { role: 'Button', visible: false })).length,
+      { description: 'typed exposure creates a pending gesture' });
+    await client.click(await revealInspector('Cancel Corrector gesture', 'Button'));
     await correctorValue(-2); await waitColor('dim-green');
     assert.deepEqual(await save(), beforeCancel, 'Cancelled native edit must not create document state');
     const switching = await revealInspector(CORRECTOR_EXPOSURE);

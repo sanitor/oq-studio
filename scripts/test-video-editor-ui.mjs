@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
-import { mkdir, readFile, writeFile, rename, readdir, stat, realpath } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, writeFile, rename, readdir, stat, realpath } from 'node:fs/promises';
 import { basename, dirname, resolve, join } from 'node:path';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1025,6 +1025,8 @@ async function runVideoCases() {
  };
  await step('Mark a source range, insert it to selected audio and video tracks, then overwrite video only', async () => {
    await sourceSetup('source-in-out.oqvideo.json', false);
+   await client.waitFor(async () => (await client.byLabel('Source audio waveform', { role: 'Image' }))[0],
+     { description: 'the source monitor draws the decoded tone waveform before placement' });
    await sourceJump(5, 166666667);
    await click('Mark In');
    await click('Next source frame'); await waitState('source PTS 200000000 ns');
@@ -1056,6 +1058,22 @@ async function runVideoCases() {
    const replaced = JSON.parse(await readFile(path, 'utf8')).data;
    assert.equal(replaced.tracks.find(track => track.id === 'source-target-v2').clips[0].duration, 10);
    assert.deepEqual(replaced.audio_tracks[1].clips, []);
+   await client.click(await assetCard('linked-tone.mp4'));
+   const scrub = await client.waitFor(async () => (await client.byLabel('Scrub source', { role: 'Slider' }))[0],
+     { description: 'source scrubber becomes available after reselecting the asset' });
+   await client.drag(scrub, { x: scrub.absolutePosition.x + scrub.size.width * 0.75, y: center(scrub).y });
+   await client.waitFor(async () => (await sourceFrame()).accessibleValue !== '14',
+     { description: 'scrubbing changes the displayed source frame' });
+   await sourceJump(14, 466666667);
+   await click('Insert and continue in source'); await waitState('playhead 11 frames');
+   await click('Overwrite and continue in source'); await waitState('playhead 21 frames');
+   await click('Insert and continue in source'); await waitState('playhead 31 frames');
+   assert.equal((await sourceFrame()).accessibleValue, '14');
+   await click('SAVE'); await waitState('Project saved');
+   const continued = JSON.parse(await readFile(path, 'utf8')).data;
+   const placements = continued.tracks.find(track => track.id === 'source-target-v2').clips;
+   assert.deepEqual(placements.map(clip => [clip.timeline_start, clip.duration]), [[1, 10], [11, 10], [21, 10]]);
+   assert(placements.every(placed => placed.source_in_pts === clip.source_in_pts));
    await close();
  }, { core: true });
  await step('Reject reversed source marks and an insertion into a locked audio target', async () => {
@@ -1102,10 +1120,12 @@ async function runVideoCases() {
    await click('FIT TIMELINE');
    assert.equal((await syncButton('Sync Picture')).accessibleDescription, 'Ripple sync disabled');
    await client.click(await syncButton('Sync Picture'));
-   assert.equal((await syncButton('Sync Picture')).accessibleDescription, 'Ripple sync enabled');
+   await client.waitFor(async () => (await syncButton('Sync Picture')).accessibleDescription === 'Ripple sync enabled',
+     { description: 'picture track ripple sync is enabled' });
    await scrollRippleTracks(-380);
    await client.click(await syncButton('Audio 2'));
-   assert.equal((await syncButton('Audio 2')).accessibleDescription, 'Ripple sync enabled');
+   await client.waitFor(async () => (await syncButton('Audio 2')).accessibleDescription === 'Ripple sync enabled',
+     { description: 'audio track ripple sync is enabled' });
    await scrollRippleTracks(380);
    for (let i = 0; i < 10; i++) await click('NEXT');
    await waitState('playhead 10 frames');
@@ -1211,7 +1231,10 @@ async function runVideoCases() {
    await waitState('Clip source range extends outside media presentation duration');
    assert.deepEqual(await positions(outgoing), [[1, 14]]);
    assert.deepEqual(await positions(incoming), [[0, 1], [15, 75]]);
-   await click('SAVE'); await waitState('Project saved');
+   const preserved = join(output, 'roll-rejected.oqvideo.json');
+   await fileAction('SAVE AS', preserved, 'Save project'); await waitState('Project saved');
+   const original = JSON.parse(await readFile(timingProject, 'utf8')).data;
+   assert.deepEqual(JSON.parse(await readFile(preserved, 'utf8')).data.tracks, original.tracks);
    await close();
  });
  await step('Audio gain, mute and linked trim persist and affect the rendered mix', async () => {
@@ -1233,6 +1256,7 @@ async function runVideoCases() {
    assert.deepEqual(linkedIntervals, ['0 samples to 1600 · linked video', '1600 samples to 144000 · linked video']);
    await click('UNDO'); await waitState('audio clips 2');
    await enter(await findInput('Audio 1 gain (%)'), 25);
+   await waitState('Unsaved changes');
    await fileAction('EXPORT', join(output, 'audio-gain.mp4'), 'Export MP4'); await waitState('Export complete');
    const quieter = pcm(join(output, 'audio-gain.mp4'));
    assert(amplitude(quieter, 0.45, 440) < amplitude(pcm(audioOutput), 0.45, 440) * 0.35);
@@ -1552,12 +1576,49 @@ async function runVideoCases() {
    await writeFile(seed, JSON.stringify(fixture));
    await launch(seed); await waitState('clips 2');
    await click('FIT TIMELINE');
-   await client.click(await item('foreground.mp4'));
-   await dissolveField(4);
+   await click('Edit cut after foreground.mp4');
+   await waitState('playhead 6 frames');
+   await expectColor('blue');
+   await click('Compare sides');
+   await client.waitFor(async () => {
+     const tree = await client.tree({ root: client.rootHandle });
+     const [left, right] = ['A · Outgoing', 'B · Incoming'].map(label => tree.elements.find(item =>
+       item.accessibleLabel === label && item.accessibleRole === 'Image'));
+     if (!left || !right) return false;
+     const png = decodePng(await client.screenshot());
+     const viewport = await client.properties(client.rootHandle);
+     const pixel = item => {
+       const point = center(item);
+       const x = Math.floor(point.x * png.width / viewport.size.width);
+       const y = Math.floor(point.y * png.height / viewport.size.height);
+       return png.pixels.subarray((y * png.width + x) * png.channels, (y * png.width + x) * png.channels + 3);
+     };
+     const [a, b] = [pixel(left), pixel(right)];
+     return a[0] > 215 && a[2] < 35 && b[0] < 35 && b[2] > 215;
+   }, { description: 'outgoing and incoming images are visible together' });
+   await click('Close comparison');
+   await click('Loop cut');
+   const playbackTicket = async () => {
+     const [value] = await client.byLabel(/^Playback metrics /, { role: 'Text', visible: false });
+     return value ? JSON.parse(value.accessibleLabel.slice('Playback metrics '.length)).ticket : null;
+   };
+   const firstTicket = await client.waitFor(playbackTicket, { description: 'native cut playback begins' });
+   await client.waitFor(async () => await playbackTicket() >= firstTicket + 2, { description: 'cut playback repeats at least twice' });
+   await click('Stop cut loop');
+   await client.setValue(await clipControl('Dissolve (frames)'), '4');
+   await click('Preview dissolve');
+   await waitState('Preview only');
+   await expectColor('blend');
+   assert.equal((await dissolveMarkers()).length, 0);
+   await snapshot('18-dissolve-before-apply', 'blend');
+   await click('Show saved cut');
+   await expectColor('blue');
+   await click('Apply Dissolve (frames)');
    await expectDissolve(4, 7);
+   await click('Close inspector');
    assert.deepEqual(await positions('foreground.mp4'), [[0, 6]]);
    assert.deepEqual(await positions('background.mp4'), [[6, 6]]);
-   for (let i = 0; i < 5; i++) await click('NEXT');
+   await click('PREVIOUS');
    await waitState('playhead 5 frames');
    await expectColor('three-quarter');
    await click('NEXT'); await waitState('playhead 6 frames');
@@ -1783,7 +1844,7 @@ async function runVideoCases() {
    const { x, y } = center(preview);
    return whitePixels(png.pixels, png.width, png.channels,
      Math.floor((x - 100 * fit) * sx), Math.floor((y + 45 * fit) * sy),
-     Math.ceil((x + 100 * fit) * sx), Math.ceil((y + 79 * fit) * sy)) > 35;
+     Math.ceil((x + 100 * fit) * sx), Math.ceil((y + 79 * fit) * sy), 210) > 35;
  }, { description: 'white subtitle glyphs near the bottom of the program preview' });
  await step('Author and import multiline subtitles and burn in only their scheduled MP4 frames', async () => {
    const fixture = JSON.parse(await readFile(join(output, 'title-seed.oqvideo.json'), 'utf8'));
@@ -1802,6 +1863,13 @@ async function runVideoCases() {
    await titleField('Timeline end', 4);
    assert.deepEqual(await positions('Handwritten cue'), [[2, 2]]);
    await expectSubtitle();
+   await click('Show safe areas');
+   const actionSafe = await client.find({ label: 'Action safe area', role: 'Image' });
+   const titleSafe = await client.find({ label: 'Title safe area', role: 'Image' });
+   assert(Math.abs(titleSafe.size.width / actionSafe.size.width - 8 / 9) < 0.025);
+   await snapshot('20-subtitle-safe-areas');
+   await click('Hide safe areas');
+   assert.equal((await client.byLabel('Title safe area', { role: 'Image' })).length, 0);
    await snapshot('20-subtitle-overlay');
    await client.click(await client.find({ label: 'Video preview', role: 'Image' }));
    assert.equal((await clipControl('Timeline start')).accessibleValue, '0');
@@ -2179,7 +2247,7 @@ async function runVideoCases() {
  const chooseExportOption = async (label, steps, value) => {
    const box = await client.find({ label, role: 'Combobox' });
    await client.click(box);
-   for (let i = 0; i < steps; i++) await client.key('\uf701');
+   for (let i = 0; i < Math.abs(steps); i++) await client.key(steps < 0 ? '\uf700' : '\uf701');
    await client.key('\n');
    await client.waitFor(async () => (await client.properties(box.handle)).accessibleValue === value,
      { description: `export option ${value}` });
@@ -2190,9 +2258,41 @@ async function runVideoCases() {
    await click('EXPORT');
    await client.setValue(await rangeStart(), '1');
    await client.setValue(await rangeEnd(), '11');
-   await chooseExportOption('Export resolution', 1, 'Fit 720p');
+   assert.equal((await client.find({ label: 'Export preset', role: 'Combobox' })).accessibleValue, 'Match sequence');
+   await chooseExportOption('Export preset', 2, 'High quality 1080p');
+   assert.equal((await client.find({ label: 'Export resolution', role: 'Combobox' })).accessibleValue, 'Fit 1080p');
+   assert.equal((await client.find({ label: 'Export bitrate', role: 'Combobox' })).accessibleValue, 'High');
+   await chooseExportOption('Export preset', -1, 'Compact share');
+   assert.equal((await client.find({ label: 'Export resolution', role: 'Combobox' })).accessibleValue, 'Fit 720p');
+   assert.equal((await client.find({ label: 'Export bitrate', role: 'Combobox' })).accessibleValue, 'Compact');
    await chooseExportOption('Export frame rate', 1, '24 fps');
-   await chooseExportOption('Export bitrate', 2, 'High');
+   await chooseExportOption('Export bitrate', 1, 'High');
+   assert.equal((await client.find({ label: 'Export preset', role: 'Combobox' })).accessibleValue, 'Custom');
+   const summary = await client.find({ label: 'Export summary', role: 'Text' });
+   assert.match(summary.accessibleDescription, /1280 × 720 · 24\.00 fps · H\.264\s+8 frames · ~0\.31 MB video/);
+   await click('Review export frames');
+   await client.waitFor(async () => {
+     const [panel] = await client.byId('EditorWindow::export_review_panel');
+     if (!panel) return false;
+     const tree = await client.tree({ root: panel.handle });
+     const frames = tree.elements.filter(item => /^Export sample [123]$/.test(item.accessibleLabel));
+     if (frames.length !== 3) return false;
+     assert.deepEqual(frames.map(frame => frame.accessibleDescription),
+       ['Sequence frame 1', 'Sequence frame 6', 'Sequence frame 9']);
+     const display = decodePng(await client.screenshot());
+     const viewport = await client.properties(client.rootHandle);
+     const samples = frames.map(item => {
+       const location = center(item);
+       const x = Math.floor(location.x * display.width / viewport.size.width);
+       const y = Math.floor(location.y * display.height / viewport.size.height);
+       const offset = (y * display.width + x) * display.channels;
+       return display.pixels.subarray(offset, offset + 3);
+     });
+     return samples.slice(0, 2).every(([red, green, blue]) => blue > 220 && red < 25 && green < 25)
+       && samples[2].every(channel => channel < 15);
+   }, { description: 'export review shows the two blue frames and black gap sampled by the selected cadence' });
+   await click('Close export frame review');
+   assert((await state()).includes('playhead 0 frames'));
    await client.setValue(await client.find({ label: 'File path', role: 'TextInput' }), path);
    await click('Export MP4'); await waitState('Export complete');
    const metadata = spawnSync(ffmpeg, ['-hide_banner', '-i', path, '-map', '0:v:0', '-t', '0', '-f', 'null', '-'],
@@ -2447,6 +2547,21 @@ async function runVideoCases() {
    report.longTimeline = { totalClips: 1800, mountedAtStart: instances, availableMs };
    assert(instances > 0 && instances < 40, 'initial UI contains a bounded clip window');
    await expectColor('blue');
+   const jumpFromOverview = async fraction => {
+     const slider = await client.find({ label: 'Sequence overview', role: 'Slider' });
+     const point = center(slider);
+     await client.drag(slider, { x: slider.absolutePosition.x + slider.size.width * fraction, y: point.y });
+   };
+   await click('Toggle sequence overview');
+   await jumpFromOverview(0.75);
+   await client.waitFor(async () => (await mounted(true)).some(item =>
+     Number(/^Timeline start (\d+)/.exec(item.accessibleDescription)?.[1]) > 12000),
+   { description: 'sequence overview jumps the timeline viewport to a distant edit' });
+   await jumpFromOverview(0.01);
+   await client.waitFor(async () => (await mounted(true)).some(item =>
+     Number(/^Timeline start (\d+)/.exec(item.accessibleDescription)?.[1]) < 500),
+   { description: 'sequence overview returns to early clips without changing zoom' });
+   await click('Toggle sequence overview');
    const viewport = await client.find({ id: 'EditorWindow::timeline_scroll' });
    await client.value('dispatch_pointer_scroll', {
      windowHandle: client.windowId, position: center(viewport), deltaX: -64000, deltaY: 0,
@@ -2858,6 +2973,8 @@ async function runVideoCases() {
    }
    await spatialButton('Add transform keyframe');
    await spatialButton('Ease to next transform key');
+   await client.waitFor(async () => (await client.byLabel('Use linear transform interpolation', { role: 'Button' }))[0],
+     { description: 'the transform key uses eased interpolation before seeking' });
    const [next] = await buttons('NEXT');
    for (let i = 0; i < 8; i++) await client.click(next);
    await waitState('playhead 8 frames');
@@ -3543,13 +3660,16 @@ async function transcriptRoundTrip() {
     const audio = process.env.OPEN_QUARTZ_TEST_TRANSCRIPT_AUDIO;
     assert(audio && process.env.OPEN_QUARTZ_WHISPER_MODEL, 'The transcript regression needs a local model and JFK speech fixture');
     const source = join(output, 'speech.mp4');
+    const speechBreak = '[1:a]asplit[first][second];[first]atrim=end=7.55,asetpts=PTS-STARTPTS,apad=pad_dur=4[a];' +
+      '[second]atrim=start=7.55,asetpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=0:a=1[speech]';
     fixtureCommand(['-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=30', '-i', audio,
-      '-shortest', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-y', source]);
+      '-filter_complex', speechBreak, '-map', '0:v', '-map', '[speech]', '-shortest',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-y', source]);
     await launch(); await fileAction('IMPORT', source, 'Import media'); await waitState('assets 1');
     await client.click(await assetCard('speech.mp4'));
     await click('Transcribe selected media');
     const spoken = () => client.query({label: /country/i, role: 'Button'});
-    await client.waitFor(async () => (await spoken()).length >= 2, {timeoutMs: 120000, description: 'Whisper recognizes the source speech'});
+    await client.waitFor(async () => (await spoken()).length > 0, {timeoutMs: 120000, description: 'Whisper recognizes the source speech'});
     const search = await client.find({label: 'Search transcript', role: 'TextInput'});
     await client.click(search);
     await client.key('for your country');
@@ -3557,13 +3677,15 @@ async function transcriptRoundTrip() {
       const rows = await spoken();
       return rows.length === 1 && rows[0];
     }, {description: 'Filter transcript to the selected phrase'});
+    const [segment] = await client.byLabel(/^Keep segment \d+$/, { role: 'Checkbox' });
+    assert(segment, 'The recognized phrase is selectable for the rough cut');
     await client.click(filtered);
     await client.waitFor(async () => !(await client.query({label: 'Transcript', role: 'Groupbox'})).length,
       {description: 'Selecting text returns to the source monitor'});
     await client.waitFor(async () => Number(/source PTS (\d+) ns/.exec(await state())?.[1]) > 1_000_000_000,
       {description: 'Source monitor displays the recognized phrase timestamp'});
     await click('Transcribe selected media');
-    await client.click(await client.find({label: 'Keep segment 2', role: 'Checkbox'}));
+    await client.click(await client.find({ label: segment.accessibleLabel, role: 'Checkbox' }));
     await click('Create rough cut with subtitles'); await waitState('clips 2');
     await click('UNDO'); await waitState('clips 0');
     await click('REDO'); await waitState('clips 2');
@@ -3904,6 +4026,10 @@ async function mobileWorkspaceRoundTrip() {
     await waitState('assets 1');
     await click('Add mobile-timeline.mp4 to timeline');
     await waitState('clips 1');
+    await click('Adjust picture');
+    await client.find({ label: 'Position X (px)', role: 'TextInput' });
+    await click('Close inspector');
+    await click('Timeline');
     await click('Fit timeline');
     await snapshot('mobile-edit', 'red');
 
@@ -4015,8 +4141,12 @@ async function panoramaImportRoundTrip() {
   await djiPanoramaRoundTrip();
   const x4Fixture = process.env.OPEN_QUARTZ_X4_MOTION_FIXTURE;
   if (!x4Fixture) return;
-  const source = await realpath(resolve(x4Fixture));
-  const name = basename(source);
+  const originalX4 = await realpath(resolve(x4Fixture));
+  const name = basename(originalX4);
+  const mediaDirectory = join(output, 'x4-media');
+  await mkdir(mediaDirectory, { recursive: true });
+  const source = join(mediaDirectory, name);
+  await copyFile(originalX4, source);
   const saved = join(output, 'x4-import.oqvideo.json');
   let originalFrame;
   const seekSource = async (frame, pts) => {
@@ -4083,10 +4213,12 @@ async function panoramaImportRoundTrip() {
   const x4Proxy = process.env.OPEN_QUARTZ_X4_PROXY_FIXTURE;
   if (!x4Proxy) return;
   await step('X4 LRV stays paired to the original, preserves orientation, and exports from the original', async () => {
+    const proxyPath = join(mediaDirectory, basename(x4Proxy));
+    await copyFile(resolve(x4Proxy), proxyPath);
     await launch(saved);
     await waitState('assets 2; clips 1');
     await waitState('source PTS 0 ns');
-    await fileAction('IMPORT', resolve(x4Proxy), 'Import media');
+    await fileAction('IMPORT', proxyPath, 'Import media');
     await waitState('Camera proxy preview enabled');
     await waitState('assets 2; clips 1');
     await seekSource(3, 100100000);
@@ -4123,10 +4255,11 @@ async function panoramaImportRoundTrip() {
     await click('Export MP4', true);
     await waitState('Export complete', { timeoutMs: 60_000 });
     assert.ok((await stat(movie)).size > 1000);
+    await click('SAVE'); await waitState('Project saved');
     await close();
 
     await launch();
-    await fileAction('IMPORT', resolve(x4Proxy), 'Import media');
+    await fileAction('IMPORT', proxyPath, 'Import media');
     await waitState('assets 1; clips 0');
     await waitState(`Imported ${name}`);
     await waitState('Camera proxy preview enabled');

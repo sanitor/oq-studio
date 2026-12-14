@@ -403,7 +403,7 @@ mod tests {
         document.add_asset(asset.clone()).unwrap();
         document.add_clip(&id).unwrap();
         bridge.play(PlaybackRequest { ticket: 10, revision: document.revision,
-            start_frame: 0, project: document.data.clone(), scene_linear_monitor: false, audio_clock: None }).unwrap();
+            start_frame: 0, end_frame: None, project: document.data.clone(), scene_linear_monitor: false, audio_clock: None }).unwrap();
         let first = wait(&bridge, 10);
         assert!(first.image.is_ok());
         assert_eq!(first.frame, 0);
@@ -458,9 +458,10 @@ mod tests {
         next.id = "next-clip".into(); next.timeline_start = 4;
         next.transform.exposure = -1.0;
         document.data.tracks[0].clips.push(next);
+        let project_for_loop = document.data.clone();
         let clock = Arc::new(crate::audio_output::AudioClock::default());
         bridge.play(PlaybackRequest { ticket: 1, revision: document.revision,
-            start_frame: 0, project: document.data, scene_linear_monitor: false, audio_clock: Some(clock.clone()) }).unwrap();
+            start_frame: 0, end_frame: None, project: document.data, scene_linear_monitor: false, audio_clock: Some(clock.clone()) }).unwrap();
         let first = wait(&bridge, 1);
         let first_epoch = first.epoch;
         assert!(first.image.is_ok(), "{}", first.image.err().unwrap());
@@ -495,6 +496,18 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert!(saw_gap);
+        bridge.play(PlaybackRequest { ticket: 2, revision: document.revision,
+            start_frame: 1, end_frame: Some(3), project: project_for_loop, scene_linear_monitor: false, audio_clock: None }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let progress = bridge.progress();
+            if progress.ticket == 2 && !progress.playing && !progress.preparing {
+                assert_eq!(progress.frame, 2, "bounded playback stops before the exclusive end");
+                break;
+            }
+            assert!(Instant::now() < deadline, "bounded playback did not complete");
+            thread::sleep(Duration::from_millis(2));
+        }
         bridge.shutdown();
     }
     #[test]
@@ -558,7 +571,7 @@ mod tests {
         assert!((185..=190).contains(&r) && (185..=190).contains(&b) && g == 0 && a == 255, "{r}, {g}, {b}, {a}");
 
         bridge.play(PlaybackRequest { ticket: 2, revision: document.revision,
-            start_frame: 0, project: document.data.clone(), scene_linear_monitor: false, audio_clock: None }).unwrap();
+            start_frame: 0, end_frame: None, project: document.data.clone(), scene_linear_monitor: false, audio_clock: None }).unwrap();
         let played = wait(&bridge, 2);
         assert_eq!(played.frame, 0);
         assert_eq!(read(&played.image.unwrap()), pixels);

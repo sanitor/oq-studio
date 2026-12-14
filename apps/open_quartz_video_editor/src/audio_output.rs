@@ -96,7 +96,7 @@ pub struct AudioPlayback {
 
 #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
 impl AudioPlayback {
-    pub fn start(project: &ProjectData, start_frame: u64) -> Result<Option<Self>, String> {
+    pub fn start(project: &ProjectData, start_frame: u64, end_frame: u64) -> Result<Option<Self>, String> {
         let cancel = Arc::new(AtomicBool::new(false));
         let Some(mix) = AudioMix::preview(project, cancel.clone())? else {
             return Ok(None);
@@ -105,7 +105,7 @@ impl AudioPlayback {
             return Ok(None);
         }
         let start = project.fps.frame_to_sample(start_frame)?;
-        let end = project.fps.frame_to_sample(project.duration_frames())?;
+        let end = project.fps.frame_to_sample(end_frame)?;
         let clock = Arc::new(AudioClock {
             track_peaks: (0..project.audio_tracks.len())
                 .map(|_| AtomicU32::default())

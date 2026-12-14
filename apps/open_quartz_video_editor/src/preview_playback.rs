@@ -153,8 +153,11 @@ impl PlaybackSession {
                 (None, request, end, end, Rational::new(30, 1)?)
             }
             PreviewCommand::Play(play) => {
-                let duration = play.project.duration_frames();
+                let duration = play.end_frame.unwrap_or(u64::MAX).min(play.project.duration_frames());
                 if duration == 0 { return Err("Add media to the timeline first".into()); }
+                if play.end_frame.is_some() && play.start_frame >= duration {
+                    return Err("Playback range is empty".into());
+                }
                 let frame = play.start_frame.min(duration - 1);
                 let (mut request, end) = sequence_region(&play.project, play.ticket, play.revision, frame, duration)?;
                 if play.scene_linear_monitor { request.managed_view = false; }

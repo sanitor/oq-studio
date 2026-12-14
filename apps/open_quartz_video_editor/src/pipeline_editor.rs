@@ -13,7 +13,7 @@ mod pipeline_corrector;
 pub(super) enum PipelineCommand {
     Workspace(bool), Select(String, bool), Move(String, f32, f32),
     Port(String, String, bool), Drop(String, String, bool, f32, f32, f32),
-    Edge(String), Add(i32), Action(String), Label(String), Shader(String),
+    Edge(String), Add(i32, bool), Action(String), Label(String), Shader(String),
     Size(i32, i32, bool), Uniform(String, String), Form(String, String), ApplyForm(String),
     Corrector(String, String, String, String),
     Parameter(String, String, String, String),
@@ -65,6 +65,13 @@ struct CorrectorState {
     draft: CorrectorDraft,
     preview: Option<ClipPipeline>,
 }
+pub(super) struct Audition {
+    clip: String,
+    revision: u64,
+    pipeline: ClipPipeline,
+    node: String,
+    label: &'static str,
+}
 #[derive(Default)]
 pub(super) struct PipelineEditor {
     clip: Option<String>,
@@ -82,6 +89,7 @@ pub(super) struct PipelineEditor {
     revision: Option<u64>,
     corrector: Option<CorrectorState>,
     parameter_preview: Option<(String, String, u64, ClipPipeline)>,
+    pub(super) audition: Option<Audition>,
 }
 impl PipelineEditor {
     pub(super) fn reset(&mut self) {
@@ -134,7 +142,7 @@ impl Controller {
         bind!(on_pipeline_port_selected, |id,port,out| PipelineCommand::Port(id.to_string(),port.to_string(),out));
         bind!(on_pipeline_port_dropped, |id,port,out,x,y,slop| PipelineCommand::Drop(id.to_string(),port.to_string(),out,x,y,slop));
         bind!(on_pipeline_edge_selected, |id| PipelineCommand::Edge(id.to_string()));
-        bind!(on_pipeline_add_effect, |index| PipelineCommand::Add(index));
+        bind!(on_pipeline_add_effect, |index, audition| PipelineCommand::Add(index, audition));
         bind!(on_pipeline_action, |action| PipelineCommand::Action(action.to_string()));
         bind!(on_pipeline_compare_split, |split| PipelineCommand::CompareSplit(split));
         bind!(on_pipeline_label_draft_changed, |value| PipelineCommand::Label(value.to_string()));
@@ -232,7 +240,8 @@ impl Controller {
                 self.discard_pipeline_corrector();
                 let tap = self.pipeline_editor.monitor.take();
                 let comparison = self.pipeline_editor.comparison.take();
-                if tap.is_some() || comparison.is_some() {
+                let audition = self.pipeline_editor.audition.take();
+                if tap.is_some() || comparison.is_some() || audition.is_some() {
                     self.requested = None;
                     self.request_preview();
                 }
@@ -251,9 +260,10 @@ impl Controller {
             self.refresh();return;
         }
         let read_only = match &command {
-            PipelineCommand::Select(..) | PipelineCommand::Edge(..) | PipelineCommand::CompareSplit(..) => true,
+            PipelineCommand::Select(..) | PipelineCommand::Edge(..) | PipelineCommand::CompareSplit(..)
+            | PipelineCommand::Add(_, true) => true,
             PipelineCommand::Action(action) => matches!(action.as_str(),
-                "copy" | "select-all" | "discard-drafts" | "cancel-connection" | "show-selected-node" | "show-program" | "compare-original") || action.starts_with("toggle-preview:"),
+                "copy" | "select-all" | "discard-drafts" | "cancel-connection" | "show-selected-node" | "show-program" | "compare-original" | "cancel-audition") || action.starts_with("toggle-preview:"),
             _ => false,
         };
         if !read_only {
@@ -291,7 +301,7 @@ impl Controller {
                     }else{self.pipeline_editor.port=None;self.publish_pipeline();}
                 }
             }
-            PipelineCommand::Add(index)=>{
+            PipelineCommand::Add(index, audition)=>{
                 let Some(id)=self.pipeline_editor.clip.clone()else{return;};
                 let Some(clip)=self.document.clip(&id)else{return;};
                 let mut pipeline=clip.pipeline.clone();
@@ -308,7 +318,20 @@ impl Controller {
                     pipeline.add_serial(after,code,label)
                 };
                 match result {
-                    Ok(node)=>self.prepare_pipeline(pipeline,BTreeSet::from([node])),Err(e)=>self.pipeline_error(e),
+                    Ok(node) if audition => {
+                        let Some(effect) = self.pipeline_editor.effects.get(index as usize) else { return; };
+                        let label = effect.label;
+                        self.discard_pipeline_corrector();
+                        self.pipeline_editor.monitor = None;
+                        self.pipeline_editor.comparison = None;
+                        self.pipeline_editor.error.clear();
+                        self.pipeline_editor.audition = Some(Audition {
+                            clip: id, revision: self.document.revision, pipeline, node, label,
+                        });
+                        self.refresh_pipeline_monitor();
+                    }
+                    Ok(node) => self.prepare_pipeline(pipeline, BTreeSet::from([node])),
+                    Err(error) => self.pipeline_error(error),
                 }
             }
             PipelineCommand::Action(action)=>self.pipeline_action(&action),
@@ -355,6 +378,24 @@ impl Controller {
         self.publish_pipeline();
     }
     fn pipeline_action(&mut self, action:&str){
+        match action {
+            "cancel-audition" => {
+                self.pipeline_editor.audition = None;
+                self.refresh_pipeline_monitor();
+                return;
+            }
+            "commit-audition" => {
+                if let Some(audition) = self.pipeline_editor.audition.take() {
+                    if self.pipeline_editor.clip.as_ref() == Some(&audition.clip)
+                        && self.document.revision == audition.revision {
+                        self.prepare_pipeline(audition.pipeline, BTreeSet::from([audition.node]));
+                    }
+                    self.refresh_pipeline_monitor();
+                }
+                return;
+            }
+            _ => {}
+        }
         if action == "show-program" {
             self.pipeline_editor.monitor = None;
             self.pipeline_editor.comparison = None;
@@ -597,6 +638,12 @@ impl Controller {
         let Some(window)=self.window.upgrade()else{return;};
         if !window.get_nodes_open(){return;}
         let active=self.selected_clip.clone().filter(|id|self.document.clip(id).is_some_and(|clip|clip.title.is_none()));
+        if self.pipeline_editor.audition.as_ref().is_some_and(|audition|
+            active.as_ref() != Some(&audition.clip) || self.document.revision != audition.revision)
+        {
+            self.pipeline_editor.audition = None;
+        }
+        window.set_pipeline_audition_label(self.pipeline_editor.audition.as_ref().map_or("", |state| state.label).into());
         if active!=self.pipeline_editor.clip{
             self.pipeline_editor.monitor = None;
             self.pipeline_editor.comparison = None;

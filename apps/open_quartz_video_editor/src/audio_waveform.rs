@@ -52,7 +52,7 @@ impl Waveforms {
         self.scan = true;
     }
 
-    pub fn poll(&mut self, project: &ProjectData) -> bool {
+    pub fn poll(&mut self, project: &ProjectData, source: Option<&str>) -> bool {
         let mut changed = false;
         if let Some(job) = &self.pending {
             let peaks = match job.result.try_recv() {
@@ -68,7 +68,12 @@ impl Waveforms {
         if !std::mem::take(&mut self.scan) {
             return changed;
         }
-        let asset = project
+        let source = source.and_then(|id| {
+            project.assets.iter().find(|asset| {
+                asset.id == id && asset.online && asset.audio.is_some() && !self.cache.contains_key(id)
+            })
+        });
+        let asset = source.or_else(|| project
             .audio_tracks
             .iter()
             .flat_map(|track| &track.clips)
@@ -78,7 +83,7 @@ impl Waveforms {
                     .assets
                     .iter()
                     .find(|asset| asset.id == clip.asset_id && asset.online)
-            });
+            }));
         if let Some(asset) = asset {
             let asset = asset.clone();
             let id = asset.id.clone();
@@ -105,6 +110,13 @@ impl Waveforms {
             .get(asset)?
             .as_ref()
             .map(|peaks| peaks.path(interval))
+    }
+
+    pub fn source_path(&self, asset: &MediaAsset, duration: u64, fps: crate::document::Rational) -> Option<String> {
+        let base = RationalTimeBase { numerator: asset.time_base.numerator, denominator: asset.time_base.denominator };
+        let source = audio_sample(asset.start_pts?, base).ok()?;
+        let end = fps.frame_to_sample(duration).ok()?;
+        self.path(&asset.id, AudioInterval { start: 0, end, source, speed_percent: crate::document::normal_speed() })
     }
 }
 

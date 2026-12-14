@@ -64,9 +64,9 @@ pub(crate) fn with_jni<T>(
 }
 
 #[cfg(all(feature = "android-app", feature = "ui-automation"))]
-fn automation_portrait(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> Result<bool> {
+fn automation_flag(env: &mut JNIEnv<'_>, activity: &JObject<'_>, name: &str) -> Result<bool> {
     let intent = env.call_method(activity, "getIntent", "()Landroid/content/Intent;", &[])?.l()?;
-    let extra = env.new_string("studio_test_portrait")?;
+    let extra = env.new_string(name)?;
     env.call_method(intent, "getBooleanExtra", "(Ljava/lang/String;Z)Z",
         &[JValue::Object(extra.as_ref()), JValue::Bool(0)])?.z()
 }
@@ -74,11 +74,16 @@ fn automation_portrait(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> Result<b
 #[cfg(all(feature = "android-app", feature = "ui-automation"))]
 pub(crate) fn apply_android_test_orientation() -> std::result::Result<(), String> {
     with_jni(|env, activity| {
-        if automation_portrait(env, activity)? {
+        if automation_flag(env, activity, "studio_test_portrait")? {
             env.call_method(activity, "setRequestedOrientation", "(I)V", &[JValue::Int(1)])?;
         }
         Ok(())
     })
+}
+
+#[cfg(all(feature = "android-app", feature = "ui-automation"))]
+pub(crate) fn force_test_compact_workspace() -> std::result::Result<bool, String> {
+    with_jni(|env, activity| automation_flag(env, activity, "studio_test_compact_workspace"))
 }
 
 pub(crate) fn review_orientation(
@@ -95,7 +100,7 @@ pub(crate) fn review_orientation(
                 "(Landroid/content/ContentResolver;Ljava/lang/String;I)I",
                 &[JValue::Object(&resolver), JValue::Object(setting.as_ref()), JValue::Int(0)])?.i()? != 0;
             #[cfg(all(feature = "android-app", feature = "ui-automation"))]
-            let auto_rotate = auto_rotate || automation_portrait(env, activity)?;
+            let auto_rotate = auto_rotate || automation_flag(env, activity, "studio_test_portrait")?;
             if auto_rotate {
                 let original = env.call_method(activity, "getRequestedOrientation", "()I", &[])?.i()?;
                 let sensor_orientation = if landscape { 6 } else { 7 };

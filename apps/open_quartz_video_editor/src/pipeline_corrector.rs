@@ -10,6 +10,12 @@ impl Controller {
     }
 
     pub(in crate::controller) fn pipeline_preview_for(&self, clip_id: &str) -> Option<ClipPipeline> {
+        if let Some(audition) = &self.pipeline_editor.audition {
+            if audition.clip == clip_id && audition.revision == self.document.revision
+                && self.selected_clip.as_deref() == Some(clip_id) && !self.playing {
+                return Some(audition.pipeline.clone());
+            }
+        }
         let draft = self.pipeline_editor.corrector.as_ref().and_then(|state| {
             (state.clip == clip_id && state.revision == self.document.revision
                 && self.selected_clip.as_deref() == Some(clip_id)

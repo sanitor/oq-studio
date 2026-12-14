@@ -42,7 +42,7 @@ pub(crate) use platform::simulator_video_decode_enabled;
 #[cfg(target_os = "android")]
 pub(crate) use platform::{load_class, review_orientation, supports_x4_native_decode, with_jni};
 #[cfg(all(target_os = "android", feature = "android-app", feature = "ui-automation"))]
-pub(crate) use platform::apply_android_test_orientation;
+pub(crate) use platform::{apply_android_test_orientation, force_test_compact_workspace};
 
 pub(crate) fn probe(path: &Path) -> Result<VideoInfo, String> {
     let mut session = platform::Decoder::open(path)?;

@@ -126,7 +126,7 @@ fn transcribe(asset: &MediaAsset, cancel: &Arc<AtomicBool>) -> Result<Vec<Segmen
         .arg(model)
         .arg("-f")
         .arg(audio)
-        .args(["-l", &language, "-oj", "-np", "-of"])
+        .args(["-l", &language, "-ml", "58", "-sow", "-oj", "-np", "-of"])
         .arg(&output);
     run(recognizer, &log, cancel)?;
     let bytes = std::fs::read(output.with_extension("json"))
