@@ -71,7 +71,9 @@ jobs:
           xcrun simctl boot "$device"
           xcrun simctl bootstatus "$device" -b
       - name: Run native Rust tests
-        run: node scripts/test-video-editor-mobile-unit.mjs ios "$SIMULATOR" -- --test-threads=1
+        run: |
+          node scripts/test-video-editor-mobile-unit.mjs ios "$SIMULATOR" -- --test-threads=1
+          rg '^test result: ok\. [1-9][0-9]* passed; 0 failed;' test-results/mobile-unit/ios/unit.log
         env:
           SIMULATOR: ${{ steps.simulator.outputs.device }}
       - name: Build the iOS simulator app
@@ -134,6 +136,7 @@ jobs:
           test "$("$adb" -s "$device" shell getprop sys.boot_completed)" = 1
           "$adb" -s "$device" shell input keyevent 82
           node scripts/test-video-editor-mobile-unit.mjs android "$device" -- --test-threads=1
+          rg '^test result: ok\. [1-9][0-9]* passed; 0 failed;' test-results/mobile-unit/android/unit.log
           node scripts/test-video-editor-mobile-ci.mjs android "$device" "$RUNNER_TEMP/studio-emulator.apk"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -146,7 +149,7 @@ jobs:
           retention-days: 7
 
   hardware:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.hardware
+    if: github.workflow == 'Studio CI' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.hardware
     strategy:
       fail-fast: false
       matrix:

@@ -694,19 +694,21 @@ mod tests {
         asset.height = 3840;
         let fps = Rational::new(30, 1).unwrap();
         let request = asset_request(asset.clone(), 1, 1, 0, 1920, 1080);
-        let PlaybackLimits { window, stable, adaptive } = request_limits(&request, fps).unwrap();
+        let limits = request_limits(&request, fps).unwrap();
+        let PlaybackLimits { window, stable, adaptive, startup_frames: _ } = limits;
         assert!(adaptive);
         assert_eq!((window.low_water, window.high_water, window.prefill), (4, 6, 4));
         assert_eq!((stable.max_frames, stable.max_bytes), (8, 1920 * 1080 * 4 * 8));
         let mut playback = session();
-        playback.limits = PlaybackLimits { window, stable, adaptive };
+        playback.limits = limits;
         playback.adaptive = Some(AdaptivePrefetch::new(window.high_water));
         assert_eq!(playback.prefill_required(), 2);
         assert_eq!(playback.prefetch_target(), 4);
 
         let full = asset_request(asset, 1, 1, 0, 7680, 3840);
-        let PlaybackLimits { window, stable, adaptive } = request_limits(&full, fps).unwrap();
+        let PlaybackLimits { window, stable, adaptive, startup_frames } = request_limits(&full, fps).unwrap();
         assert!(!adaptive);
+        assert_eq!(startup_frames, window.prefill);
         assert_eq!(window.high_water, 2);
         assert_eq!(stable.max_bytes, 7680 * 3840 * 4 * 4);
     }
