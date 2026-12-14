@@ -54,6 +54,8 @@ jobs:
           name: studio-${{ matrix.os }}
           path: dist-desktop/*.zip
           if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
   android:
     needs: version
@@ -90,6 +92,8 @@ jobs:
           name: studio-android-arm64
           path: dist-desktop/*.apk
           if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
   ios:
     needs: version
@@ -145,6 +149,8 @@ jobs:
           name: studio-ios-arm64
           path: dist-desktop/*.ipa
           if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
   publish:
     name: Validate packages and publish version tags
