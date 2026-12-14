@@ -1,0 +1,26 @@
+name: Studio Android SDK
+description: Install the NDK and build tools used by Studio
+inputs:
+  emulator:
+    description: Install the Android 35 x86_64 emulator image
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        STUDIO_CI_EMULATOR: ${{ inputs.emulator }}
+      run: |
+        sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+        managers=("$sdk"/cmdline-tools/*/bin/sdkmanager)
+        packages=('ndk;28.2.13676358' 'platforms;android-36' 'build-tools;36.0.0')
+        if [[ "$STUDIO_CI_EMULATOR" == true ]]; then
+          packages+=('platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64')
+        fi
+        "${managers[0]}" --sdk_root="$sdk" "${packages[@]}"
+        {
+          printf 'ANDROID_HOME=%s\n' "$sdk"
+          printf 'ANDROID_NDK_HOME=%s/ndk/28.2.13676358\n' "$sdk"
+          printf 'STUDIO_ANDROID_BUILD_TOOLS=36.0.0\n'
+          printf 'STUDIO_ANDROID_PLATFORM=android-36\n'
+        } >> "$GITHUB_ENV"

@@ -9,7 +9,7 @@ import { findWindowsBuildTools } from './copy-windows-crt.mjs';
 
 const root=resolve(fileURLToPath(new URL('..',import.meta.url)));
 const [mode='dev',...args]=process.argv.slice(2);
-if(!['dev','test','test-portable','test-ui','test-ui-stills','test-ui-audio','test-ui-preview','test-ui-delivery','test-ui-matte','test-ui-hdr-monitor','test-coverage','build','package'].includes(mode))throw Error('Usage: video-editor.mjs dev [--project FILE] | test | test-portable | test-ui [--smoke] | test-ui-stills | test-ui-audio | test-ui-preview | test-ui-delivery | test-ui-matte | test-ui-hdr-monitor | test-coverage | build | package');
+if(!['dev','test','test-portable','test-ui','test-ui-ci','test-ui-stills','test-ui-audio','test-ui-preview','test-ui-delivery','test-ui-matte','test-ui-hdr-monitor','test-coverage','build','package'].includes(mode))throw Error('Usage: video-editor.mjs dev [--project FILE] | test | test-portable | test-ui [--smoke] | test-ui-ci | test-ui-stills | test-ui-audio | test-ui-preview | test-ui-delivery | test-ui-matte | test-ui-hdr-monitor | test-coverage | build | package');
 if(mode==='test-ui' && (args.length>1 || args.some(arg=>arg!=='--smoke')))throw Error('Expected test-ui [--smoke]');
 const windows = process.platform === 'win32' && process.arch === 'x64';
 if (process.platform !== 'darwin' && !windows) throw Error('Video Editor supports macOS and Windows x64.');
@@ -89,7 +89,7 @@ async function runEditorUi(binary, options, testEnv) {
   }
   if (failures.length) throw new AggregateError(failures, 'Video Editor UI failed');
 }
-const uiModes = ['test-ui', 'test-ui-stills', 'test-ui-audio', 'test-ui-preview', 'test-ui-delivery', 'test-ui-matte', 'test-ui-hdr-monitor'];
+const uiModes = ['test-ui', 'test-ui-ci', 'test-ui-stills', 'test-ui-audio', 'test-ui-preview', 'test-ui-delivery', 'test-ui-matte', 'test-ui-hdr-monitor'];
 if (windows && [...uiModes, 'test-coverage'].includes(mode)) {
   // The packaged LGPL runtime remains the independent decoder for assertions.
   const { default: installer } = await import('@ffmpeg-installer/ffmpeg');
@@ -99,7 +99,9 @@ const editorExecutable = windows ? 'open_quartz_video_editor.exe' : 'open_quartz
 if (uiModes.includes(mode)) {
   await run('cargo',['build','--locked','--manifest-path',manifest,'--features','ui-automation'],env);
   const binary = join(root, 'apps/open_quartz_video_editor/target/debug', editorExecutable);
-  if (mode === 'test-ui-stills') {
+  if (mode === 'test-ui-ci') {
+    await run(process.execPath, ['scripts/test-video-editor-ui.mjs', binary, '--ci-ui'], env);
+  } else if (mode === 'test-ui-stills') {
     await run(process.execPath, ['scripts/test-video-editor-nodes-ui.mjs', binary, '--still-only'], env);
   } else if (mode === 'test-ui-audio') {
     await run(process.execPath, ['scripts/test-video-editor-ui.mjs', binary, '--audio-only'], env);

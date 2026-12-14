@@ -9,10 +9,11 @@ import { prepareAndroidSpeech } from './prepare-video-editor-android-speech.mjs'
 import { prepareAndroidMaster } from './prepare-video-editor-android-master.mjs';
 
 const [libraryPath, outputPath, mode, ...extra] = process.argv.slice(2);
-if (!libraryPath || !outputPath || extra.length || (mode && mode !== '--release')) {
-  throw Error('Usage: package-video-editor-android-test.mjs <ARM64 NativeActivity .so> <APK> [--release]');
+if (!libraryPath || !outputPath || extra.length || (mode && !['--emulator', '--release'].includes(mode))) {
+  throw Error('Usage: package-video-editor-android-test.mjs <NativeActivity .so> <APK> [--release|--emulator]');
 }
 const release = mode === '--release';
+const emulator = mode === '--emulator';
 const library = resolve(libraryPath);
 const output = resolve(outputPath);
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -64,22 +65,28 @@ try {
   </application>
 </manifest>
 `);
-  const native = 'lib/arm64-v8a/libopen_quartz_video_editor_android.so';
+  const abi = emulator ? 'x86_64' : 'arm64-v8a';
+  const native = `lib/${abi}/libopen_quartz_video_editor_android.so`;
   const main10 = 'lib/arm64-v8a/liboq_mobile_hevc.so';
   const master = 'lib/arm64-v8a/liboq_mobile_master.so';
   const speech = 'lib/arm64-v8a/liboq_mobile_speech.so';
-  const cxx = 'lib/arm64-v8a/libc++_shared.so';
+  const cxx = `lib/${abi}/libc++_shared.so`;
   const hevcNotice = 'licenses/kvazaar.txt';
   const speechNotice = 'licenses/whisper.txt';
   const masterNotice = 'licenses/ffmpeg.txt';
   mkdirSync(join(work, dirname(native)), { recursive: true });
   run(join(prebuilt, host, 'bin/llvm-strip'), ['--strip-debug', '-o', native, library]);
-  copyFileSync(join(prebuilt, host, 'sysroot/usr/lib/aarch64-linux-android/libc++_shared.so'), join(work, cxx));
-  mkdirSync(join(work, dirname(hevcNotice)), { recursive: true });
-  const nativeBuild = { cache: join(dirname(output), 'android-codecs'), ndk, bin: join(prebuilt, host, 'bin') };
-  prepareAndroidHevc({ ...nativeBuild, destination: join(work, main10), notice: join(work, hevcNotice) });
-  prepareAndroidSpeech({ ...nativeBuild, destination: join(work, speech), notice: join(work, speechNotice) });
-  prepareAndroidMaster({ ...nativeBuild, destination: join(work, master), notice: join(work, masterNotice) });
+  const triple = emulator ? 'x86_64-linux-android' : 'aarch64-linux-android';
+  copyFileSync(join(prebuilt, host, 'sysroot/usr/lib', triple, 'libc++_shared.so'), join(work, cxx));
+  const entries = [native, cxx, 'classes.dex'];
+  if (!emulator) {
+    mkdirSync(join(work, dirname(hevcNotice)), { recursive: true });
+    const nativeBuild = { cache: join(dirname(output), 'android-codecs'), ndk, bin: join(prebuilt, host, 'bin') };
+    prepareAndroidHevc({ ...nativeBuild, destination: join(work, main10), notice: join(work, hevcNotice) });
+    prepareAndroidSpeech({ ...nativeBuild, destination: join(work, speech), notice: join(work, speechNotice) });
+    prepareAndroidMaster({ ...nativeBuild, destination: join(work, master), notice: join(work, masterNotice) });
+    entries.push(main10, speech, master, hevcNotice, speechNotice, masterNotice, `${masterNotice}.source.txt`);
+  }
   const sources = ['HardwareVideoDecoder.java', 'HardwareVideoEncoder.java', 'StudioHevcEncoder.java',
     'StudioAudioOutput.java', 'StudioAudioDecoder.java', 'StudioAudioEncoder.java', 'StudioHdrWindow.java'].map(file =>
     fileURLToPath(new URL(`../apps/open_quartz_video_editor/platform/android/${file}`, import.meta.url)));
@@ -94,8 +101,7 @@ try {
   const aapt2 = join(tools, 'aapt2');
   run(aapt2, ['compile', '--dir', res, '-o', 'resources.zip']);
   run(aapt2, ['link', '--manifest', manifest, '-I', platform, '-o', 'unsigned.apk', 'resources.zip']);
-  run('zip', ['-q', '-6', 'unsigned.apk', native, main10, speech, master, cxx,
-    hevcNotice, speechNotice, masterNotice, `${masterNotice}.source.txt`, 'classes.dex']);
+  run('zip', ['-q', '-6', 'unsigned.apk', ...entries]);
   run(join(tools, 'zipalign'), ['-f', '4', 'unsigned.apk', 'aligned.apk']);
   const signing = release
     ? ['--ks', resolve(env.STUDIO_ANDROID_KEYSTORE), '--ks-key-alias', env.STUDIO_ANDROID_KEY_ALIAS,

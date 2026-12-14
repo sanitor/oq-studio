@@ -3,11 +3,21 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_call:
   workflow_dispatch:
+    inputs:
+      hardware:
+        description: Run desktop hardware tests on dedicated self-hosted runners
+        type: boolean
+        default: false
 permissions:
   contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
 jobs:
-  build:
+  desktop:
+    name: Desktop tests (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -28,8 +38,115 @@ jobs:
       - run: npm ci
       - run: npm run test:video-editor:mobile:ui -- --audit
       - run: npm run test:video-editor:portable
+      - name: Run native window E2E
+        run: node scripts/video-editor.mjs test-ui-ci
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-desktop-${{ matrix.os }}
+          path: test-results/phase6/ui-ci-ui-*/
+          retention-days: 7
+
+  ios:
+    name: iOS simulator tests
+    runs-on: macos-26
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+      - name: Boot iPhone Simulator
+        id: simulator
+        shell: bash
+        run: |
+          runtime=$(xcrun simctl list runtimes -j | jq -er '
+            [.runtimes[] | select(.isAvailable and (.identifier | contains("SimRuntime.iOS")))]
+            | sort_by(.version | split(".") | map(tonumber)) | last.identifier')
+          device=$(xcrun simctl create 'Studio CI' com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
+          printf 'device=%s\n' "$device" >> "$GITHUB_OUTPUT"
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device" -b
+      - name: Run native Rust tests
+        run: node scripts/test-video-editor-mobile-unit.mjs ios "$SIMULATOR" -- --test-threads=1
+        env:
+          SIMULATOR: ${{ steps.simulator.outputs.device }}
+      - name: Build the iOS simulator app
+        run: node scripts/build-video-editor-mobile.mjs ios-sim
+      - name: Run native UI E2E
+        run: node scripts/test-video-editor-mobile-ci.mjs ios "$SIMULATOR" apps/open_quartz_video_editor/target/aarch64-apple-ios-sim/debug/open_quartz_video_editor
+        env:
+          SIMULATOR: ${{ steps.simulator.outputs.device }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-ios-simulator
+          path: |
+            test-results/mobile-unit/ios/*.log
+            test-results/mobile-ui-native/ios/
+          retention-days: 7
+
+  android:
+    name: Android emulator tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      VIDEO_EDITOR_ANDROID_TEST_ABI: x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: ./.github/actions/setup-android
+        with:
+          emulator: 'true'
+      - name: Build the x86_64 Android emulator APK
+        run: node scripts/build-video-editor-mobile.mjs android "$RUNNER_TEMP/studio-emulator.apk" --emulator
+      - name: Boot Android emulator and run native tests
+        shell: bash
+        run: |
+          test -c /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-studio-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          managers=("$ANDROID_HOME"/cmdline-tools/*/bin/avdmanager)
+          echo no | "${managers[0]}" create avd --name studio-ci --package 'system-images;android-35;google_apis;x86_64' --device pixel_6
+          mkdir -p test-results/emulator
+          "$ANDROID_HOME/emulator/emulator" -avd studio-ci -port 5554 -no-window -no-audio -no-boot-anim \
+            -no-snapshot -gpu swiftshader_indirect >test-results/emulator/emulator.log 2>&1 &
+          emulator_pid=$!
+          adb="$ANDROID_HOME/platform-tools/adb"
+          device=emulator-5554
+          trap '"$adb" -s "$device" logcat -d >test-results/emulator/logcat.log 2>&1 || true; kill "$emulator_pid" 2>/dev/null || true' EXIT
+          timeout 180 "$adb" -s "$device" wait-for-device
+          for attempt in {1..90}; do
+            [[ "$("$adb" -s "$device" shell getprop sys.boot_completed)" == 1 ]] && break
+            kill -0 "$emulator_pid"
+            sleep 2
+          done
+          test "$("$adb" -s "$device" shell getprop sys.boot_completed)" = 1
+          "$adb" -s "$device" shell input keyevent 82
+          node scripts/test-video-editor-mobile-unit.mjs android "$device" -- --test-threads=1
+          node scripts/test-video-editor-mobile-ci.mjs android "$device" "$RUNNER_TEMP/studio-emulator.apk"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-android-emulator
+          path: |
+            test-results/emulator/
+            test-results/mobile-unit/android/*.log
+            test-results/mobile-ui-native/android/
+          retention-days: 7
+
   hardware:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.hardware
     strategy:
       fail-fast: false
       matrix:
@@ -53,5 +170,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: studio-ui-${{ matrix.os }}
+          name: e2e-hardware-${{ matrix.os }}
           path: test-results/

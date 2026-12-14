@@ -34,7 +34,7 @@ function checked(result, message) {
   return result.stdout;
 }
 
-function androidToolchain() {
+function androidToolchain(target) {
   const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || join(homedir(), 'Library/Android/sdk');
   const installed = join(sdk, 'ndk');
   const ndk = process.env.ANDROID_NDK_HOME || process.env.ANDROID_NDK_ROOT ||
@@ -43,7 +43,9 @@ function androidToolchain() {
   const host = readdirSync(prebuilt).find(name => name.startsWith(process.platform === 'darwin' ? 'darwin-' : 'linux-'));
   if (!host) throw Error(`Cannot find the Android NDK toolchain in ${prebuilt}`);
   const bin = join(prebuilt, host, 'bin');
-  const clang = join(bin, 'aarch64-linux-android26-clang');
+  const clang = join(bin, `${target}26-clang`);
+  const ccTarget = target.replaceAll('-', '_');
+  const linker = `CARGO_TARGET_${ccTarget.toUpperCase()}_LINKER`;
   const studioJava = '/Applications/Android Studio.app/Contents/jbr/Contents/Home';
   return {
     adb: process.env.VIDEO_EDITOR_ADB || join(sdk, 'platform-tools/adb'),
@@ -52,9 +54,9 @@ function androidToolchain() {
       ...process.env,
       ANDROID_HOME: sdk,
       ANDROID_NDK_HOME: ndk,
-      CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: process.env.CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER || clang,
-      CC_aarch64_linux_android: process.env.CC_aarch64_linux_android || clang,
-      AR_aarch64_linux_android: process.env.AR_aarch64_linux_android || join(bin, 'llvm-ar'),
+      [linker]: process.env[linker] || clang,
+      [`CC_${ccTarget}`]: process.env[`CC_${ccTarget}`] || clang,
+      [`AR_${ccTarget}`]: process.env[`AR_${ccTarget}`] || join(bin, 'llvm-ar'),
     },
   };
 }
@@ -126,8 +128,12 @@ function runAndroid(binary, adb) {
   }
 }
 
-const android = platform === 'android' ? androidToolchain() : undefined;
-const target = android ? 'aarch64-linux-android' : 'aarch64-apple-ios-sim';
+const androidAbi = process.env.VIDEO_EDITOR_ANDROID_TEST_ABI || 'aarch64';
+if (platform === 'android' && !['aarch64', 'x86_64'].includes(androidAbi)) {
+  throw Error(`Unsupported Android test ABI ${androidAbi}`);
+}
+const target = platform === 'android' ? `${androidAbi}-linux-android` : 'aarch64-apple-ios-sim';
+const android = platform === 'android' ? androidToolchain(target) : undefined;
 const iosBuild = { WHISPER_DONT_GENERATE_BINDINGS: '1', IPHONEOS_DEPLOYMENT_TARGET: '17.0', ...process.env };
 const result = android ? runAndroid(buildHarness(target, android.env), android.adb) : runIos(buildHarness(target, iosBuild));
 writeFileSync(join(output, 'unit.log'), result.stdout + result.stderr);

@@ -11,6 +11,7 @@ import { writeHtmlReport } from './slint-ui-report.mjs';
 
 const args = process.argv.slice(2);
 const smoke = args.includes('--smoke');
+const ciUiOnly = args.includes('--ci-ui');
 const mobileOnly = args.includes('--mobile-only');
 const audioOnly = args.includes('--audio-only');
 const previewOnly = args.includes('--preview-only');
@@ -24,10 +25,10 @@ const audioDeliveryOnly = args.includes('--audio-delivery-only');
 const multicamOnly = args.includes('--multicam-only');
 const seekCloseOnly = args.includes('--seek-close-only');
 const panoramaOnly = args.includes('--panorama-only');
-assert([smoke, mobileOnly, audioOnly, previewOnly, deliveryOnly, matteOnly, hdrMonitorOnly, transcriptOnly, seekCloseOnly, interchangeOnly, multicamOnly, audioDeliveryOnly, gradeWorkflowOnly, panoramaOnly].filter(Boolean).length <= 1, 'Choose at most one test filter');
-const positional = args.filter(arg => !['--smoke', '--mobile-only', '--audio-only', '--preview-only', '--delivery-only', '--matte-only', '--hdr-monitor-only', '--transcript-only', '--seek-close-only', '--interchange-only', '--multicam-only', '--audio-delivery-only', '--grade-workflow-only', '--panorama-only'].includes(arg));
+assert([ciUiOnly, smoke, mobileOnly, audioOnly, previewOnly, deliveryOnly, matteOnly, hdrMonitorOnly, transcriptOnly, seekCloseOnly, interchangeOnly, multicamOnly, audioDeliveryOnly, gradeWorkflowOnly, panoramaOnly].filter(Boolean).length <= 1, 'Choose at most one test filter');
+const positional = args.filter(arg => !['--ci-ui', '--smoke', '--mobile-only', '--audio-only', '--preview-only', '--delivery-only', '--matte-only', '--hdr-monitor-only', '--transcript-only', '--seek-close-only', '--interchange-only', '--multicam-only', '--audio-delivery-only', '--grade-workflow-only', '--panorama-only'].includes(arg));
 assert(positional.length <= 1 && positional.every(arg => !arg.startsWith('--')), 'Expected [binary] and an optional suite filter');
-const tier = panoramaOnly ? 'panorama-only' : mobileOnly ? 'mobile-only' : gradeWorkflowOnly ? 'grade-workflow-only' : audioDeliveryOnly ? 'audio-delivery-only' : multicamOnly ? 'multicam-only' : interchangeOnly ? 'interchange-only' : seekCloseOnly ? 'seek-close-only' : transcriptOnly ? 'transcript-only' : hdrMonitorOnly ? 'hdr-monitor-only' : matteOnly ? 'matte-only' : deliveryOnly ? 'delivery-only' : audioOnly ? 'audio-only' : previewOnly ? 'preview-only' : smoke ? 'smoke' : 'full';
+const tier = ciUiOnly ? 'ci-ui' : panoramaOnly ? 'panorama-only' : mobileOnly ? 'mobile-only' : gradeWorkflowOnly ? 'grade-workflow-only' : audioDeliveryOnly ? 'audio-delivery-only' : multicamOnly ? 'multicam-only' : interchangeOnly ? 'interchange-only' : seekCloseOnly ? 'seek-close-only' : transcriptOnly ? 'transcript-only' : hdrMonitorOnly ? 'hdr-monitor-only' : matteOnly ? 'matte-only' : deliveryOnly ? 'delivery-only' : audioOnly ? 'audio-only' : previewOnly ? 'preview-only' : smoke ? 'smoke' : 'full';
 const output=resolve(process.env.VIDEO_EDITOR_TEST_OUTPUT || `test-results/phase6/ui-${tier}-${new Date().toISOString().replaceAll(/[:.]/g,'-')}`);
 const binary=resolve(positional[0] || 'apps/open_quartz_video_editor/target/debug/open_quartz_video_editor');
 const ffmpeg=resolve(process.env.OPEN_QUARTZ_FFMPEG_PATH || 'apps/open_quartz_slint/runtime/ffmpeg');
@@ -457,9 +458,8 @@ async function proxyCacheAndCancellation() {
 }
 
 async function runVideoCases() {
-  const red = generate('red.mp4', 'red'), blue = generate('blue.mp4', 'blue');
  await step('Empty native window',async()=>{await launch();await waitState('assets 0; clips 0');await click('EXPORT');await waitState('Add media to the timeline before exporting');await snapshot('01-empty');}, { core: true });
- await step('Frameless window controls follow configuration and maximize/restore',async()=>{
+ if (!ciUiOnly) await step('Frameless window controls follow configuration and maximize/restore',async()=>{
   const labels=['Close window','Minimize window','Maximize window'];
   const controls=await Promise.all(labels.map(label=>client.find({label,role:'Button'})));
   const before=await client.windowProperties();
@@ -486,7 +486,24 @@ async function runVideoCases() {
   }, { description: 'native window returns to its resizable size' });
   await snapshot('01-window-controls');
  }, { core: true });
- await step('Sequence settings',async()=>{await click('SEQUENCE');for(const [label,value]of [['Sequence width','640'],['Sequence height','360'],['FPS numerator','30'],['FPS denominator','1']])await client.setValue(await client.find({label,role:'TextInput'}),value);await click('Apply settings');await snapshot('02-sequence');}, { core: true });
+ await step('Sequence settings',async()=>{await click('SEQUENCE');for(const [label,value]of [['Sequence width','640'],['Sequence height','360'],['FPS numerator','30'],['FPS denominator','1']])await client.setValue(await client.find({label,role:'TextInput'}),value);await click('Apply settings');await snapshot('02-sequence');
+   if (ciUiOnly) {
+     await fileAction('SAVE AS', project, 'Save project');
+     await waitState('Project saved');
+     const { data } = JSON.parse(await readFile(project, 'utf8'));
+     assert.equal(data.width, 640);
+     assert.equal(data.height, 360);
+     await close();
+     await launch(project);
+     await waitState('assets 0; clips 0');
+     await click('SEQUENCE');
+     assert.equal((await client.find({label: 'Sequence width', role: 'TextInput'})).accessibleValue, '640');
+     await click('Cancel');
+     await close();
+   }
+ }, { core: true });
+ if (ciUiOnly) return;
+ const red = generate('red.mp4', 'red'), blue = generate('blue.mp4', 'blue');
  await step('Import red on hardware and place clip',async()=>{await fileAction('IMPORT',red,'Import media');await waitState('source PTS 0 ns · CPU image bytes 0');await snapshot('03-red-media','red');await click('ADD CLIP');await waitState('clips 1');}, { core: true });
  await step('Import blue and verify exact adjacent placement via media plus',async()=>{await fileAction('IMPORT',blue,'Import media');await waitState('assets 2');await waitState('source PTS 0 ns · CPU image bytes 0');await client.click(await assetCard('red.mp4'));await client.click(await assetCard('blue.mp4'));await client.waitFor(async()=>previewHasColor(await client.screenshot(),'blue'),{description:'selected blue media preview'});await snapshot('04-blue-media','blue');await click('Add blue.mp4 to timeline');await waitState('clips 2');for(let n=0;n<6;n++)await click('ZOOM OUT');assert((await timeline('blue.mp4'))[0].accessibleDescription.includes('start 90 frames; duration 90'));}, { core: true });
  await step('Move with one undo/redo; black gap',async()=>{const item=(await timeline('blue.mp4'))[0];await client.drag(item,{x:item.absolutePosition.x+item.size.width/2+40,y:item.absolutePosition.y+item.size.height/2});await client.waitFor(async()=> (await timeline('blue.mp4'))[0].accessibleDescription.includes('start 100 frames'),{description:'clip move'});await click('UNDO');assert((await timeline('blue.mp4'))[0].accessibleDescription.includes('start 90 frames'));await click('REDO');assert((await timeline('blue.mp4'))[0].accessibleDescription.includes('start 100 frames'));await waitState('source PTS gap ns');await snapshot('05-gap','black');}, { core: true });
@@ -4428,7 +4445,8 @@ async function djiPanoramaRoundTrip() {
 }
 
 try {
-  if (mobileOnly) await mobileWorkspaceRoundTrip();
+  if (ciUiOnly) await runVideoCases();
+  else if (mobileOnly) await mobileWorkspaceRoundTrip();
   else if (gradeWorkflowOnly) {
     await polygonMaskRoundTrip();
     await sharedGradeRoundTrip();

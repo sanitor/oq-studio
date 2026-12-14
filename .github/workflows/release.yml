@@ -9,6 +9,9 @@ concurrency:
   group: studio-release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
   version:
     runs-on: ubuntu-latest
     outputs:
@@ -66,18 +69,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-      - name: Prepare Android SDK
-        shell: bash
-        run: |
-          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          managers=("$sdk"/cmdline-tools/*/bin/sdkmanager)
-          "${managers[0]}" --sdk_root="$sdk" 'ndk;28.2.13676358' 'platforms;android-36' 'build-tools;36.0.0'
-          {
-            printf 'ANDROID_HOME=%s\n' "$sdk"
-            printf 'ANDROID_NDK_HOME=%s/ndk/28.2.13676358\n' "$sdk"
-            printf 'STUDIO_ANDROID_BUILD_TOOLS=36.0.0\n'
-            printf 'STUDIO_ANDROID_PLATFORM=android-36\n'
-          } >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-android
       - name: Build and sign the Android APK
         shell: bash
         env:
@@ -155,7 +147,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [version, package, android, ios]
+    needs: [verify, version, package, android, ios]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:

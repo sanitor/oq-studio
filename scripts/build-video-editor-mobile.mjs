@@ -13,17 +13,20 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const app = join(root, 'apps/open_quartz_video_editor');
 const args = process.argv.slice(2);
 const release = args.includes('--release');
-const [platform, output, ...extra] = args.filter(arg => arg !== '--release');
+const emulator = args.includes('--emulator');
+const [platform, output, ...extra] = args.filter(arg => arg !== '--release' && arg !== '--emulator');
 const native = release || output === '--native';
 const apk = output && output !== '--native' ? output : undefined;
 if (extra.length || !['android', 'ios', 'ios-sim'].includes(platform) ||
     (apk && platform !== 'android') || (platform === 'android' && !apk && !native) ||
-    (release && (platform === 'ios-sim' || (platform === 'android' && !apk)))) {
-  throw Error('Usage: build-video-editor-mobile.mjs android <APK|--native> [--release] | ios [--native|--release] | ios-sim [--native]');
+    (release && (platform === 'ios-sim' || (platform === 'android' && !apk))) ||
+    (emulator && (platform !== 'android' || native || !apk))) {
+  throw Error('Usage: build-video-editor-mobile.mjs android <APK|--native> [--release|--emulator] | ios [--native|--release] | ios-sim [--native]');
 }
 const profile = release ? 'release' : 'debug';
 const target = {
-  android: 'aarch64-linux-android', ios: 'aarch64-apple-ios', 'ios-sim': 'aarch64-apple-ios-sim',
+  android: emulator ? 'x86_64-linux-android' : 'aarch64-linux-android',
+  ios: 'aarch64-apple-ios', 'ios-sim': 'aarch64-apple-ios-sim',
 }[platform];
 const cache = resolve(process.env.VIDEO_EDITOR_MOBILE_BUILD_DIR || join(root, 'test-results/mobile-build'));
 const targetDirectory = resolve(process.env.CARGO_TARGET_DIR || join(app, 'target'));
@@ -65,14 +68,16 @@ if (platform === 'android') {
   const host = readdirSync(prebuilt).find(name => name.startsWith(process.platform === 'darwin' ? 'darwin-' : 'linux-'));
   if (!host) throw Error(`Cannot find the Android NDK's host toolchain in ${prebuilt}`);
   const bin = join(prebuilt, host, 'bin');
-  const clang = join(bin, 'aarch64-linux-android26-clang');
+  const clang = join(bin, `${target}26-clang`);
+  const cargoTarget = target.replaceAll('-', '_').toUpperCase();
+  const ccTarget = target.replaceAll('-', '_');
   const studioJava = '/Applications/Android Studio.app/Contents/jbr/Contents/Home';
   env.ANDROID_HOME = android;
   env.ANDROID_NDK_HOME = ndk;
   env.ANDROID_NDK_ROOT = ndk;
-  env.CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER ||= clang;
-  env.CC_aarch64_linux_android ||= clang;
-  env.AR_aarch64_linux_android ||= join(bin, 'llvm-ar');
+  env[`CARGO_TARGET_${cargoTarget}_LINKER`] ||= clang;
+  env[`CC_${ccTarget}`] ||= clang;
+  env[`AR_${ccTarget}`] ||= join(bin, 'llvm-ar');
   if (existsSync(studioJava)) env.JAVA_HOME ||= studioJava;
 } else {
   env.IPHONEOS_DEPLOYMENT_TARGET ||= '17.0';
@@ -106,7 +111,7 @@ try {
     const library = join(targetDirectory, target, profile, 'libopen_quartz_video_editor_android.so');
     if (apk) {
       run(process.execPath, [join(root, 'scripts/package-video-editor-android-test.mjs'), library, resolve(apk),
-        ...(release ? ['--release'] : [])]);
+        ...(release ? ['--release'] : emulator ? ['--emulator'] : [])]);
     }
     console.log(apk ? resolve(apk) : library);
   } else {
