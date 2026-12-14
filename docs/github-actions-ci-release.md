@@ -9,7 +9,7 @@
 | macOS arm64 | 可移植 Rust 单测、E2E 对照审计、原生窗口 E2E | GitHub 托管 macOS |
 | Windows x64 | 可移植 Rust 单测、E2E 对照审计、原生窗口 E2E | GitHub 托管 Windows |
 | iOS | 模拟器目标的 Rust 单测、原生 App E2E | GitHub 托管 Apple Silicon 和 iPhone Simulator |
-| Android | x86_64 目标的 Rust 单测、原生 APK E2E | GitHub 托管 Ubuntu、Android 35 AVD、KVM 和 SwiftShader |
+| Android | x86_64 目标的 Rust 单测、原生 APK E2E | GitHub 托管 Ubuntu、Android 35 AVD、KVM 和 Lavapipe |
 
 桌面 E2E 验证空项目的导出限制、序列设置、保存及重新打开。移动 E2E 复用用例目录中的序列设置。iOS 另验收无素材标题编辑、撤销及导出，Android 另验收静帧分割、撤销及导出参数校验。审计核对桌面 148 个用例均有移动适配，另登记 1 个移动交互专项。Actions 中的 E2E 报告记录实际执行结果，日志和截图保留 7 天。
 

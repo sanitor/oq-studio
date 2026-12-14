@@ -517,7 +517,16 @@ pub struct PreviewBridge {
     pub backend: Arc<open_quartz::rendering::GpuBackend>,
 }
 fn create_render_device() -> Result<(RenderDevice, WGPUConfiguration, open_quartz::rendering::RenderDeviceInfo), String> {
+    let mut flags = wgpu::InstanceFlags::default();
+    if cfg!(all(target_os = "android", debug_assertions))
+        && option_env!("OPEN_QUARTZ_CI_SOFTWARE_RENDERING") == Some("1")
+    {
+        // The emulator's host Vulkan translator rejects the WGSL source
+        // language marker that wgpu emits in optional SPIR-V debug metadata.
+        flags.remove(wgpu::InstanceFlags::DEBUG);
+    }
     let descriptor = wgpu::InstanceDescriptor {
+        flags,
         backends: if cfg!(target_os = "macos") {
             wgpu::Backends::METAL
         } else if cfg!(windows) {
