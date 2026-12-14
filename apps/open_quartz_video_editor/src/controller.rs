@@ -2852,6 +2852,14 @@ impl Controller {
 
     fn present_preview_update(&mut self) {
         if let Some(update) = self.preview.take_update() {
+            // Winit can select Slint's software window renderer on hosted
+            // Windows runners. Its painter cannot import a WGPU texture.
+            if cfg!(all(windows, debug_assertions, feature = "ui-automation"))
+                && option_env!("OPEN_QUARTZ_CI_SOFTWARE_RENDERING") == Some("1")
+            {
+                self.preview.acknowledge_presented();
+                return;
+            }
             let progress_epoch = self.preview.progress().epoch;
             // The worker releases due frames before the UI clock's next tick.
             let current_clip = !self.playing || update.frame >= self.playhead
