@@ -26,9 +26,12 @@ try {
   const team = readPlist(decoded, 'Entitlements.com\\.apple\\.developer\\.team-identifier');
   const bundleId = 'org.openquartz.studio';
   if (applicationId !== `${team}.${bundleId}` ||
-      readPlist(decoded, 'Entitlements.get-task-allow') !== 'true' ||
-      Date.parse(readPlist(decoded, 'ExpirationDate')) <= Date.now()) {
-    throw Error('An unexpired Apple Development profile for org.openquartz.studio is required');
+      readPlist(decoded, 'Entitlements.get-task-allow') !== 'true') {
+    throw Error('An Apple Development profile for org.openquartz.studio is required');
+  }
+  const expiration = readPlist(decoded, 'ExpirationDate');
+  if (!(Date.parse(expiration) > Date.now())) {
+    throw Error(`Apple Development profile expired or invalid (${expiration}). Refresh STUDIO_IOS_PROFILE_BASE64 before releasing.`);
   }
   const certificates = run('plutil', ['-extract', 'DeveloperCertificates', 'xml1', '-o', '-', decoded]).toString();
   const permitted = [...certificates.matchAll(/<data>([\s\S]*?)<\/data>/g)]

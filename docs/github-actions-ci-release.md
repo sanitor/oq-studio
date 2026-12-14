@@ -33,3 +33,5 @@ Windows 和 Android 托管 E2E 可以在测试构建中使用软件图形适配�
 [Studio Release](../.github/workflows/release.yml) 在四平台打包的同时验证同一提交的 CI。Windows x64 ZIP、macOS arm64 ZIP、Android ARM64 APK 和 iOS/iPadOS ARM64 IPA 齐备并通过验证后，版本 tag 才会发布。版本 tag 必须与 `package.json` 一致。对分支手动运行发布流程可从 Actions 下载四个包，GitHub Release 维持原状。Actions 的临时安装包保留 1 天，正式版本从 GitHub Releases 下载。 [已有四平台版本](https://github.com/sanitor/oq-studio/releases/tag/v0.22.0-beta.1)
 
 Android 沿用仓库现有的签名密钥。iOS IPA 沿用 Apple Development 签名和 provisioning profile。安装范围取决于 profile 授权的设备，其他设备需要用自己的证书和 profile 重新签名。 [Apple 开发签名和设备分发](https://developer.apple.com/documentation/xcode/distributing-apps-to-your-development-devices)
+
+Apple 免费 Personal Team 的 provisioning profile 在签发 7 天后到期。发布前用已登录的 Xcode 为 `org.openquartz.studio` 更新开发 profile，确认覆盖当前签名证书和预期设备，再用 `base64 -i <profile> | gh secret set STUDIO_IOS_PROFILE_BASE64` 更新仓库密钥。GitHub runner 使用仓库密钥签名。 [Apple 免费账号、Personal Team 和签名有效期](https://developer.apple.com/help/account/basics/about-your-developer-account/)
