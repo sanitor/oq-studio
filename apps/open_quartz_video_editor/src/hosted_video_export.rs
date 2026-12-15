@@ -18,6 +18,25 @@ mod mp4;
 
 struct Encoder(Child);
 
+impl Encoder {
+    fn finish(&mut self, cancel: &AtomicBool, log: &Path) -> Result<bool, String> {
+        while !cancel.load(Ordering::Acquire) {
+            if let Some(status) = self.0.try_wait().map_err(|error| error.to_string())? {
+                return if status.success() {
+                    Ok(true)
+                } else {
+                    Err(format!(
+                        "Hosted encoder failed: {}",
+                        std::fs::read_to_string(log).unwrap_or_default()
+                    ))
+                };
+            }
+            thread::park_timeout(Duration::from_millis(5));
+        }
+        Ok(false)
+    }
+}
+
 impl Drop for Encoder {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -118,7 +137,11 @@ pub(crate) fn run(
         "-i",
         "pipe:0",
     ]);
-    if has_audio {
+    // The Windows H.264/HEVC test encoder ships with an older MP4 muxer
+    // whose millisecond edit list can truncate part of the last AAC frame.
+    // Mux with the bundled current runtime at the source PCM sample rate.
+    let mux_audio = cfg!(windows) && has_audio && !master;
+    if has_audio && !mux_audio {
         command
             .args(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i"])
             .arg(&audio)
@@ -193,9 +216,14 @@ pub(crate) fn run(
     let output = staging
         .path()
         .join(if master { "out.mov" } else { "out.mp4" });
+    let encoded_video = if mux_audio {
+        staging.path().join("video.mp4")
+    } else {
+        output.clone()
+    };
     let log = staging.path().join("encoder.log");
     command
-        .arg(&output)
+        .arg(&encoded_video)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(File::create(&log).map_err(|error| error.to_string())?);
@@ -293,20 +321,41 @@ pub(crate) fn run(
         return Ok(false);
     }
     disposed?;
-    loop {
-        if cancel.load(Ordering::Acquire) {
+    if !encoder.finish(cancel, &log)? {
+        return Ok(false);
+    }
+    if mux_audio {
+        let runtime = std::env::var_os("OPEN_QUARTZ_FFMPEG_PATH")
+            .ok_or("Bundled FFmpeg executable was not configured")?;
+        let mux_log = staging.path().join("mux.log");
+        let mut muxer = Encoder(
+            Command::new(runtime)
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(&encoded_video)
+                .args(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i"])
+                .arg(&audio)
+                .args([
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-movie_timescale",
+                    "48000",
+                ])
+                .arg(&output)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(File::create(&mux_log).map_err(|error| error.to_string())?)
+                .spawn()
+                .map_err(|error| format!("Cannot start hosted muxer: {error}"))?,
+        );
+        if !muxer.finish(cancel, &mux_log)? {
             return Ok(false);
         }
-        if let Some(status) = encoder.0.try_wait().map_err(|error| error.to_string())? {
-            if !status.success() {
-                return Err(format!(
-                    "Hosted encoder failed: {}",
-                    std::fs::read_to_string(&log).unwrap_or_default()
-                ));
-            }
-            break;
-        }
-        thread::park_timeout(Duration::from_millis(5));
     }
     if !master && options.color == ExportColor::Hdr10 {
         mp4::attach_hdr10_mastering(&output)?;
