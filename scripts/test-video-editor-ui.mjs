@@ -832,7 +832,6 @@ async function shortTimelineRoundTrip() {
  await step('Split at frame45, lift and undo',async()=>{await client.click((await timeline(redName))[0]);for(let n=0;n<35;n++)await click('NEXT');await waitState('playhead 45 frames');await click('SPLIT');await waitState('clips 3');assert.deepEqual((await timeline(redName)).map(i=>i.accessibleDescription),['Timeline start 10 frames; duration 35 frames','Timeline start 45 frames; duration 35 frames']);await click('DELETE');await waitState('clips 2');await click('UNDO');await waitState('clips 3');await snapshotIfReadable('06-split');}, { core: true });
  await step('Inspector overlap rejection leaves clip unchanged',async()=>{await client.click((await timeline(blueName))[0]);await client.waitFor(async()=> (await client.find({label:'Timeline start',role:'TextInput'})).accessibleValue==='100',{description:'selected blue clip timing is published'});const input=await client.find({label:'Timeline start',role:'TextInput'});await client.click(input);await client.setValue(input,'20');await client.key('\n');await waitState('overlaps');assert((await timeline(blueName))[0].accessibleDescription.includes('start 100 frames'));});
  await step('Cancel active drag with Escape',async()=>{const item=(await timeline(blueName))[0];const moving=client.drag(item,{x:item.absolutePosition.x+item.size.width/2+160,y:item.absolutePosition.y+item.size.height/2});await delay(120);await client.key('\u001b');await moving;assert((await timeline(blueName))[0].accessibleDescription.includes('start 100 frames'));});
- if (!ciUiOnly) await step('Play and pause real GPU video',async()=>{await client.click((await timeline(blueName))[0]);await click('PLAY');await client.waitFor(async()=>/playhead 1[1-7]\d frames/.test(await state()),{description:'video playback'});await click('PAUSE');await snapshotIfReadable('07-playing-paused','blue');const paused=await state();await delay(200);assert.equal((await state()).match(/playhead (\d+)/)[1],paused.match(/playhead (\d+)/)[1]);}, { core: true });
  await step('Save project through UI and verify source timestamps',async()=>{await fileAction('SAVE AS',editedProject,'Save project');await waitState('Project saved');const data=JSON.parse(await readFile(editedProject,'utf8')).data;assert.equal(data.width,640);assert.equal(data.height,360);assert.deepEqual(data.tracks.flatMap(track => track.clips).map(c=>[c.timeline_start,c.duration]),[[10,35],[45,35],[100,90]]);const asset=data.assets.find(a=>a.name===redName);if (!ciUiOnly) assert.equal(data.tracks.flatMap(track => track.clips)[0].source_in_pts,asset.start_pts+asset.time_base.denominator/asset.time_base.numerator/3);assert(!data.assets[0].path.startsWith('/'));await close();}, { core: true, hostedTitle: 'Save exact edited clip placements through the native project dialog' });
  await step('Reopen, detect missing media and reject wrong relink', async () => {
    await rename(red, relocated);
@@ -900,6 +899,37 @@ async function framelessRoundTrip() {
   }, { description: 'native window returns to its resizable size' });
   await snapshot('01-window-controls');
   await close();
+ }, { core: true });
+}
+
+async function playbackRoundTrip() {
+ await step('Play and pause real GPU video', async () => {
+   const source = generate('playback-red.mp4', 'red', 12);
+   const playhead = async () => Number((await state()).match(/playhead (\d+) frames/)?.[1]);
+   await launch();
+   await fileAction('IMPORT', source, 'Import media');
+   await waitState('assets 1');
+   await click('ADD CLIP');
+   await waitState('clips 1');
+   await expectColor('red');
+   const start = await playhead();
+   assert.equal(start, 0);
+   await click('PLAY');
+   const advanced = await client.waitFor(async () => {
+     const frame = await playhead();
+     return frame >= start + 3 && frame;
+   }, { description: 'the playing video advances the native sequence clock' });
+   const pause = await client.waitFor(async () => (await client.byLabel('PAUSE', { role: 'Button', enabled: true }))[0],
+     { description: 'Pause is available while the sequence plays' });
+   await client.activate(pause);
+   await client.waitFor(async () => (await client.byLabel('PLAY', { role: 'Button', enabled: true }))[0],
+     { description: 'Play is available once the sequence pauses' });
+   const paused = await playhead();
+   assert(paused >= advanced);
+   await snapshot('07-playing-paused', 'red');
+   await delay(200);
+   assert.equal(await playhead(), paused);
+   await close();
  }, { core: true });
 }
 
@@ -3997,8 +4027,11 @@ async function gradeWorkflowRoundTrip() {
     await click('ADD CLIP'); await waitState('clips 2');
     await client.click((await timeline('reference-gray.mp4'))[0]);
     await click('Nodes workspace');
-    await waitState('Frame 0 ');
-    await click('Grab still'); await waitState('Reference still captured');
+    await click('NEXT'); await waitState('Frame 1 ');
+    await click('PREVIOUS'); await waitState('Frame 0 ');
+    const grab = await client.waitFor(async () => (await client.byLabel('Grab still', { role: 'Button', enabled: true }))[0],
+      { description: 'reference capture becomes available on the current frame' });
+    await client.activate(grab); await waitState('Reference still captured');
     await client.click((await timeline('dark-gray.mp4'))[0]);
     await waitState('Frame 30 ');
     await click('Match shot'); await waitState('Shot grade matched');
@@ -4686,7 +4719,7 @@ try {
   else {
     const workflows = [];
     if (audioOnly || (!smoke && !previewOnly)) workflows.push(audioOnlyRoundTrip);
-    if (!audioOnly) workflows.push(framelessRoundTrip, runVideoCases);
+    if (!audioOnly) workflows.push(framelessRoundTrip, playbackRoundTrip, runVideoCases);
     if (!audioOnly && !previewOnly) {
       workflows.push(panoramaImportRoundTrip);
       if (!hostedParity) workflows.push(personMatteRoundTrip);
