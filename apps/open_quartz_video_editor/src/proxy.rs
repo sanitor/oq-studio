@@ -347,8 +347,11 @@ fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Res
 #[cfg(any(target_os = "macos", windows))]
 fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Result<(), String> {
     #[cfg(all(debug_assertions, feature = "hosted-e2e"))]
-    let encoder = std::env::var_os("OPEN_QUARTZ_HOSTED_FFMPEG")
-        .ok_or("Hosted FFmpeg executable was not configured")?;
+    let (encoder, modern_proxy_encoder) = match std::env::var_os("OPEN_QUARTZ_HOSTED_PROXY_FFMPEG") {
+        Some(path) => (path, true),
+        None => (std::env::var_os("OPEN_QUARTZ_HOSTED_FFMPEG")
+            .ok_or("Hosted FFmpeg executable was not configured")?, false),
+    };
     #[cfg(not(all(debug_assertions, feature = "hosted-e2e")))]
     let encoder = crate::media::hardware_encoder_path()?;
     let (width, height) = proxy_extent(asset);
@@ -368,7 +371,9 @@ fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Res
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     #[cfg(all(debug_assertions, feature = "hosted-e2e"))]
-    let options = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-vsync", "0"];
+    let options = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        if modern_proxy_encoder { "-fps_mode" } else { "-vsync" },
+        if modern_proxy_encoder { "passthrough" } else { "0" }];
     #[cfg(all(target_os = "macos", not(all(debug_assertions, feature = "hosted-e2e"))))]
     let options = ["-c:v", "h264_videotoolbox", "-allow_sw", "0", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough"];
     #[cfg(all(windows, not(all(debug_assertions, feature = "hosted-e2e"))))]
@@ -515,6 +520,8 @@ fn match_frames(original: &Path, proxy: &Path, cancel: &Arc<AtomicBool>) -> Resu
         }
     }
     let (original, proxy) = tail.ok_or("Video has no presentation frames")?;
-    if original != proxy { return Err("Proxy does not preserve the original tail frame coverage".into()); }
+    if original != proxy {
+        return Err(format!("Proxy does not preserve the original tail frame coverage ({original} ns vs {proxy} ns)"));
+    }
     Ok(())
 }

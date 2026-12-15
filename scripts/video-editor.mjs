@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { mediaSdk, prepareMediaSdk } from './prepare-media-sdk.mjs';
 import { packageVideoEditor } from './package-video-editor.mjs';
 import { findWindowsBuildTools } from './copy-windows-crt.mjs';
+import { prepareHostedProxyEncoder } from './prepare-hosted-ffmpeg.mjs';
 
 const root=resolve(fileURLToPath(new URL('..',import.meta.url)));
 const [mode='dev',...args]=process.argv.slice(2);
@@ -117,6 +118,7 @@ if (uiModes.includes(mode)) {
     const { default: installer } = await import('@ffmpeg-installer/ffmpeg');
     env.OPEN_QUARTZ_HOSTED_FFMPEG = installer.path;
     env.OPEN_QUARTZ_TEST_FFMPEG_PATH = installer.path;
+    if (windows) env.OPEN_QUARTZ_HOSTED_PROXY_FFMPEG = await prepareHostedProxyEncoder(root);
     env.RUST_BACKTRACE ??= '1';
     // Keep the default 1440×900 logical workspace visible on the hosted
     // macOS display, which can have only 645 pixels of usable height.
