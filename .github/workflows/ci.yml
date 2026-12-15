@@ -158,9 +158,18 @@ jobs:
           done
           test "$booted" = 1
           "$adb" -s "$device" shell input keyevent 82
+          # A launcher ANR dialog dims the compositor and invalidates pixel assertions.
+          "$adb" -s "$device" shell settings put global hide_error_dialogs 1
+          "$adb" -s "$device" logcat -b events -c
           echo 'Android emulator booted; running native UI scenarios'
           ui_status=0
           node scripts/test-video-editor-mobile-ci.mjs android "$device" "$RUNNER_TEMP/studio-emulator.apk" || ui_status=$?
+          timeout -k 5s 20s "$adb" -s "$device" logcat -b events -d -s am_anr am_crash \
+            >test-results/emulator/app-errors.log || ui_status=1
+          if grep -F 'org.openquartz.studio.mobiletest' test-results/emulator/app-errors.log; then
+            echo 'Studio crashed or stopped responding on the Android emulator' >&2
+            ui_status=1
+          fi
           echo 'Running the native Android Rust test harness'
           node scripts/test-video-editor-mobile-unit.mjs android "$device" -- --test-threads=1
           grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed;' test-results/mobile-unit/android/unit.log
