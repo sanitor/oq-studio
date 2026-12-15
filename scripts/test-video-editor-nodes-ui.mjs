@@ -360,15 +360,15 @@ function clipFor(data, name) {
 function graphFor(data, name) { return clipFor(data, name).pipeline.graph; }
 const CORRECTOR_EXPOSURE = 'Corrector Exposure (stops)';
 const correctorNode = (data, id) => graphFor(data, redName).nodes.find(node => node.id === id);
-async function correctorValue(value) {
+async function correctorValue(value, label = CORRECTOR_EXPOSURE) {
   // Commands such as reset and cancel can leave the input outside a short inspector's UI tree.
-  await revealInspector(CORRECTOR_EXPOSURE);
+  await revealInspector(label);
   await client.waitFor(async () => {
     try {
-      const inputs = await client.byLabel(CORRECTOR_EXPOSURE, { role: 'TextInput', visible: false });
+      const inputs = await client.byLabel(label, { role: 'TextInput', enabled: true, visible: false });
       return inputs.length === 1 && !!inputs[0].accessibleValue && Number(inputs[0].accessibleValue) === Number(value);
     } catch (error) { if (/destroyed|stale/i.test(error.message)) return false; throw error; }
-  }, { description: `committed native Corrector exposure ${value}` });
+  }, { description: `committed ${label} value ${value}` });
 }
 async function editCorrector(value) {
   const input = await revealInspector(CORRECTOR_EXPOSURE);
@@ -813,12 +813,12 @@ async function runVideoCases() {
     await selectNode('video'); const corrector = await addEffect('Color Corrector');
     await selectNode(corrector.id); await waitColor('red');
     await client.activate(await revealInspector('Corrector palette RGB Mixer', 'Button'));
-    const coefficient = await revealInspector('Corrector Red output from red');
+    const coefficientLabel = 'Corrector Red output from red';
+    const coefficient = await revealInspector(coefficientLabel);
     await client.click(coefficient); await client.setValue(coefficient, '0');
-    await waitColor('mixed-red'); await client.key('\n');
-    await client.waitFor(async () => (await client.byLabel('Corrector Red output from red', {
-      role: 'TextInput', enabled: true, visible: false,
-    })).some(field => field.accessibleValue && Number(field.accessibleValue) === 0), { description: 'committed RGB mixer coefficient' });
+    await waitColor('mixed-red');
+    await client.activate(await revealInspector('Apply Color Corrector', 'Button'));
+    await correctorValue(0, coefficientLabel);
     await fileAction('SAVE AS', path, 'Save project'); await waitState('Project saved');
     const graph = JSON.parse(await readFile(path, 'utf8')).data.tracks[0].clips[0].pipeline.graph;
     assert.deepEqual(graph.nodes.find(node => node.id === corrector.id).data.colorCorrector.rgbMixer.red, [0, 0, 0]);
