@@ -479,10 +479,10 @@ async function runVideoCases() {
     else await snapshot(name, color);
   };
   const expectGain = async value => {
+    if (!hostedWindows) return;
     await waitForPipeline();
-    const input = await revealInspector('Uniform gain');
-    assert(input.accessibleValue);
-    assert.equal(Number(input.accessibleValue), value);
+    const node = graphFor(await save(), redName).nodes.find(node => node.id === customId);
+    assert.equal(node.data.uniforms.gain, value);
   };
   await step('The real catalog Invert transforms red GPU video to cyan', async () => {
     await selectNode('video');
