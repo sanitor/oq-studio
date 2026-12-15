@@ -158,7 +158,10 @@ jobs:
           done
           test "$booted" = 1
           "$adb" -s "$device" shell input keyevent 82
-          # A launcher ANR dialog dims the compositor and invalidates pixel assertions.
+          # Tests start Studio directly. Keep Pixel Launcher out of the test AVD
+          # so its ANR dialog cannot cover the preview during application restarts.
+          "$adb" -s "$device" shell pm disable-user --user 0 com.google.android.apps.nexuslauncher
+          "$adb" -s "$device" shell am force-stop com.google.android.apps.nexuslauncher
           "$adb" -s "$device" shell settings put global hide_error_dialogs 1
           "$adb" -s "$device" logcat -b events -c
           echo 'Android emulator booted; running native UI scenarios'

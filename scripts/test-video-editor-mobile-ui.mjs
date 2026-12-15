@@ -6378,7 +6378,9 @@ const cases = [
       'the two node branches blend to neutral gray');
     await selectGraphNode(blend);
     await click('Parameters');
-    await editNodeProperty('Uniform amount', 1);
+    await client.setValue(await revealNodeProperty('Uniform amount'), '1');
+    await activate(() => nodeProperty('Apply uniforms'));
+    await waitForPipeline();
     await click('Close inspector');
     await expectColor('red');
     const output = await portForNode(invert, 'Output', 'fragColor');
