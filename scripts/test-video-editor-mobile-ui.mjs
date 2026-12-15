@@ -6986,6 +6986,22 @@ function androidTransportResponsive() {
   return probe.status === 0 && probe.stdout.trim() === 'ok';
 }
 
+async function reconnectAndroidTransport() {
+  const deadline = Date.now() + 15_000;
+  do {
+    if (androidTransportResponsive()) {
+      try {
+        adb('forward', `tcp:${port}`, 'tcp:49182');
+        return true;
+      } catch {
+        // ADB can drop the old forwarding socket while reconnecting.
+      }
+    }
+    await delay(500);
+  } while (Date.now() < deadline);
+  return false;
+}
+
 function prepareCase(index, attempt) {
   // Preserve files across deliberate restarts inside a case. The next case
   // starts without prior recovery snapshots, render jobs or cached proxies.
@@ -7104,12 +7120,14 @@ try {
           report.runError = error.message;
           break;
         }
-        const reachable = androidTransportResponsive();
+        const disconnected = !androidTransportResponsive();
+        const reachable = !disconnected || await reconnectAndroidTransport();
         const diagnostic = { error: error.message, stack: error.stack };
         if (error.cause) diagnostic.cause = String(error.cause);
         // A lost reply can follow a committed UI action. Rebuild the fixture
         // and replay the scenario, so each action is performed only once on it.
-        const retryTransport = (platform === 'android' && reachable && mobileAutomationDisconnected(error)) ||
+        const retryTransport = (platform === 'android' && reachable &&
+          (disconnected || mobileAutomationDisconnected(error))) ||
           (iosDevice && error.message === 'iOS AFC automation disconnected');
         if (attempt < 3 && retryTransport) {
           (result.retries ??= []).push({ attempt, ...diagnostic });
