@@ -117,6 +117,9 @@ if (uiModes.includes(mode)) {
     const { default: installer } = await import('@ffmpeg-installer/ffmpeg');
     env.OPEN_QUARTZ_HOSTED_FFMPEG = installer.path;
     env.OPEN_QUARTZ_TEST_FFMPEG_PATH = installer.path;
+    // Keep the default 1440×900 logical workspace visible on the hosted
+    // macOS display, which can have only 645 pixels of usable height.
+    if (!windows) env.SLINT_SCALE_FACTOR ??= '0.65';
   }
   await run('cargo',['build','--locked','--manifest-path',manifest,'--features',hosted ? 'hosted-e2e' : 'ui-automation'],env);
   const binary = join(root, 'apps/open_quartz_video_editor/target/debug', editorExecutable);

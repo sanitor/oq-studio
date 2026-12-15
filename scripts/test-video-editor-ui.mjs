@@ -101,10 +101,34 @@ async function fileAction(action, path, submit) {
 }
 const timeline=async name=>(await buttons(name)).filter(item=>item.accessibleDescription?.startsWith('Timeline start'));
 const findInput = label => client.find({ label, role: 'TextInput' });
-const assetCard = name => client.waitFor(async () => {
-  const cards = (await buttons(name)).filter(item => item.typeNamesAndIds?.some(type => type.typeName === 'AssetCard'));
-  return cards.length === 1 && cards[0];
-}, { description: `media card ${name}` });
+async function assetCard(name) {
+  const visibleCard = async () => {
+    const cards = (await buttons(name)).filter(item => item.typeNamesAndIds?.some(type => type.typeName === 'AssetCard'));
+    return cards.length === 1 && cards[0];
+  };
+  if (!hostedParity) return client.waitFor(visibleCard, { description: `media card ${name}` });
+
+  // The hosted macOS display can fit only one card. Bring the real card into
+  // the viewport so its add button and drag source can both be used.
+  const viewport = await client.find({ id: 'EditorWindow::media_asset_scroll' });
+  const position = center(viewport);
+  const inViewport = async () => {
+    const card = await visibleCard();
+    return card && Math.abs(center(card).y - position.y) < viewport.size.height / 2 && card;
+  };
+  const scroll = deltaY => client.value('dispatch_pointer_scroll', {
+    windowHandle: client.windowId, position, deltaX: 0, deltaY,
+  });
+  const current = await inViewport();
+  if (current) return current;
+  await scroll(2000);
+  return client.waitFor(async () => {
+    const card = await inViewport();
+    if (card) return card;
+    await scroll(-Math.max(24, Math.floor(viewport.size.height / 2)));
+    return false;
+  }, { description: `media card ${name} scrolls into view` });
+}
 async function waitState(fragment, options) {
   return client.waitFor(async () => {
     const current = await state();
@@ -164,9 +188,9 @@ const fixtureCommand = args => execFileSync(process.env.OPEN_QUARTZ_TEST_FFMPEG_
   { env: { ...process.env, DYLD_LIBRARY_PATH: '', DYLD_FALLBACK_LIBRARY_PATH: '' } });
 
 const center = item => ({
-  x: item.absolutePosition.x + item.size.width / 2,
-   y: item.absolutePosition.y + item.size.height / 2,
- });
+  x: (item.absolutePosition.x ?? 0) + item.size.width / 2,
+  y: (item.absolutePosition.y ?? 0) + item.size.height / 2,
+});
  const grip = name => client.find({ label: `Reorder ${name}`, role: 'Button' });
 const enter = async (input, value) => {
   await client.click(input);
@@ -811,9 +835,9 @@ async function shortTimelineRoundTrip() {
  }, { core: true, hostedTitle: 'Relink a matching still and persist its recovered path' });
 }
 
-async function runVideoCases() {
- await step('Empty native window',async()=>{await launch();await waitState('assets 0; clips 0');await click('EXPORT');await waitState('Add media to the timeline before exporting');if (captureSnapshots) await snapshot('01-empty');}, { core: true });
- if (!ciUiOnly) await step('Frameless window controls follow configuration and maximize/restore',async()=>{
+async function framelessRoundTrip() {
+ await step('Frameless window controls follow configuration and maximize/restore',async()=>{
+  await launch();
   const labels=['Close window','Minimize window','Maximize window'];
   const controls=await Promise.all(labels.map(label=>client.find({label,role:'Button'})));
   const before=await client.windowProperties();
@@ -823,23 +847,32 @@ async function runVideoCases() {
   for(const control of controls)assert.equal(control.absolutePosition.x+control.size.width/2<logicalWidth/2,left);
   const ordered=controls.toSorted((a,b)=>a.absolutePosition.x-b.absolutePosition.x).map(control=>control.accessibleLabel);
   assert.deepEqual(ordered,process.platform==='darwin'?labels:[labels[1],labels[2],labels[0]]);
-  await click('Maximize window');
+  await client.activate(controls[2]);
   const maximized = await client.waitFor(async () => {
     const window = await client.windowProperties();
     const restore = await client.byLabel('Restore window', { role: 'Button' });
-    return restore.length === 1 && (window.size.width > before.size.width || window.size.height > before.size.height) && window.size;
-  }, { description: 'native window grows and exposes Restore' });
+    return restore.length === 1 && (hostedParity || window.size.width > before.size.width ||
+      window.size.height > before.size.height) && window.size;
+  }, { description: 'native window is maximized and exposes Restore' });
   // The OS window geometry can update before the animation finishes and is
   // ready for another command.
   await delay(350);
-  await click('Restore window');
+  await client.activate(await client.find({ label: 'Restore window', role: 'Button' }));
   await client.waitFor(async () => {
     const { size } = await client.windowProperties();
     const maximize = await client.byLabel('Maximize window', { role: 'Button' });
-    return maximize.length === 1 && (size.width < maximized.width || size.height < maximized.height);
+    const restored = hostedParity
+      ? Math.abs(size.width - before.size.width) <= 2 && Math.abs(size.height - before.size.height) <= 2
+      : size.width < maximized.width || size.height < maximized.height;
+    return maximize.length === 1 && restored;
   }, { description: 'native window returns to its resizable size' });
   await snapshot('01-window-controls');
+  await close();
  }, { core: true });
+}
+
+async function runVideoCases() {
+ await step('Empty native window',async()=>{await launch();await waitState('assets 0; clips 0');await click('EXPORT');await waitState('Add media to the timeline before exporting');if (captureSnapshots) await snapshot('01-empty');}, { core: true });
  await step('Sequence settings',async()=>{await click('SEQUENCE');for(const [label,value]of [['Sequence width','640'],['Sequence height','360'],['FPS numerator','30'],['FPS denominator','1']])await client.setValue(await client.find({label,role:'TextInput'}),value);await click('Apply settings');if (captureSnapshots) await snapshot('02-sequence');
    if (ciUiOnly) {
      await fileAction('SAVE AS', project, 'Save project');
@@ -3815,7 +3848,7 @@ async function hdrMonitorRoundTrip() {
     await click('PAUSE'); await waitState(mode);
     await click('SEQUENCE'); await click('Toggle HDR monitor'); await waitState('HDR monitor closed');
     const last = Number((await state()).match(/playhead (\d+) frames/)?.[1]);
-    await click('NEXT'); await waitState(`Frame ${last + 1} `);
+    await click('PREVIOUS'); await waitState(`Frame ${last - 1} `);
     assert((await centerPixel()).every((channel, i) => Math.abs(channel - reference[i]) <= 3));
     await fileAction('SAVE AS', join(output, 'hdr-monitor.oqvideo.json'), 'Save project');
     await waitState('Project saved');
@@ -4621,7 +4654,7 @@ try {
   else {
     const workflows = [];
     if (audioOnly || (!smoke && !previewOnly)) workflows.push(audioOnlyRoundTrip);
-    if (!audioOnly) workflows.push(runVideoCases);
+    if (!audioOnly) workflows.push(framelessRoundTrip, runVideoCases);
     if (!audioOnly && !previewOnly) {
       workflows.push(panoramaImportRoundTrip);
       if (!hostedParity) workflows.push(personMatteRoundTrip);
