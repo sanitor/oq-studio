@@ -361,6 +361,8 @@ function graphFor(data, name) { return clipFor(data, name).pipeline.graph; }
 const CORRECTOR_EXPOSURE = 'Corrector Exposure (stops)';
 const correctorNode = (data, id) => graphFor(data, redName).nodes.find(node => node.id === id);
 async function correctorValue(value) {
+  // Commands such as reset and cancel can leave the input outside a short inspector's UI tree.
+  await revealInspector(CORRECTOR_EXPOSURE);
   await client.waitFor(async () => {
     try {
       const inputs = await client.byLabel(CORRECTOR_EXPOSURE, { role: 'TextInput', visible: false });
@@ -665,8 +667,6 @@ async function runVideoCases() {
     await toggle('Primaries enabled', true); await waitColor('dim-green');
     await client.activate(await enabledControl('Reset Primaries', 'Button'));
     await idle();
-    // Reset is at the top of the scroll area. Short windows omit the offscreen input from the UI tree.
-    await revealInspector(CORRECTOR_EXPOSURE);
     await correctorValue(0); await waitColor('green');
     await click('UNDO'); await correctorValue(-2); await waitColor('dim-green');
     const beforeCancel = await save();
