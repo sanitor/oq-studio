@@ -64,14 +64,16 @@ async function launch(path, extraArgs = []) {
   if (path && hosted) await fileAction('OPEN', path, 'Open project');
 }
 async function button(label, { visible = true } = {}) {
-  for(let retry=0;retry<6;retry++){
-    try{
-      const items=await client.byLabel(label,{role:'Button',visible});
-      assert(items.length>0,`Missing button ${label}`);
-      assert(items.length===1||label==='IMPORT',`Ambiguous button ${label}`);
+  return client.waitFor(async () => {
+    try {
+      const items = await client.byLabel(label, { role: 'Button', visible });
+      assert(items.length <= 1 || label === 'IMPORT', `Ambiguous button ${label}`);
       return items[0];
-    }catch(error){if(!/destroyed|stale/i.test(error.message)||retry===5)throw error;await delay(30);}
-  }
+    } catch (error) {
+      if (!/destroyed|stale/i.test(error.message)) throw error;
+      return false;
+    }
+  }, { description: `button ${label}` });
 }
 async function click(label) { await client.click(await button(label)); }
 async function activateVisible(label) { await client.activate(await button(label)); }
@@ -413,13 +415,16 @@ async function runVideoCases() {
     await click('ADD CLIP'); await waitState('clips 1');
     await fileAction('IMPORT', blue, 'Import media'); await waitState('assets 2');
     if (!hostedWindows) await waitColor('blue');
-    await click(`Add ${blueName} to timeline`); await waitState('clips 2');
+    await click(hosted ? 'ADD CLIP' : `Add ${blueName} to timeline`);
+    await waitState('clips 2');
     await click('FIT TIMELINE');
     await click('Nodes workspace'); await selectClip(redName);
     await waitNodeCount(2);
     if (!hostedWindows) await snapshot('01-nodes-default-red', 'red');
     originalData = await save(true);
     assert.equal(originalData.schema_version, 27);
+    assert.equal(clipFor(originalData, redName).timeline_start, 0);
+    assert.equal(clipFor(originalData, blueName).timeline_start, 90);
     assert.deepEqual(originalData.tracks.flatMap(track => track.clips).map(clip => [clip.timeline_start, clip.duration]), [[0, 90], [90, 90]]);
   };
   if (hosted) await prepareInputs();
