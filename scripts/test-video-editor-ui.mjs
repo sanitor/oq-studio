@@ -481,8 +481,9 @@ async function invalidExportRangeRoundTrip(rangeProject) {
    assert.equal((await rangeStart()).accessibleValue, '0');
    const duration = Number((await rangeEnd()).accessibleValue);
    assert.equal(duration, expectedDuration);
-   const path = join(output, 'invalid-range.mp4');
-   const filesBefore = (await readdir(output)).sort();
+   const directory = join(output, 'invalid-range-delivery');
+   await mkdir(directory, { recursive: true });
+   const path = join(directory, 'invalid-range.mp4');
    await client.setValue(await client.find({ label: 'File path', role: 'TextInput' }), path);
    await client.setValue(await rangeStart(), 'bad');
    await click('Export MP4'); await waitState('Export frame values must be non-negative integers');
@@ -494,7 +495,7 @@ async function invalidExportRangeRoundTrip(rangeProject) {
    await client.setValue(await rangeEnd(), String(duration + 1));
    await click('Export MP4'); await waitState('Export range must satisfy');
    assert.equal((await rangeEnd()).accessibleValue, String(duration + 1));
-   assert.deepEqual((await readdir(output)).sort(), filesBefore);
+   assert.deepEqual(await readdir(directory), [], 'Invalid export must not create an output or a temporary file');
    await click('Cancel');
    await click('EXPORT');
    assert.equal((await rangeStart()).accessibleValue, '0');

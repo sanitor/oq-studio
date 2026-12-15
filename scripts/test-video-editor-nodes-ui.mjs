@@ -643,12 +643,28 @@ async function runVideoCases() {
     assert.deepEqual(graphFor(graded, blueName), graphFor(originalData, blueName));
   }, { core: true });
   await step('Native bypass, stage reset, cancellation and wheel drag retain one-gesture history', async () => {
-    await client.click(await revealInspector('Corrector enabled', 'Checkbox')); await snapshot('24-native-corrector-bypass', 'green');
+    const idle = () => client.waitFor(async () => !(await state()).includes('Pipeline preparation in progress'),
+      { description: 'Corrector configuration finishes preparing' });
+    const enabledControl = (label, role) => client.waitFor(async () => {
+      const item = await revealInspector(label, role);
+      return item.accessibleEnabled && item;
+    }, { description: `enabled Corrector control ${label}` });
+    const toggle = async (label, expected) => {
+      await idle();
+      await client.activate(await enabledControl(label, 'Checkbox'));
+      await client.waitFor(async () => {
+        const [item] = await client.byLabel(label, { role: 'Checkbox', visible: false });
+        return item?.accessibleEnabled && Boolean(item.accessibleChecked) === expected;
+      }, { description: `${label} commits to ${expected}` });
+      await idle();
+    };
+    await toggle('Corrector enabled', false); await snapshot('24-native-corrector-bypass', 'green');
     assert.equal(correctorNode(await save(), correctorId).data.colorCorrector.enabled, false);
-    await client.click(await revealInspector('Corrector enabled', 'Checkbox')); await waitColor('dim-green');
-    await client.click(await revealInspector('Primaries enabled', 'Checkbox')); await waitColor('green');
-    await client.click(await revealInspector('Primaries enabled', 'Checkbox')); await waitColor('dim-green');
-    await client.activate(await revealInspector('Reset Primaries', 'Button')); await correctorValue(0); await waitColor('green');
+    await toggle('Corrector enabled', true); await waitColor('dim-green');
+    await toggle('Primaries enabled', false); await waitColor('green');
+    await toggle('Primaries enabled', true); await waitColor('dim-green');
+    await client.activate(await enabledControl('Reset Primaries', 'Button'));
+    await correctorValue(0); await waitColor('green');
     await click('UNDO'); await correctorValue(-2); await waitColor('dim-green');
     const beforeCancel = await save();
     const input = await revealInspector(CORRECTOR_EXPOSURE);
