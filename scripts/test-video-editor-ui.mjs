@@ -2084,7 +2084,7 @@ async function runVideoCases() {
      Math.floor((x - preview.size.width * 0.35) * scaleX),
      Math.floor((y - preview.size.height * 0.18) * scaleY),
      Math.ceil((x + preview.size.width * 0.35) * scaleX),
-     Math.ceil((y + preview.size.height * 0.18) * scaleY)) > 200;
+     Math.ceil((y + preview.size.height * 0.18) * scaleY)) > 200 * Math.min(1, scaleX * scaleY);
  };
  await step('Add and edit a title over video, reopen it and verify exact MP4 frames', async () => {
    const fixture = JSON.parse(await readFile(multiProject, 'utf8'));
@@ -2203,7 +2203,7 @@ async function runVideoCases() {
    const { x, y } = center(preview);
    return whitePixels(png.pixels, png.width, png.channels,
      Math.floor((x - 100 * fit) * sx), Math.floor((y + 45 * fit) * sy),
-     Math.ceil((x + 100 * fit) * sx), Math.ceil((y + 79 * fit) * sy), 210) > 35;
+     Math.ceil((x + 100 * fit) * sx), Math.ceil((y + 79 * fit) * sy), 210) > 35 * Math.min(1, sx * sy);
  }, { description: 'white subtitle glyphs near the bottom of the program preview' });
  await step('Author and import multiline subtitles and burn in only their scheduled MP4 frames', async () => {
    const fixture = JSON.parse(await readFile(join(output, 'title-seed.oqvideo.json'), 'utf8'));
