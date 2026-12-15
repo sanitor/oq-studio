@@ -35,12 +35,16 @@ pub(crate) fn run(
     cancel: &Arc<AtomicBool>,
     progress: &Mutex<(String, Option<Phase>)>,
 ) -> Result<bool, String> {
-    if path.exists() {
-        return Err("Export target already exists".into());
-    }
     let master = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"));
+    if path.exists() {
+        return Err(if master {
+            "Output already exists".into()
+        } else {
+            "Export target already exists".into()
+        });
+    }
     let format = if master { "ProRes" } else { "MP4" };
     let hdr = !master && options.color != ExportColor::Sdr;
     if hdr {

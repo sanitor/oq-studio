@@ -3674,11 +3674,14 @@ async function runVideoCases() {
        { description: `selected ${label}` });
    };
    assert.equal((await choice()).accessibleValue, 'Auto (metadata)');
-   await check(114, 120);
+   // The hosted input has range-expanded RGB. The native surface also
+   // transfers BT.709 into the SDR display curve before showing Auto.
+   const autoLevel = hostedParity ? [100, 106] : [114, 120];
+   await check(...autoLevel);
    await select(['\uf701'], 'Sony S-Log3 / S-Gamut3.Cine'); await check(105, 112);
    await select(['\uf701'], 'Sony S-Log3 / S-Gamut3'); await check(105, 112);
    await select(['\uf701'], 'Sony S-Log2 / S-Gamut'); await check(129, 138);
-   await select(['\uf700','\uf700','\uf700'], 'Auto (metadata)'); await check(114, 120);
+   await select(['\uf700','\uf700','\uf700'], 'Auto (metadata)'); await check(...autoLevel);
    await select(['\uf701'], 'Sony S-Log3 / S-Gamut3.Cine');
    assert.match((await assetCard('sony-log-reference.mp4')).accessibleDescription, /S-Gamut3.Cine \(override\)/);
    const project = join(output, 'sony-input.oqvideo.json');

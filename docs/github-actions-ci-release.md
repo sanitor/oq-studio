@@ -13,6 +13,8 @@
 
 桌面 CI 在 Windows 和 macOS 执行同一套原生窗口用例，覆盖时间线、素材管理、音频、调色、节点、预览像素和交付。托管构建用软件编解码接入 Studio 的时间线和 GPU 合成，使用独立的 FFmpeg 解码交付文件并核对帧、音频采样和色彩元数据。桌面单测也用合成静帧运行预览和播放调度用例。
 
+桌面覆盖审计读取时间线和节点套件的实际结果。每个桌面平台必须通过与 iOS 托管配置共享的 133 个场景。iOS 的移动工作区流程和触屏枚举控件另由移动套件验收。
+
 iOS 模拟器选择 135 条 E2E，Android x86_64 模拟器选择 131 条。两端有 14 条需要真机编解码能力、相机原片或模型。Android 托管配置还需要在真机验收 4 条 Main10 交付用例。Android 的 PQ 曝光与 Sony Log 解释用例使用模拟器可解码的 8-bit 测试码值，核对实际预览、撤销和重开后的色彩结果。移动报告记录每条实际结果和未执行原因。覆盖审计核对桌面 148 条用例均有移动适配，另有 1 条移动专项。日志和截图保留 7 天。
 
 Windows 和 Android 托管 E2E 可以在测试构建中使用软件图形适配器。Android 托管 APK 使用系统 MediaCodec 软件实现运行视频用例。生产编解码、硬件表面直通、真实 HDR 显示和设备性能由硬件套件验收。Android 发布使用签名 ARM64 APK，iOS 发布使用独立的 ARM64 真机编译和签名。移动模拟器运行 Rust 测试默认集合，带有 `#[ignore]` 的硬件及额外素材用例由专项验收执行。 [GitHub 托管镜像](https://github.com/actions/runner-images) · [Android 模拟器加速](https://developer.android.com/studio/run/emulator-commandline)
