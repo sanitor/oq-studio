@@ -910,8 +910,11 @@ async function runVideoCases() {
       const scale = window.scaleFactor || 1;
       const sx = image.width / (window.size.width / scale), sy = image.height / (window.size.height / scale);
       const y = Math.floor((viewer.absolutePosition.y + viewer.size.height / 2) * sy);
+      // The fixture uses a 16:9 canvas fitted inside the monitor, which can be letterboxed.
+      const frameWidth = Math.min(viewer.size.width, viewer.size.height * 16 / 9);
+      const frameLeft = viewer.absolutePosition.x + (viewer.size.width - frameWidth) / 2;
       const colors = [0.25, 0.75].map(fraction => {
-        const x = Math.floor((viewer.absolutePosition.x + viewer.size.width * fraction) * sx);
+        const x = Math.floor((frameLeft + frameWidth * fraction) * sx);
         const at = (y * image.width + x) * image.channels;
         const [r, g, b] = image.pixels.subarray(at, at + 3);
         return r > 220 && g < 30 && b < 30 ? 'red' : r < 35 && g > 220 && b > 220 ? 'cyan' : 'other';
