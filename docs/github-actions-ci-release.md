@@ -11,7 +11,9 @@
 | iOS | 模拟器目标的 Rust 单测、原生 App E2E | GitHub 托管 Apple Silicon 和 iPhone Simulator |
 | Android | x86_64 目标的 Rust 单测、原生 APK E2E | GitHub 托管 Ubuntu、Android 35 AVD、KVM 和 Lavapipe |
 
-桌面 E2E 验证空项目的导出限制、序列设置、保存及重新打开。移动 E2E 复用用例目录中的序列设置。iOS 另验收无素材标题编辑、撤销及导出，Android 另验收静帧分割、撤销及导出参数校验。审计核对桌面 148 个用例均有移动适配，另登记 1 个移动交互专项。Actions 中的 E2E 报告记录实际执行结果，日志和截图保留 7 天。
+桌面 CI 在 Windows 跑 5 条 E2E，在 macOS 跑 6 条。两端都验收项目保存和重开、导出参数校验、崩溃恢复及历史版本。macOS 还验证静帧节点效果和重开后的渲染结果。桌面单测用合成静帧运行原先跳过的 8 条预览和播放调度测试。原有硬件入口使用视频素材。
+
+iOS 模拟器默认跑 135 条 E2E。当前跳过需要真机的 6 条和依赖外部相机原片或模型的 8 条。Android x86_64 模拟器跑 24 条，覆盖导入、时间线手势、恢复、导出校验、节点和调色控件。移动报告记录每条实际结果、未执行状态和原因。覆盖审计核对桌面 148 条用例均有移动适配，另有 1 条移动专项。日志和截图保留 7 天。
 
 Windows 和 Android 托管 E2E 可以在测试构建中使用软件图形适配器。Windows 托管测试验证窗口交互和项目持久化，GPU 预览由硬件套件验收。Android 模拟器 APK 仅供测试。发布使用签名的 ARM64 APK 和完整的安卓编解码组件。iOS 发布使用独立的 ARM64 真机编译和签名。移动模拟器运行 Rust 测试默认集合，带有 `#[ignore]` 的硬件及额外素材用例由专项验收执行。 [GitHub 托管镜像](https://github.com/actions/runner-images) · [Android 模拟器加速](https://developer.android.com/studio/run/emulator-commandline)
 

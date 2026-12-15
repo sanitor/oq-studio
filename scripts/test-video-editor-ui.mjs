@@ -460,6 +460,104 @@ async function proxyCacheAndCancellation() {
  });
 }
 
+const positions = async name => (await timeline(name)).map(clip => {
+  const [, start, duration] = /Timeline start (\d+) frames; duration (\d+) frames/.exec(clip.accessibleDescription);
+  return [Number(start), Number(duration)];
+}).sort(([start], [other]) => start - other);
+const rangeStart = () => client.find({ label: 'Export start frame', role: 'TextInput' });
+const rangeEnd = () => client.find({ label: 'Export end frame (exclusive)', role: 'TextInput' });
+async function invalidExportRangeRoundTrip(rangeProject) {
+ await step('Reject invalid export frames and preserve drafts until cancellation', async () => {
+   await launch(rangeProject);
+   if (!rangeProject) await click('Add title');
+   const expectedDuration = rangeProject ? 110 : 90;
+   await waitState(rangeProject ? 'clips 2' : 'clips 1');
+   await click('EXPORT');
+   assert.equal((await rangeStart()).accessibleValue, '0');
+   const duration = Number((await rangeEnd()).accessibleValue);
+   assert.equal(duration, expectedDuration);
+   const path = join(output, 'invalid-range.mp4');
+   const filesBefore = (await readdir(output)).sort();
+   await client.setValue(await client.find({ label: 'File path', role: 'TextInput' }), path);
+   await client.setValue(await rangeStart(), 'bad');
+   await click('Export MP4'); await waitState('Export frame values must be non-negative integers');
+   assert.equal((await rangeStart()).accessibleValue, 'bad');
+   await client.setValue(await rangeStart(), '22');
+   await client.setValue(await rangeEnd(), '22');
+   await click('Export MP4'); await waitState('Export range must satisfy');
+   assert.equal((await rangeEnd()).accessibleValue, '22');
+   await client.setValue(await rangeEnd(), String(duration + 1));
+   await click('Export MP4'); await waitState('Export range must satisfy');
+   assert.equal((await rangeEnd()).accessibleValue, String(duration + 1));
+   assert.deepEqual((await readdir(output)).sort(), filesBefore);
+   await click('Cancel');
+   await click('EXPORT');
+   assert.equal((await rangeStart()).accessibleValue, '0');
+   assert.equal((await rangeEnd()).accessibleValue, String(duration));
+   await click('Cancel');
+   if (!rangeProject) {
+     await click('UNDO');
+     await waitState('clips 0');
+   }
+   await close();
+ });
+}
+async function recoveryRoundTrip() {
+ const recoveryFiles = async () => (await readdir(join(output, 'recovery')))
+   .filter(name => name.endsWith('.recovery.oqvideo.json'));
+ const abruptExit = async () => {
+   assert(child.kill('SIGKILL'), 'The editor was still running before forced termination');
+   const exit = await exited;
+   if (process.platform === 'win32') assert(exit.signal === 'SIGKILL' || (exit.code !== null && exit.code !== 0));
+   else assert.deepEqual(exit, { code: null, signal: 'SIGKILL' });
+   child = undefined;
+ };
+ await step('Recover an unsaved edit after killing the native editor', async () => {
+   await launch(); await waitState('clips 0');
+   await click('Add title'); await waitState('clips 1');
+   await waitState('Recovery snapshot saved');
+   assert.equal((await recoveryFiles()).length, 1);
+   await abruptExit();
+
+   await launch(); await waitState('clips 0');
+   await click('Recover autosave');
+   await waitState('Recovered an editable copy');
+   assert((await state()).includes('clips 1'));
+   assert.deepEqual(await positions('Title'), [[0, 90]]);
+   const saved = join(output, 'recovered.oqvideo.json');
+   await fileAction('SAVE AS', saved, 'Save project'); await waitState('Project saved');
+   assert.deepEqual(await recoveryFiles(), []);
+   await close();
+
+   await launch(saved); await waitState('clips 1');
+   assert.deepEqual(await positions('Title'), [[0, 90]]);
+   assert.equal(Boolean((await buttons('SAVE'))[0].accessibleEnabled), false);
+   assert.equal(Boolean((await buttons('Recover autosave'))[0].accessibleEnabled), false);
+   await close();
+ }, { core: true });
+ await step('Open the previous saved version as a copy and discard a separate autosave', async () => {
+   const path = join(output, 'recover-history.oqvideo.json');
+   await launch(); await waitState('clips 0');
+   await click('Add title'); await waitState('clips 1');
+   await fileAction('SAVE AS', path, 'Save project'); await waitState('Project saved');
+   await click('Add title'); await waitState('clips 2');
+   await click('SAVE'); await waitState('Project saved');
+   await click('Previous version'); await waitState('Recovered an editable copy');
+   assert((await state()).includes('clips 1'));
+   const saved = JSON.parse(await readFile(path, 'utf8'));
+   assert.equal(saved.data.tracks.flatMap(track => track.clips).length, 2);
+   await waitState('Recovery snapshot saved');
+   await abruptExit();
+
+   await launch(path); await waitState('clips 2');
+   await click('Discard autosave'); await waitState('Recovery snapshot discarded');
+   assert.deepEqual(await recoveryFiles(), []);
+   assert.equal(Boolean((await buttons('Recover autosave'))[0].accessibleEnabled), false);
+   assert.equal(Boolean((await buttons('Discard autosave'))[0].accessibleEnabled), false);
+   assert((await state()).includes('clips 2'));
+   await close();
+ });
+}
 async function runVideoCases() {
  await step('Empty native window',async()=>{await launch();await waitState('assets 0; clips 0');await click('EXPORT');await waitState('Add media to the timeline before exporting');if (captureSnapshots) await snapshot('01-empty');}, { core: true });
  if (!ciUiOnly) await step('Frameless window controls follow configuration and maximize/restore',async()=>{
@@ -913,8 +1011,6 @@ async function runVideoCases() {
    await close();
  });
  const rangeProject = join(output, 'range-seed.oqvideo.json');
- const rangeStart = () => client.find({ label: 'Export start frame', role: 'TextInput' });
- const rangeEnd = () => client.find({ label: 'Export end frame (exclusive)', role: 'TextInput' });
  const exportRange = async (path, start, end) => {
    await click('EXPORT');
    await client.setValue(await rangeStart(), String(start));
@@ -967,33 +1063,7 @@ async function runVideoCases() {
    assert(amplitude(samples, 0.34, 880) > 0.04, 'the independent WAV starts at the correct offset in the output');
    await close();
  }, { core: true });
- await step('Reject invalid export frames and preserve drafts until cancellation', async () => {
-   await launch(rangeProject); await waitState('clips 2');
-   await click('EXPORT');
-   assert.equal((await rangeStart()).accessibleValue, '0');
-   const duration = Number((await rangeEnd()).accessibleValue);
-   assert.equal(duration, 110);
-   const path = join(output, 'invalid-range.mp4');
-   const filesBefore = (await readdir(output)).sort();
-   await client.setValue(await client.find({ label: 'File path', role: 'TextInput' }), path);
-   await client.setValue(await rangeStart(), 'bad');
-   await click('Export MP4'); await waitState('Export frame values must be non-negative integers');
-   assert.equal((await rangeStart()).accessibleValue, 'bad');
-   await client.setValue(await rangeStart(), '22');
-   await client.setValue(await rangeEnd(), '22');
-   await click('Export MP4'); await waitState('Export range must satisfy');
-   assert.equal((await rangeEnd()).accessibleValue, '22');
-   await client.setValue(await rangeEnd(), String(duration + 1));
-   await click('Export MP4'); await waitState('Export range must satisfy');
-   assert.equal((await rangeEnd()).accessibleValue, String(duration + 1));
-   assert.deepEqual((await readdir(output)).sort(), filesBefore);
-   await click('Cancel');
-   await click('EXPORT');
-   assert.equal((await rangeStart()).accessibleValue, '0');
-   assert.equal((await rangeEnd()).accessibleValue, String(duration));
-   await click('Cancel');
-   await close();
- });
+ await invalidExportRangeRoundTrip(rangeProject);
  await step('Ignore audio sources wholly outside the export range', async () => {
    const fixture = JSON.parse(await readFile(rangeProject, 'utf8'));
    fixture.data.assets.find(asset => asset.name === 'independent-tone.wav').path = 'missing-scheduled-audio.wav';
@@ -1015,10 +1085,6 @@ async function runVideoCases() {
  const timingProject = join(output, 'timing.oqvideo.json');
  const outgoing = 'timing-blue.mp4';
  const incoming = 'linked-tone.mp4';
- const positions = async (name) => (await timeline(name)).map(clip => {
-   const [, start, duration] = /Timeline start (\d+) frames; duration (\d+) frames/.exec(clip.accessibleDescription);
-   return [Number(start), Number(duration)];
- }).sort(([start], [other]) => start - other);
  const sourceSetup = async (name, locked) => {
    const seed = JSON.parse(await readFile(audioProject, 'utf8'));
    const [video] = seed.data.tracks;
@@ -3206,58 +3272,7 @@ async function runVideoCases() {
    assert.equal(Number((await clipControl('Source in')).accessibleValue), asset.start_pts + second);
    await close();
  }, { core: true });
- const recoveryFiles = async () => (await readdir(join(output, 'recovery')))
-   .filter(name => name.endsWith('.recovery.oqvideo.json'));
- const abruptExit = async () => {
-   child.kill('SIGKILL');
-   assert.deepEqual(await exited, { code: null, signal: 'SIGKILL' });
-   child = undefined;
- };
- await step('Recover an unsaved edit after killing the native editor', async () => {
-   await launch(); await waitState('clips 0');
-   await click('Add title'); await waitState('clips 1');
-   await waitState('Recovery snapshot saved');
-   assert.equal((await recoveryFiles()).length, 1);
-   await abruptExit();
-
-   await launch(); await waitState('clips 0');
-   await click('Recover autosave');
-   await waitState('Recovered an editable copy');
-   assert((await state()).includes('clips 1'));
-   assert.deepEqual(await positions('Title'), [[0, 90]]);
-   const saved = join(output, 'recovered.oqvideo.json');
-   await fileAction('SAVE AS', saved, 'Save project'); await waitState('Project saved');
-   assert.deepEqual(await recoveryFiles(), []);
-   await close();
-
-   await launch(saved); await waitState('clips 1');
-   assert.deepEqual(await positions('Title'), [[0, 90]]);
-   assert.equal(Boolean((await buttons('SAVE'))[0].accessibleEnabled), false);
-   assert.equal(Boolean((await buttons('Recover autosave'))[0].accessibleEnabled), false);
-   await close();
- }, { core: true });
- await step('Open the previous saved version as a copy and discard a separate autosave', async () => {
-   const path = join(output, 'recover-history.oqvideo.json');
-   await launch(); await waitState('clips 0');
-   await click('Add title'); await waitState('clips 1');
-   await fileAction('SAVE AS', path, 'Save project'); await waitState('Project saved');
-   await click('Add title'); await waitState('clips 2');
-   await click('SAVE'); await waitState('Project saved');
-   await click('Previous version'); await waitState('Recovered an editable copy');
-   assert((await state()).includes('clips 1'));
-   const saved = JSON.parse(await readFile(path, 'utf8'));
-   assert.equal(saved.data.tracks.flatMap(track => track.clips).length, 2);
-   await waitState('Recovery snapshot saved');
-   await abruptExit();
-
-   await launch(path); await waitState('clips 2');
-   await click('Discard autosave'); await waitState('Recovery snapshot discarded');
-   assert.deepEqual(await recoveryFiles(), []);
-   assert.equal(Boolean((await buttons('Recover autosave'))[0].accessibleEnabled), false);
-   assert.equal(Boolean((await buttons('Discard autosave'))[0].accessibleEnabled), false);
-   assert((await state()).includes('clips 2'));
-   await close();
- });
+ await recoveryRoundTrip();
  await step('Track names, button reordering, deletion and explicit show update the editor', async () => {
    await launch(multiProject); await waitState('clips 2');
    await enter(await findInput('Name of Video 2'), 'Spare');
@@ -4448,7 +4463,11 @@ async function djiPanoramaRoundTrip() {
 }
 
 try {
-  if (ciUiOnly) await runVideoCases();
+  if (ciUiOnly) {
+    await runVideoCases();
+    await invalidExportRangeRoundTrip();
+    await recoveryRoundTrip();
+  }
   else if (mobileOnly) await mobileWorkspaceRoundTrip();
   else if (gradeWorkflowOnly) {
     await polygonMaskRoundTrip();

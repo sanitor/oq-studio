@@ -19,6 +19,7 @@ open_quartz = { path = "vendor/open_quartz" }
 
 [features]
 ui-automation = ["slint/mcp"]
+test-still-preview = []
 android-app = ["slint/backend-android-activity-06"]
 
 [lib]

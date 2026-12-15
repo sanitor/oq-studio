@@ -3662,7 +3662,10 @@ mod native_dialog_tests {
     }
 
     #[test]
-    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
+    #[cfg_attr(
+        all(any(target_os = "macos", windows), not(feature = "test-still-preview")),
+        ignore = "requires native hardware video playback"
+    )]
     fn worker_owns_playback_clock_and_clip_cuts_but_exact_seek_supersedes() {
         let (preview, _configuration, _) = PreviewBridge::new().unwrap();
         let backend = preview.backend.clone();

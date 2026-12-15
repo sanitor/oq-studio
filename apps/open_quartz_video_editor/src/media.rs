@@ -291,7 +291,7 @@ pub(crate) fn test_visual_asset(
     video_fixture: &str,
     gray: u8,
 ) -> (Option<tempfile::TempDir>, MediaAsset) {
-    if cfg!(any(target_os = "macos", windows)) {
+    if cfg!(all(any(target_os = "macos", windows), not(feature = "test-still-preview"))) {
         configure_runtime().unwrap();
         return (None, probe(&test_fixture(video_fixture)).unwrap());
     }

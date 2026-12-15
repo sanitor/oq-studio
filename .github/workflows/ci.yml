@@ -37,7 +37,9 @@ jobs:
           'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> $env:GITHUB_ENV
       - run: npm ci
       - run: npm run test:video-editor:mobile:ui -- --audit
-      - run: npm run test:video-editor:portable
+      - run: npm run test:video-editor:portable -- --still-preview
+        env:
+          OPEN_QUARTZ_CI_SOFTWARE_RENDERING: '1'
       - name: Run native window E2E
         run: node scripts/video-editor.mjs test-ui-ci
         env:
@@ -46,13 +48,15 @@ jobs:
         if: always()
         with:
           name: e2e-desktop-${{ matrix.os }}
-          path: test-results/phase6/ui-ci-ui-*/
+          path: |
+            test-results/phase6/ui-ci-ui-*/
+            test-results/clip-pipeline/nodes-ui-still-only-*/
           retention-days: 7
 
   ios:
     name: iOS simulator tests
     runs-on: macos-26
-    timeout-minutes: 70
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

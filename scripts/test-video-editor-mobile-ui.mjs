@@ -15,11 +15,12 @@ import { openIosDevice } from './video-editor-ios-device.mjs';
 
 const [target, device, artifact, ...caseArgs] = process.argv.slice(2);
 const auditOnly = target === '--audit' && !device;
+const hosted = caseArgs.length === 1 && caseArgs[0] === '--hosted';
 if (!auditOnly && (!['ios', 'ios-device', 'android'].includes(target) || !device || !artifact ||
-    caseArgs.length % 2 || caseArgs.some((arg, index) => index % 2 ? !arg : arg !== '--case'))) {
-  throw Error('Usage: test-video-editor-mobile-ui.mjs --audit | <ios|ios-device|android> <device> <artifact> [--case "exact case title"]...');
+    (hosted ? target === 'ios-device' : caseArgs.length % 2 || caseArgs.some((arg, index) => index % 2 ? !arg : arg !== '--case')))) {
+  throw Error('Usage: test-video-editor-mobile-ui.mjs --audit | <ios|ios-device|android> <device> <artifact> [--hosted | --case "exact case title"...]');
 }
-const selectedCases = new Set(caseArgs.filter((_, index) => index % 2));
+const selectedCases = new Set(hosted ? [] : caseArgs.filter((_, index) => index % 2));
 const platform = target === 'ios-device' ? 'ios' : target;
 const simulator = target === 'ios';
 const simulatorVideo = simulator && process.env.OPEN_QUARTZ_SIMULATOR_VIDEO_DECODE !== '0';
@@ -6831,6 +6832,59 @@ const cases = [
   }],
 ];
 
+// These scenarios require camera originals or models that are not checked in.
+const hostedIosMissingFixtures = new Set([
+  'DJI OSV plays on its own without an LRF',
+  'DJI OSV stitches both lens tracks and switches to its camera proxy',
+  'DJI LRF can be imported first and remains playable with its saved OSV offline',
+  'X4 first frame uses the two native tracks and no transcoded working file',
+  'X4 LRV stays paired to the original, preserves orientation, and exports from the original',
+  'X4 projection controls and monitor drag save typed values',
+  'Transcribe real speech locally, seek by text and export the rough cut captions',
+  'Composite a resident Person Matte across cuts, reopen and decode the export',
+]);
+
+// The x86_64 AVD can exercise editing and GPU compositing with generated stills.
+// Video paths may require physical MediaCodec or ARM64 delivery components.
+const hostedAndroidCases = new Set([
+  'Panoramic original cannot become a one-lens media card',
+  'Standalone proxy cannot become a packed dual-fisheye clip',
+  'Malformed camera media leaves the normal import and timeline intact',
+  'Recover an unsaved edit after killing the native editor',
+  'Open the previous saved version as a copy and discard a separate autosave',
+  'Sequence settings',
+  'Split at frame45, lift and undo',
+  'Move with one undo/redo; black gap',
+  'Trim both edges with actual gestures',
+  'Inspector overlap rejection leaves clip unchanged',
+  'Cancel active drag with Escape',
+  'Drag a track header to reorder, hide and undo without moving clip timing',
+  'Viewer grips resize and drag the overlay with one undo per gesture',
+  'Monitor picking, rotation, transform properties, and reset reach actual output',
+  'Cross-track drag keeps clip identity and a locked target rejects drops',
+  'Track names, button reordering, deletion and explicit show update the editor',
+  'Reject a corrupt still and relink an image by its original content',
+  'Reject invalid or conflicting subtitles without changing the edit',
+  'Export validates paths and preserves existing destinations',
+  'Reject invalid export frames and preserve drafts until cancellation',
+  'Create, rename, duplicate and reopen independent sequences sharing one media library',
+  'The same clip graph applies an effect to a still image and survives reopening',
+  'Fuzzy node search filters tiles, shows empty results, and clears',
+  'Client presentation override and typed Corrector controls preserve render values',
+]);
+const hostedIosRequiresDevice = new Set([
+  ...iPhoneOnly.keys(),
+  'Exchange OTIO cuts and linked audio, relink originals, and render a ProRes master',
+]);
+
+function hostedCases(platform, registered) {
+  for (const title of [...hostedAndroidCases, ...hostedIosMissingFixtures, ...hostedIosRequiresDevice]) {
+    assert(registered.has(title), `Unknown hosted E2E case: ${title}`);
+  }
+  if (platform === 'android') return hostedAndroidCases;
+  return [...registered].filter(title => !hostedIosMissingFixtures.has(title) && !hostedIosRequiresDevice.has(title));
+}
+
 function cleanup() {
   if (iosDevice) {
     iosDevice.close();
@@ -6900,13 +6954,26 @@ function registerCases() {
 if (auditOnly) {
   const registered = registerCases();
   console.log(JSON.stringify({ desktopCovered: registered.size - mobileOnly.size, mobileOnly: mobileOnly.size,
+    hostedIos: hostedCases('ios', registered).length, hostedAndroid: hostedCases('android', registered).size,
     missing: [...desktopCases].sort() }, null, 2));
   if (desktopCases.size) process.exitCode = 1;
   process.exit();
 }
 
 try {
-  for (const title of registerCases()) report.cases.push({ title, status: 'not-run' });
+  const registered = registerCases();
+  if (hosted) {
+    for (const title of hostedCases(platform, registered)) selectedCases.add(title);
+    report.profile = 'github-hosted';
+    report.selectedCount = selectedCases.size;
+    console.log(`[${platform}] Running ${selectedCases.size} of ${registered.size} registered E2E scenarios on the hosted runner`);
+  }
+  for (const title of registered) {
+    const reason = hosted && !selectedCases.has(title) && (platform === 'android'
+      ? 'Outside the Android AVD profile'
+      : hostedIosMissingFixtures.has(title) ? 'Requires external test media or model' : 'Requires a physical iOS device');
+    report.cases.push({ title, status: 'not-run', ...(reason ? { reason } : {}) });
+  }
   for (const title of iPhoneOnly.keys()) {
     assert(cases.some(([registered]) => registered === title), `Unknown iPhone-only case: ${title}`);
   }

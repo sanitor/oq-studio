@@ -60,7 +60,8 @@ if (mode === 'test' || mode === 'test-portable') {
     env.OPEN_QUARTZ_TEST_FFMPEG_PATH = installer.path;
   }
   const hardware = mode === 'test' ? ['--include-ignored'] : [];
-  await run('cargo', ['test', '--locked', '--manifest-path', manifest, '--', '--test-threads=1', ...hardware], env);
+  const preview = mode === 'test-portable' && args.includes('--still-preview') ? ['--features', 'test-still-preview'] : [];
+  await run('cargo', ['test', '--locked', '--manifest-path', manifest, ...preview, '--', '--test-threads=1', ...hardware], env);
 
 }
 if(mode==='build')await run('cargo',['build','--locked','--release','--manifest-path',manifest],env);
@@ -101,6 +102,7 @@ if (uiModes.includes(mode)) {
   const binary = join(root, 'apps/open_quartz_video_editor/target/debug', editorExecutable);
   if (mode === 'test-ui-ci') {
     await run(process.execPath, ['scripts/test-video-editor-ui.mjs', binary, '--ci-ui'], env);
+    if (!windows) await run(process.execPath, ['scripts/test-video-editor-nodes-ui.mjs', binary, '--still-only'], env);
   } else if (mode === 'test-ui-stills') {
     await run(process.execPath, ['scripts/test-video-editor-nodes-ui.mjs', binary, '--still-only'], env);
   } else if (mode === 'test-ui-audio') {

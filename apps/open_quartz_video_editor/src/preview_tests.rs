@@ -32,7 +32,10 @@ mod tests {
         }
     }
     #[test]
-    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
+    #[cfg_attr(
+        all(any(target_os = "macos", windows), not(feature = "test-still-preview")),
+        ignore = "requires native hardware video playback"
+    )]
     fn shared_pipeline_displays_source_black_gaps_and_retains_previous_frame_after_cut() {
         let (mut bridge, _configuration, _) = PreviewBridge::new().unwrap();
         let (_fixture, asset) = crate::media::test_visual_asset("white_h264_high_64x64.mp4", 255);
@@ -94,7 +97,10 @@ mod tests {
         bridge.shutdown();
     }
     #[test]
-    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
+    #[cfg_attr(
+        all(any(target_os = "macos", windows), not(feature = "test-still-preview")),
+        ignore = "requires native hardware video playback"
+    )]
     fn obsolete_seek_is_never_published_as_newer_request_and_offline_is_an_error() {
         let (mut bridge, _configuration, _) = PreviewBridge::new().unwrap();
         let (_fixture, mut asset) = crate::media::test_visual_asset("source-time.mp4", 255);
@@ -189,7 +195,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
+    #[cfg_attr(
+        all(any(target_os = "macos", windows), not(feature = "test-still-preview")),
+        ignore = "requires native hardware video playback"
+    )]
     fn clip_effect_pixels_are_isolated_and_graph_edits_reuse_the_source() {
         let (render, _gpu, _) = create_render_device().unwrap();
         let mut pipeline = FramePipeline::from_render_device(
@@ -318,7 +327,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
+    #[cfg_attr(
+        all(any(target_os = "macos", windows), not(feature = "test-still-preview")),
+        ignore = "requires native hardware video playback"
+    )]
     fn effects_follow_native_size_and_contain_the_actual_upstream_aspect() {
         let (mut bridge, _configuration, _) = PreviewBridge::new().unwrap();
         let (_fixture, asset) = crate::media::test_visual_asset("white_h264_high_64x64.mp4", 255);
@@ -392,7 +404,10 @@ mod tests {
         bridge.shutdown();
     }
     #[test]
-    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
+    #[cfg_attr(
+        all(any(target_os = "macos", windows), not(feature = "test-still-preview")),
+        ignore = "requires native hardware video playback"
+    )]
     fn worker_play_snapshot_reports_progress_and_exact_seek_cancels_its_window() {
         let (mut bridge, _configuration, _) = PreviewBridge::new().unwrap();
         let (_fixture, asset) = crate::media::test_visual_asset("white_h264_high_64x64.mp4", 255);
@@ -443,7 +458,10 @@ mod tests {
         bridge.shutdown();
     }
     #[test]
-    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
+    #[cfg_attr(
+        all(any(target_os = "macos", windows), not(feature = "test-still-preview")),
+        ignore = "requires native hardware video playback"
+    )]
     fn playback_crosses_gap_and_cut_epochs_and_retires_the_exact_last_frame() {
         let (mut bridge, _configuration, _) = PreviewBridge::new().unwrap();
         let (_fixture, asset) = crate::media::test_visual_asset("white_h264_high_64x64.mp4", 255);
@@ -511,7 +529,10 @@ mod tests {
         bridge.shutdown();
     }
     #[test]
-    #[cfg_attr(any(target_os = "macos", windows), ignore = "requires native hardware video playback")]
+    #[cfg_attr(
+        all(any(target_os = "macos", windows), not(feature = "test-still-preview")),
+        ignore = "requires native hardware video playback"
+    )]
     fn layer_sources_keep_independent_identity_and_blend_in_linear_light() {
         let (mut bridge, _, _) = PreviewBridge::new().unwrap();
         let (_fixture, asset) = crate::media::test_visual_asset("white_h264_high_64x64.mp4", 255);
