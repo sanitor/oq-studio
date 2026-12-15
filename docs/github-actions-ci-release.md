@@ -11,11 +11,11 @@
 | iOS | 模拟器目标的 Rust 单测、原生 App E2E | GitHub 托管 Apple Silicon 和 iPhone Simulator |
 | Android | x86_64 目标的 Rust 单测、原生 APK E2E | GitHub 托管 Ubuntu、Android 35 AVD、KVM 和 Lavapipe |
 
-桌面 CI 在 Windows 跑 30 条 E2E，在 macOS 跑 46 条。两端复用原生时间线用例，覆盖拖动、裁切、分割、多轨吸附、标记、素材重连和项目重开。Windows 通过节点图、编译结果及保存后的项目核对节点和着色器编辑，macOS 同时检查调色、合成和预览像素。桌面单测用合成静帧运行原先跳过的 8 条预览和播放调度测试。原有硬件入口使用视频素材。
+桌面 CI 在 Windows 和 macOS 执行同一套原生窗口用例，覆盖时间线、素材管理、音频、调色、节点、预览像素和交付。托管构建用软件编解码接入 Studio 的时间线和 GPU 合成，使用独立的 FFmpeg 解码交付文件并核对帧、音频采样和色彩元数据。桌面单测也用合成静帧运行预览和播放调度用例。
 
-iOS 模拟器默认跑 135 条 E2E。当前跳过需要真机的 6 条和依赖外部相机原片或模型的 8 条。Android x86_64 模拟器跑 52 条，覆盖时间线手势和多轨编辑、长时间线、素材与项目恢复、SRT 导出、节点连线、调色、着色器编译和实际合成像素。Android 托管测试中的这些节点和时间线用例使用合成静帧。移动报告记录每条实际结果和未执行原因。覆盖审计核对桌面 148 条用例均有移动适配，另有 1 条移动专项。日志和截图保留 7 天。
+iOS 模拟器选择 135 条 E2E，Android x86_64 模拟器选择 131 条。两端有 14 条需要真机编解码能力、相机原片或模型。Android 托管配置还需要在真机验收 4 条 Main10 交付用例。Android 的 PQ 曝光与 Sony Log 解释用例使用模拟器可解码的 8-bit 测试码值，核对实际预览、撤销和重开后的色彩结果。移动报告记录每条实际结果和未执行原因。覆盖审计核对桌面 148 条用例均有移动适配，另有 1 条移动专项。日志和截图保留 7 天。
 
-Windows 和 Android 托管 E2E 可以在测试构建中使用软件图形适配器。Windows 托管测试验证窗口交互和项目持久化，GPU 预览由硬件套件验收。Android 模拟器 APK 仅供测试。发布使用签名的 ARM64 APK 和完整的安卓编解码组件。iOS 发布使用独立的 ARM64 真机编译和签名。移动模拟器运行 Rust 测试默认集合，带有 `#[ignore]` 的硬件及额外素材用例由专项验收执行。 [GitHub 托管镜像](https://github.com/actions/runner-images) · [Android 模拟器加速](https://developer.android.com/studio/run/emulator-commandline)
+Windows 和 Android 托管 E2E 可以在测试构建中使用软件图形适配器。Android 托管 APK 使用系统 MediaCodec 软件实现运行视频用例。生产编解码、硬件表面直通、真实 HDR 显示和设备性能由硬件套件验收。Android 发布使用签名 ARM64 APK，iOS 发布使用独立的 ARM64 真机编译和签名。移动模拟器运行 Rust 测试默认集合，带有 `#[ignore]` 的硬件及额外素材用例由专项验收执行。 [GitHub 托管镜像](https://github.com/actions/runner-images) · [Android 模拟器加速](https://developer.android.com/studio/run/emulator-commandline)
 
 ## 完整套件与真机
 

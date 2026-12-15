@@ -28,6 +28,7 @@ public final class HardwareVideoDecoder implements AutoCloseable {
     public final long durationUs;
     public final String codecName;
     public final int hdrTransfer;
+    private final boolean emulatorAvcHdr;
     private final MediaExtractor extractor;
     private final MediaCodec codec;
     private final MediaFormat format;
@@ -93,11 +94,14 @@ public final class HardwareVideoDecoder implements AutoCloseable {
             int transfer = format.getInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
             hdrTransfer = transfer == MediaFormat.COLOR_TRANSFER_ST2084 ? 1
                 : transfer == MediaFormat.COLOR_TRANSFER_HLG ? 2 : 0;
+            String mime = format.getString(MediaFormat.KEY_MIME);
+            emulatorAvcHdr = StudioBuildOptions.EMULATOR_CODECS && hdrTransfer != 0
+                && "video/avc".equals(mime);
             if (hdrTransfer != 0 && Build.VERSION.SDK_INT < 33) {
                 throw new IOException("10-bit hardware preview requires Android 13");
             }
             if (!gpuOutput) {
-                if (hdrTransfer == 0) {
+                if (hdrTransfer == 0 || emulatorAvcHdr) {
                     format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
                 } else {
                     // A hardware component may expose P010 only through its image surface.
@@ -105,7 +109,6 @@ public final class HardwareVideoDecoder implements AutoCloseable {
                         HardwareBuffer.USAGE_CPU_READ_OFTEN);
                 }
             }
-            String mime = format.getString(MediaFormat.KEY_MIME);
             String selectedName = null;
             for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
                 if (info.isEncoder()) continue;
@@ -290,7 +293,7 @@ public final class HardwareVideoDecoder implements AutoCloseable {
     }
 
     private Frame convert(Image image, long ptsUs, MediaFormat outputFormat) throws IOException {
-        int expected = hdrTransfer == 0 ? ImageFormat.YUV_420_888 : ImageFormat.YCBCR_P010;
+        int expected = hdrTransfer == 0 || emulatorAvcHdr ? ImageFormat.YUV_420_888 : ImageFormat.YCBCR_P010;
         if (image.getFormat() != expected) {
             throw new IOException("Unsupported hardware codec image format " + image.getFormat());
         }
@@ -311,7 +314,7 @@ public final class HardwareVideoDecoder implements AutoCloseable {
         Plane y = new Plane(planes[0]), u = new Plane(planes[1]), v = new Plane(planes[2]);
         boolean split10 = hdrTransfer != 0 && y.stride < 2 * crop.right
             && outputFormat.getInteger(MediaFormat.KEY_COLOR_FORMAT, 0) == EXYNOS_SPLIT_10BIT;
-        if (hdrTransfer != 0 && y.stride < 2 * crop.right && !split10) {
+        if (hdrTransfer != 0 && !emulatorAvcHdr && y.stride < 2 * crop.right && !split10) {
             throw new IOException("Hardware decoder exposed an invalid 10-bit row stride");
         }
         byte[] rgba = new byte[Math.multiplyExact(Math.multiplyExact(w, h), 4)];
@@ -323,9 +326,11 @@ public final class HardwareVideoDecoder implements AutoCloseable {
                     // Some Exynos gralloc versions expose only the high bytes
                     // of their split 10-bit NV12 buffer through the public Image
                     // planes. Decode the visible bytes at their actual stride.
-                    int y10 = split10 ? y.atByte(px, py) << 2 : y.at10(px, py);
-                    int cb10 = split10 ? u.atByte(px & ~1, py / 2) << 2 : u.at10(px / 2, py / 2);
-                    int cr10 = split10 ? u.atByte((px & ~1) + 1, py / 2) << 2 : v.at10(px / 2, py / 2);
+                    int y10 = emulatorAvcHdr || split10 ? y.atByte(px, py) << 2 : y.at10(px, py);
+                    int cb10 = emulatorAvcHdr ? u.atByte(px / 2, py / 2) << 2 :
+                        split10 ? u.atByte(px & ~1, py / 2) << 2 : u.at10(px / 2, py / 2);
+                    int cr10 = emulatorAvcHdr ? v.atByte(px / 2, py / 2) << 2 :
+                        split10 ? u.atByte((px & ~1) + 1, py / 2) << 2 : v.at10(px / 2, py / 2);
                     int packed = y10 | (cb10 << 10) | (cr10 << 20) | (full ? (1 << 30) : 0);
                     rgba[offset++] = (byte) packed;
                     rgba[offset++] = (byte) (packed >>> 8);

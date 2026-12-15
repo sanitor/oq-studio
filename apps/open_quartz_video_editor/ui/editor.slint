@@ -1453,8 +1453,9 @@ export component EditorWindow inherits Window {
                 vertical-stretch: 1; min-height: 0px; clip: true;
                 property <length> desktop_gutter: root.mobile_file_dialogs ? 24px : 12px;
                 property <length> desktop_available: max(0px, self.height - self.desktop_gutter);
-                property <length> timeline_min: min(160px, self.desktop_available * 0.42);
-                property <length> timeline_max: max(self.timeline_min, self.desktop_available - min(185px, self.desktop_available * 0.55));
+                property <length> timeline_min: min(160px, self.desktop_available * (root.mobile_file_dialogs ? 0.50 : 0.42));
+                property <length> timeline_max: max(self.timeline_min, self.desktop_available - min(185px,
+                    self.desktop_available * (root.mobile_file_dialogs ? 0.42 : 0.55)));
                 property <length> desktop_timeline: clamp(self.desktop_available * root.wide_timeline_share, self.timeline_min, self.timeline_max);
                 property <length> desktop_top: self.desktop_available - self.desktop_timeline;
                 property <length> desktop_library: root.wide_library_open ? clamp(self.width * 0.19, 190px, 250px) : 0px;

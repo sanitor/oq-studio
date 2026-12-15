@@ -13,6 +13,9 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
+#[path = "mobile_mp4.rs"]
+mod mp4;
+
 struct Encoder(Child);
 
 impl Drop for Encoder {
@@ -299,7 +302,12 @@ pub(crate) fn run(
         }
         thread::park_timeout(Duration::from_millis(5));
     }
-    File::open(&output)
+    if !master && options.color == ExportColor::Hdr10 {
+        mp4::attach_hdr10_mastering(&output)?;
+    }
+    File::options()
+        .write(true)
+        .open(&output)
         .and_then(|file| file.sync_all())
         .map_err(|error| error.to_string())?;
     publish_new_artifact(&output, path).map_err(|error| error.to_string())?;

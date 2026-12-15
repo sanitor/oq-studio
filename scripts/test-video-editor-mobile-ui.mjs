@@ -13,14 +13,17 @@ import { decodePng } from './slint-ui-scenarios.mjs';
 import { addIosAppIcon } from './video-editor-ios-icon.mjs';
 import { openIosDevice } from './video-editor-ios-device.mjs';
 
-const [target, device, artifact, ...caseArgs] = process.argv.slice(2);
+const [target, device, artifact, ...options] = process.argv.slice(2);
 const auditOnly = target === '--audit' && !device;
-const hosted = caseArgs.length === 1 && caseArgs[0] === '--hosted';
-if (!auditOnly && (!['ios', 'ios-device', 'android'].includes(target) || !device || !artifact ||
-    (hosted ? target === 'ios-device' : caseArgs.length % 2 || caseArgs.some((arg, index) => index % 2 ? !arg : arg !== '--case')))) {
-  throw Error('Usage: test-video-editor-mobile-ui.mjs --audit | <ios|ios-device|android> <device> <artifact> [--hosted | --case "exact case title"...]');
+const auditDesktop = target === '--audit-desktop' && device && artifact && !options.length;
+const hosted = options[0] === '--hosted';
+const caseArgs = hosted ? options.slice(1) : options;
+if (!auditOnly && !auditDesktop && (!['ios', 'ios-device', 'android'].includes(target) || !device || !artifact ||
+    (hosted && target === 'ios-device') || caseArgs.length % 2 ||
+    caseArgs.some((arg, index) => index % 2 ? !arg : arg !== '--case'))) {
+  throw Error('Usage: test-video-editor-mobile-ui.mjs --audit | --audit-desktop <timeline report> <node report> | <ios|ios-device|android> <device> <artifact> [--hosted] [--case "exact case title"...]');
 }
-const selectedCases = new Set(hosted ? [] : caseArgs.filter((_, index) => index % 2));
+const selectedCases = new Set(caseArgs.filter((_, index) => index % 2));
 const platform = target === 'ios-device' ? 'ios' : target;
 const simulator = target === 'ios';
 const simulatorVideo = simulator && process.env.OPEN_QUARTZ_SIMULATOR_VIDEO_DECODE !== '0';
@@ -34,7 +37,7 @@ const iPhoneOnly = new Map([
 const mobileOnly = new Set(['Touch dropdown commits the shader enum code and restores it on reopen']);
 const root = fileURLToPath(new URL('../', import.meta.url));
 const output = resolve(process.env.VIDEO_EDITOR_TEST_OUTPUT || join(root, 'test-results/mobile-ui-native', target));
-if (!auditOnly) mkdirSync(output, { recursive: true });
+if (!auditOnly && !auditDesktop) mkdirSync(output, { recursive: true });
 const readSource = name => readFileSync(join(root, 'scripts', name), 'utf8');
 const id = platform === 'ios' ? `org.openquartz.StudioMobileE2E.p${process.pid}` : 'org.openquartz.studio.mobiletest';
 let port = 49183;
@@ -386,6 +389,17 @@ function hdrFixture(name, transfer, luma = '509') {
   return local;
 }
 
+function hostedColorFixture(name, transfer, matrix, luma) {
+  const ffmpeg = process.env.OPEN_QUARTZ_TEST_FFMPEG_PATH || join(root, 'apps/open_quartz_slint/runtime/ffmpeg');
+  const local = join(output, name);
+  execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i',
+    `nullsrc=s=320x180:r=30,format=yuv420p,geq=lum='${luma}':cb=128:cr=128`,
+    '-frames:v', '24', '-c:v', 'libx264', '-threads', '2', '-color_range', 'tv',
+    '-colorspace', matrix, '-color_primaries', matrix === 'bt709' ? matrix : 'bt2020',
+    '-color_trc', transfer, '-y', local]);
+  return local;
+}
+
 async function importVideoFile(local, name) {
   const path = stage(local, name);
   await click('Media');
@@ -515,7 +529,10 @@ async function prepareHdrPicture(name, transfer) {
   await field('Sequence height', '180');
   await click('Apply settings');
   const input = `${name}.mp4`;
-  await importVideoFile(hdrFixture(input, transfer, 'if(lt(X,160),509,720)'), input);
+  const picture = hostedAndroid && name === 'managed-exposure-pq'
+    ? hostedColorFixture(input, transfer, 'bt2020nc', 'if(lt(X,160),127,180)')
+    : hdrFixture(input, transfer, 'if(lt(X,160),509,720)');
+  await importVideoFile(picture, input);
   await click('Add selected media');
   await waitState('clips 1');
 }
@@ -1649,6 +1666,8 @@ async function applyShaderGain() {
   await client.waitFor(async () => (await client.byLabel(/^Input .* gain$/, { role: 'Button', visible: false }))[0],
     { description: 'compiled WGSL exposes the gain port' });
   await click('Collapse SHADER EDITOR');
+  const outputSize = await client.byLabel('Collapse OUTPUT SIZE', { role: 'Button', visible: false });
+  if (outputSize.length) await client.activate(outputSize[0]);
   await editNodeProperty('Uniform gain', '1');
   await click('Close inspector');
   await greenPreview();
@@ -2122,7 +2141,7 @@ const cases = [
           x: divider.absolutePosition.x + divider.size.width / 2,
           y: before + divider.size.height / 2 - 48,
         });
-        await client.waitFor(async () => (await control('Resize timeline')).absolutePosition.y < before - 20,
+        await client.waitFor(async () => (await control('Resize timeline')).absolutePosition.y < before - 3,
           { description: 'landscape timeline grows when its divider is dragged up' });
         const panel = await control('Toggle media panel');
         await client.click(panel);
@@ -2141,13 +2160,13 @@ const cases = [
         await selectMediaCard(name, { video: true });
         await click('ADD CLIP');
         await waitState('clips 1');
+        await click('FIT TIMELINE');
         await client.click(await timelineClip(name));
-        if (!(await client.byLabel('Timeline start', { role: 'TextInput' })).length) {
+        if (!(await client.byLabel('Time', { role: 'Button' })).length) {
           await click('Toggle inspector panel');
         }
-        await control('Timeline start', 'TextInput');
-        const track = await control(/^Options for /);
-        await client.click(track);
+        await revealProperty('clip_properties', 'Timeline start');
+        await activate(() => control(/^Options for /));
         await control('Lock track');
         await click('Close Video track');
         await client.waitFor(async () => (await state()).includes('Frame 0 · source PTS'), {
@@ -2162,6 +2181,7 @@ const cases = [
         }, { description: 'Android resizes this running editor to portrait' });
         await control('Edit');
         await waitState('playhead 1 frames');
+        if (!(await client.byLabel('Search media', { role: 'TextInput' })).length) await click('Media');
         await control('Search media', 'TextInput');
         await expectColor('red');
         await click('Close media');
@@ -2172,10 +2192,11 @@ const cases = [
           const { size } = await client.windowProperties();
           return size.width > size.height;
         }, { description: 'Android resizes the same editor back to landscape' });
-        await control('Resize timeline');
+        await activate(() => control('Resize timeline'));
         await waitState('playhead 1 frames');
-        await control('Timeline start', 'TextInput');
-        await expectColor('red');
+        await revealProperty('clip_properties', 'Timeline start');
+        await expectRgbWhere((r, g, b) => r > 210 && g < 30 && b < 30,
+          'the fitted landscape monitor still presents the red frame');
       } catch (error) {
         await client.tree({ path: join(output, 'rotation-failure.json') }).catch(() => {});
         throw error;
@@ -3451,7 +3472,8 @@ const cases = [
     const name = 'sony-log-reference.mp4';
     const local = join(output, name);
     const ffmpeg = process.env.OPEN_QUARTZ_TEST_FFMPEG_PATH || join(root, 'apps/open_quartz_slint/runtime/ffmpeg');
-    execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i',
+    if (hostedAndroid) hostedColorFixture(name, 'bt709', 'bt709', 'if(lt(X,160),105,145)');
+    else execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i',
       "nullsrc=s=320x180:r=30,format=yuv420p10le,geq=lum='if(lt(X,160),420,580)':cb=512:cr=512",
       '-frames:v', '12', '-c:v', 'libx265', '-x265-params', 'pools=1:frame-threads=1:log-level=error',
       '-pix_fmt', 'yuv420p10le', '-tag:v', 'hvc1', '-color_range', 'tv',
@@ -6411,7 +6433,7 @@ const cases = [
     await masked();
   }],
   ['Import an embedded CUBE LUT and retain its grade after removing the file', async () => {
-    const name = 'lut-source-red.mp4';
+    const name = visualFixtureName('lut-source-red');
     await openNodeClip(name);
     await selectGraphNode('video');
     const failed = join(output, 'invalid.cube');
@@ -6884,6 +6906,11 @@ const hostedAndroidRequiresMain10 = new Set([
   'Deliver SDR, HDR10 and HLG MP4 with linked AAC audio',
 ]);
 
+const desktopLayoutEquivalents = new Map([
+  ['Mobile workspace edits and exports through the native editor', 'Covered by independent desktop controls and export cases'],
+  ['Touch dropdown commits the shader enum code and restores it on reopen', 'Touch-only scenario'],
+]);
+
 function hostedExclusion(platform, title) {
   if (hostedMissingFixtures.has(title)) return 'Requires external test media or model';
   if (hostedRequiresDevice.has(title)) return 'Requires a physical device or platform codec';
@@ -6972,10 +6999,30 @@ if (auditOnly) {
   process.exit();
 }
 
+if (auditDesktop) {
+  const registered = registerCases();
+  const reports = [device, artifact].map(path => JSON.parse(readFileSync(path, 'utf8')));
+  const passed = new Set(reports.flatMap(report => report.steps
+    .filter(step => step.passed).map(step => step.name)));
+  const shared = hostedCases('ios', registered).filter(title => !desktopLayoutEquivalents.has(title));
+  const missing = shared.filter(title => !passed.has(title));
+  console.log(JSON.stringify({
+    passed: passed.size,
+    matchedIos: shared.length - missing.length,
+    expectedSharedWithIos: shared.length,
+    desktopLayoutEquivalents: Object.fromEntries(desktopLayoutEquivalents),
+    missing,
+  }, null, 2));
+  if (desktopCases.size || missing.length || reports.some(report => !report.passed)) process.exitCode = 1;
+  process.exit();
+}
+
 try {
   const registered = registerCases();
   if (hosted) {
-    for (const title of hostedCases(platform, registered)) selectedCases.add(title);
+    if (!selectedCases.size) {
+      for (const title of hostedCases(platform, registered)) selectedCases.add(title);
+    }
     report.profile = 'github-hosted';
     report.selectedCount = selectedCases.size;
     console.log(`[${platform}] Running ${selectedCases.size} of ${registered.size} registered E2E scenarios on the hosted runner`);

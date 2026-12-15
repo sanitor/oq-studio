@@ -39,12 +39,16 @@ pub(crate) fn track_mask(
     let mut tracker = None;
     #[cfg(any(target_os = "ios", target_os = "android"))]
     let mut mobile_sources = crate::mobile_video::PreviewSources::default();
+    #[cfg(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))]
+    let mut hosted_sources = super::hosted_video::PreviewSources::default();
     for (index, &time) in source_times.iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             return Err("Mask tracking cancelled".into());
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         mobile_sources.upload(&mut pipeline, request.sources().map(|(id, asset, _)| (id, asset, time)))?;
+        #[cfg(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))]
+        hosted_sources.upload(&mut pipeline, &request, &BTreeMap::from([(SOURCE_ID.to_owned(), time)]))?;
         let frame = tracking_frame(&mut pipeline, width, height, index as u64 + 1, time, cancel)?;
         let pixels = pollster::block_on(reader.read(frame.output(), TRACK_EDGE))?;
         let mut gray = Vec::with_capacity(pixels.rgba.len() / 4);
@@ -85,9 +89,9 @@ fn tracking_frame(
     time: u64,
     cancel: &AtomicBool,
 ) -> Result<StableFrame, String> {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(all(any(target_os = "macos", windows), not(all(debug_assertions, feature = "hosted-e2e"))))]
     let times = BTreeMap::from([(SOURCE_ID.to_owned(), time)]);
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(any(target_os = "ios", target_os = "android", all(debug_assertions, feature = "hosted-e2e")))]
     let times = BTreeMap::new();
     let demand = FrameDemand {
         request_id: request,

@@ -615,7 +615,9 @@ impl PreviewBridge {
             .spawn(move || run(render, validation_receiver, publish, worker_wake, worker_latest, worker_closed,
                 worker_progress, worker_delivered, worker_coalesced))
             .map_err(|e| e.to_string())?;
-        let decode_mode = if cfg!(any(target_os = "ios", target_os = "android")) {
+        let decode_mode = if cfg!(all(debug_assertions, feature = "hosted-e2e", not(any(target_os = "ios", target_os = "android")))) {
+            "hosted software video decode"
+        } else if cfg!(any(target_os = "ios", target_os = "android")) {
             "platform hardware decode"
         } else {
             "resident video only"
@@ -623,6 +625,10 @@ impl PreviewBridge {
         #[cfg(target_os = "android")]
         let decode_mode = if crate::android_video_surface::enabled() {
             "platform hardware decode (GPU surfaces)"
+        } else if cfg!(all(debug_assertions, feature = "ui-automation"))
+            && option_env!("OPEN_QUARTZ_CI_SOFTWARE_RENDERING") == Some("1")
+        {
+            "emulator MediaCodec decode"
         } else {
             decode_mode
         };

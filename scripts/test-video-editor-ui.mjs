@@ -29,7 +29,7 @@ const audioDeliveryOnly = args.includes('--audio-delivery-only');
 const multicamOnly = args.includes('--multicam-only');
 const seekCloseOnly = args.includes('--seek-close-only');
 const panoramaOnly = args.includes('--panorama-only');
-assert([ciUiOnly, hostedParity, smoke, mobileOnly, audioOnly, previewOnly, deliveryOnly, matteOnly, hdrMonitorOnly, transcriptOnly, seekCloseOnly, interchangeOnly, multicamOnly, audioDeliveryOnly, gradeWorkflowOnly, panoramaOnly].filter(Boolean).length <= 1, 'Choose at most one test filter');
+assert([ciUiOnly, smoke, mobileOnly, audioOnly, previewOnly, deliveryOnly, matteOnly, hdrMonitorOnly, transcriptOnly, seekCloseOnly, interchangeOnly, multicamOnly, audioDeliveryOnly, gradeWorkflowOnly, panoramaOnly].filter(Boolean).length <= 1, 'Choose at most one test filter');
 const positional = args.filter(arg => !['--ci-ui', '--hosted-parity', '--smoke', '--mobile-only', '--audio-only', '--preview-only', '--delivery-only', '--matte-only', '--hdr-monitor-only', '--transcript-only', '--seek-close-only', '--interchange-only', '--multicam-only', '--audio-delivery-only', '--grade-workflow-only', '--panorama-only'].includes(arg));
 assert(positional.length <= 1 && positional.every(arg => !arg.startsWith('--')), 'Expected [binary] and an optional suite filter');
 const tier = hostedParity ? 'hosted-parity' : ciUiOnly ? 'ci-ui' : panoramaOnly ? 'panorama-only' : mobileOnly ? 'mobile-only' : gradeWorkflowOnly ? 'grade-workflow-only' : audioDeliveryOnly ? 'audio-delivery-only' : multicamOnly ? 'multicam-only' : interchangeOnly ? 'interchange-only' : seekCloseOnly ? 'seek-close-only' : transcriptOnly ? 'transcript-only' : hdrMonitorOnly ? 'hdr-monitor-only' : matteOnly ? 'matte-only' : deliveryOnly ? 'delivery-only' : audioOnly ? 'audio-only' : previewOnly ? 'preview-only' : smoke ? 'smoke' : 'full';
@@ -51,7 +51,11 @@ async function launch(path){
   if (path && (ciUiOnly || hostedParity)) {
     // Initialize the window surface before the opened project submits a preview frame.
     await fileAction('OPEN', path, 'Open project');
-    await waitState('Project opened');
+    await client.waitFor(async () => {
+      const current = await state();
+      return current.includes('Project opened') ||
+        (hostedParity && current.includes('Current pipeline failed;') && current.includes('Media offline:'));
+    }, { description: 'loaded project or its offline preview' });
   }
 }
 async function close() {
@@ -576,7 +580,7 @@ async function editorialTimelineRoundTrip(fixturePath, foregroundName, backgroun
  const openTimeline = async path => {
    await launch(path);
    await waitState('clips 3');
-   if (!ciUiOnly) return;
+   if (!ciUiOnly && !hostedParity) return;
    const viewport = await client.find({ id: 'EditorWindow::timeline_scroll' });
    const minimumHeight = 200;
    if (viewport.size.height >= minimumHeight) return;
@@ -797,7 +801,7 @@ async function shortTimelineRoundTrip() {
 
 async function runVideoCases() {
  await step('Empty native window',async()=>{await launch();await waitState('assets 0; clips 0');await click('EXPORT');await waitState('Add media to the timeline before exporting');if (captureSnapshots) await snapshot('01-empty');}, { core: true });
- if (!ciUiOnly && !hostedParity) await step('Frameless window controls follow configuration and maximize/restore',async()=>{
+ if (!ciUiOnly) await step('Frameless window controls follow configuration and maximize/restore',async()=>{
   const labels=['Close window','Minimize window','Maximize window'];
   const controls=await Promise.all(labels.map(label=>client.find({label,role:'Button'})));
   const before=await client.windowProperties();
@@ -4610,7 +4614,11 @@ try {
     if (!audioOnly && !previewOnly) await gradeWorkflowRoundTrip();
     if (!audioOnly && !previewOnly) await sharedGradeRoundTrip();
     if (!audioOnly && !previewOnly) await polygonMaskRoundTrip();
-    if (!audioOnly && !hostedParity) await hdrMonitorRoundTrip();
+    if (hostedParity && !audioOnly && !previewOnly) {
+      await hardwareDeliveryRoundTrip();
+      await maskTrackingRoundTrip();
+    }
+    if (!audioOnly) await hdrMonitorRoundTrip();
     if (!audioOnly && !hostedParity && process.env.OPEN_QUARTZ_TEST_TRANSCRIPT_AUDIO) await transcriptRoundTrip();
     if (!audioOnly) await seekCloseRoundTrip();
   }

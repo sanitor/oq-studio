@@ -22,7 +22,7 @@ pub struct Reader {
     origin: Option<i64>,
     draining: bool,
     current: Option<Picture>,
-    next: Option<Picture>,
+    last_target: Option<i64>,
 }
 
 impl Reader {
@@ -69,36 +69,28 @@ impl Reader {
             origin,
             draining: false,
             current: None,
-            next: None,
+            last_target: None,
         })
     }
 
     pub fn at(&mut self, target: u64) -> Result<&Picture, String> {
         let target = i64::try_from(target).map_err(|_| "Video target exceeds the time range")?;
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|frame| frame.pts_ns > target)
-        {
+        if self.last_target.is_some_and(|previous| target < previous) {
             *self = Self::open(&self.path)?;
         }
+        self.last_target = Some(target);
         if self.current.is_none() {
             self.current = self.decode()?;
         }
-        loop {
-            if self.next.is_none() {
-                self.next = self.decode()?;
-            }
-            // Timeline frame conversion floors to nanoseconds while media PTS
-            // round to nearest. Both can describe the same sample boundary.
-            if !self
-                .next
-                .as_ref()
-                .is_some_and(|frame| frame.pts_ns <= target.saturating_add(1))
-            {
-                break;
-            }
-            self.current = self.next.take();
+        // Match the desktop decoder's first-picture-at-or-after rule. Allow
+        // one nanosecond for different rounding at the same sample boundary.
+        while self
+            .current
+            .as_ref()
+            .is_some_and(|frame| frame.pts_ns + 1 < target)
+        {
+            let Some(next) = self.decode()? else { break };
+            self.current = Some(next);
         }
         self.current
             .as_ref()
