@@ -90,6 +90,14 @@ try {
   const sources = ['HardwareVideoDecoder.java', 'HardwareVideoEncoder.java', 'StudioHevcEncoder.java',
     'StudioAudioOutput.java', 'StudioAudioDecoder.java', 'StudioAudioEncoder.java', 'StudioHdrWindow.java'].map(file =>
     fileURLToPath(new URL(`../apps/open_quartz_video_editor/platform/android/${file}`, import.meta.url)));
+  const buildOptions = join(work, 'StudioBuildOptions.java');
+  writeFileSync(buildOptions, `package org.openquartz.studio;
+final class StudioBuildOptions {
+    static final boolean EMULATOR_CODECS = ${!release && (emulator || process.env.OPEN_QUARTZ_CI_SOFTWARE_RENDERING === '1')};
+    private StudioBuildOptions() {}
+}
+`);
+  sources.push(buildOptions);
   const javac = javaHome ? join(javaHome, 'bin/javac') : 'javac';
   mkdirSync(join(work, 'classes'));
   run(javac, ['-source', '8', '-target', '8', '-classpath', platform, '-d', 'classes', ...sources]);

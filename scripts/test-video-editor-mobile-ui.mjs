@@ -6861,7 +6861,7 @@ const cases = [
 ];
 
 // These scenarios require camera originals or models that are not checked in.
-const hostedIosMissingFixtures = new Set([
+const hostedMissingFixtures = new Set([
   'DJI OSV plays on its own without an LRF',
   'DJI OSV stitches both lens tracks and switches to its camera proxy',
   'DJI LRF can be imported first and remains playable with its saved OSV offline',
@@ -6872,73 +6872,29 @@ const hostedIosMissingFixtures = new Set([
   'Composite a resident Person Matte across cuts, reopen and decode the export',
 ]);
 
-// The x86_64 AVD can exercise editing and GPU compositing with generated stills.
-// Video paths may require physical MediaCodec or ARM64 delivery components.
-const hostedAndroidCases = new Set([
-  'Panoramic original cannot become a one-lens media card',
-  'Standalone proxy cannot become a packed dual-fisheye clip',
-  'Malformed camera media leaves the normal import and timeline intact',
-  'Recover an unsaved edit after killing the native editor',
-  'Open the previous saved version as a copy and discard a separate autosave',
-  'Sequence settings',
-  'Split at frame45, lift and undo',
-  'Move with one undo/redo; black gap',
-  'Trim both edges with actual gestures',
-  'Inspector overlap rejection leaves clip unchanged',
-  'Cancel active drag with Escape',
-  'Drag a track header to reorder, hide and undo without moving clip timing',
-  'Viewer grips resize and drag the overlay with one undo per gesture',
-  'Monitor picking, rotation, transform properties, and reset reach actual output',
-  'Cross-track drag keeps clip identity and a locked target rejects drops',
-  'Track names, button reordering, deletion and explicit show update the editor',
-  'Reject a corrupt still and relink an image by its original content',
-  'Reject invalid or conflicting subtitles without changing the edit',
-  'Export validates paths and preserves existing destinations',
-  'Reject invalid export frames and preserve drafts until cancellation',
-  'Create, rename, duplicate and reopen independent sequences sharing one media library',
-  'The same clip graph applies an effect to a still image and survives reopening',
-  'Fuzzy node search filters tiles, shows empty results, and clears',
-  'Client presentation override and typed Corrector controls preserve render values',
-  'Clip switching isolates graphs and uses the same final video viewer',
-  'Shared custom shader editor applies real constant green output',
-  'Downstream effect order, real port reconnection and serial removal change GPU pixels',
-  'Bad shader syntax preserves the last valid frame and saved document',
-  'Uniform edits and label edits use real Inspector commits and one-step history',
-  'Save preserves graph, uniforms, layout, clip isolation and source timestamps',
-  'Reopen real native window restores editable graph and actual per-clip GPU output',
-  'Node drag commits layout, and undo/redo restore exact world coordinates',
-  'Duplicate, switch and remove independent grade versions on a clip',
-  'Native bypass, stage reset, cancellation and wheel drag retain one-gesture history',
-  'Native Corrector clipboard and split clones own independent typed configurations',
-  'Save and reopen restore the actual native Corrector and managed GPU result',
-  'Mix ACEScg channels in the native grade, bypass and reset the matrix',
-  'Qualify a grade by hue and inspect the output matte',
-  'Blend two image branches and composite a luminance matte',
-  'Capture, compare, remove and reopen embedded reference stills',
-  'Native Color Corrector creates a typed serial node and previews without saving transient values',
-  'Monitor the source and an intermediate node without changing the saved output',
-  'Bypass one image node without losing authored settings or connections',
-  'Compare the original and grade on the same frame with a monitor wipe',
-  'Touch dropdown commits the shader enum code and restores it on reopen',
-  'Source and output remain selectable, read-only and non-deletable',
-  'Snap a timeline move and both trim edges, and toggle snapping off',
-  'A selected clip on another track can anchor a snapped group move',
-  'Move and delete a multi-track selection in one undo step, and navigate a named marker',
-  'Reject a conflicting group move and reopen and remove a saved timeline marker',
-  'Scroll and edit a late clip in an 1,800-cut timeline without mounting every clip',
-  'Export a rebased SRT sidecar and protect the existing destination',
-]);
-const hostedIosRequiresDevice = new Set([
+const hostedRequiresDevice = new Set([
   ...iPhoneOnly.keys(),
   'Exchange OTIO cuts and linked audio, relink originals, and render a ProRes master',
 ]);
 
-function hostedCases(platform, registered) {
-  for (const title of [...hostedAndroidCases, ...hostedIosMissingFixtures, ...hostedIosRequiresDevice]) {
-    assert(registered.has(title), `Unknown hosted E2E case: ${title}`);
+const hostedAndroidRequiresMain10 = new Set([
+  'Export PQ highlights as independently decoded HDR10 Main10 with mastering metadata',
+  'Composite two overlapping video tracks into a linear-light HDR10 export',
+  'Deliver BT.2020 HLG Main10 with independently verified signal levels',
+  'Deliver SDR, HDR10 and HLG MP4 with linked AAC audio',
+]);
+
+function hostedExclusion(platform, title) {
+  if (hostedMissingFixtures.has(title)) return 'Requires external test media or model';
+  if (hostedRequiresDevice.has(title)) return 'Requires a physical device or platform codec';
+  if (platform === 'android' && hostedAndroidRequiresMain10.has(title)) {
+    return 'Requires 10-bit encoder support';
   }
-  if (platform === 'android') return hostedAndroidCases;
-  return [...registered].filter(title => !hostedIosMissingFixtures.has(title) && !hostedIosRequiresDevice.has(title));
+  return undefined;
+}
+
+function hostedCases(platform, registered) {
+  return [...registered].filter(title => !hostedExclusion(platform, title));
 }
 
 function cleanup() {
@@ -7010,7 +6966,7 @@ function registerCases() {
 if (auditOnly) {
   const registered = registerCases();
   console.log(JSON.stringify({ desktopCovered: registered.size - mobileOnly.size, mobileOnly: mobileOnly.size,
-    hostedIos: hostedCases('ios', registered).length, hostedAndroid: hostedCases('android', registered).size,
+    hostedIos: hostedCases('ios', registered).length, hostedAndroid: hostedCases('android', registered).length,
     missing: [...desktopCases].sort() }, null, 2));
   if (desktopCases.size) process.exitCode = 1;
   process.exit();
@@ -7025,9 +6981,7 @@ try {
     console.log(`[${platform}] Running ${selectedCases.size} of ${registered.size} registered E2E scenarios on the hosted runner`);
   }
   for (const title of registered) {
-    const reason = hosted && !selectedCases.has(title) && (platform === 'android'
-      ? 'Outside the Android AVD profile'
-      : hostedIosMissingFixtures.has(title) ? 'Requires external test media or model' : 'Requires a physical iOS device');
+    const reason = hosted ? hostedExclusion(platform, title) : undefined;
     report.cases.push({ title, status: 'not-run', ...(reason ? { reason } : {}) });
   }
   for (const title of iPhoneOnly.keys()) {

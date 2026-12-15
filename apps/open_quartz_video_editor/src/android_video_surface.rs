@@ -110,7 +110,9 @@ pub(crate) fn create_device(
     descriptor: &wgpu::DeviceDescriptor<'_>,
 ) -> Result<(wgpu::Device, wgpu::Queue), String> {
     ENABLED.store(false, Ordering::Relaxed);
-    if unsafe { oq_video_android_api_level() } >= 29 {
+    let emulator = cfg!(all(debug_assertions, feature = "ui-automation"))
+        && option_env!("OPEN_QUARTZ_CI_SOFTWARE_RENDERING") == Some("1");
+    if !emulator && unsafe { oq_video_android_api_level() } >= 29 {
         if let Some(device) = try_surface_device(adapter, descriptor)? {
             ENABLED.store(true, Ordering::Relaxed);
             return Ok(device);

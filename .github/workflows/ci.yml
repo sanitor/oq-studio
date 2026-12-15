@@ -102,7 +102,7 @@ jobs:
   android:
     name: Android emulator tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 120
     env:
       VIDEO_EDITOR_ANDROID_TEST_ABI: x86_64
       OPEN_QUARTZ_CI_SOFTWARE_RENDERING: '1'

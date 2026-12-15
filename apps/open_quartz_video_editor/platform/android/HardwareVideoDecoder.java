@@ -108,7 +108,8 @@ public final class HardwareVideoDecoder implements AutoCloseable {
             String mime = format.getString(MediaFormat.KEY_MIME);
             String selectedName = null;
             for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
-                if (info.isEncoder() || !info.isHardwareAccelerated() || info.isSoftwareOnly()) continue;
+                if (info.isEncoder()) continue;
+                if (!StudioBuildOptions.EMULATOR_CODECS && (!info.isHardwareAccelerated() || info.isSoftwareOnly())) continue;
                 try {
                     MediaCodecInfo.CodecCapabilities capabilities = info.getCapabilitiesForType(mime);
                     MediaFormat configuration = new MediaFormat(format);
@@ -137,7 +138,7 @@ public final class HardwareVideoDecoder implements AutoCloseable {
             codec = candidate;
             codecName = selectedName;
             surfaceReader = reader;
-            Log.i("OpenQuartzVideo", "Hardware decoder: " + codecName);
+            Log.i("OpenQuartzVideo", "Decoder: " + codecName);
         } catch (RuntimeException | IOException failure) {
             try {
                 if (candidate != null) candidate.release();

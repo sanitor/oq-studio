@@ -40,7 +40,7 @@ public final class HardwareVideoEncoder {
         Exception lastFailure = null;
         for (MediaCodecInfo candidate : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (hdr && Build.VERSION.SDK_INT < 33) break;
-            if (!candidate.isEncoder() || !candidate.isHardwareAccelerated()) continue;
+            if (!candidate.isEncoder() || (!StudioBuildOptions.EMULATOR_CODECS && !candidate.isHardwareAccelerated())) continue;
             MediaCodecInfo.CodecCapabilities caps;
             try { caps = candidate.getCapabilitiesForType(mime); }
             catch (IllegalArgumentException unsupported) { continue; }
