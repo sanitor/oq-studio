@@ -2559,28 +2559,36 @@ const cases = [
   ['Switch a sequence to managed color and apply exposure before the SDR view', async () => {
     await prepareHdrPicture('managed-exposure-pq', 'smpte2084');
     await client.click(await timelineClip('managed-exposure-pq.mp4'));
-    await openTransform();
-    await setClipProperty('Exposure (EV)', -1);
-    await click('Close inspector');
     const check = (minimum, maximum) => client.waitFor(async () => {
       const [r, g, b] = await readPreviewSignal(0.43, 0.5);
       const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      return luma >= minimum && luma <= maximum;
-    }, { description: `managed exposure produces display level ${minimum}–${maximum}` });
-    await check(68, 81);
+      return luma >= minimum && luma <= maximum && luma;
+    }, { description: `managed exposure produces display level ${minimum.toFixed(1)}–${maximum.toFixed(1)}` });
+    // The emulator's 8-bit AVC PQ decoder differs between ARM and x86.
+    // Anchor exposure to the decoded chart and measure the two color paths.
+    const reference = hostedAndroid ? await check(110, 165) : undefined;
+    await openTransform();
+    await setClipProperty('Exposure (EV)', -1);
+    await click('Close inspector');
+    const unmanaged = hostedAndroid
+      ? await check(reference / 2 - 4, reference / 2 + 4)
+      : await check(68, 81);
     await click('Sequence settings');
     await client.click(await control('Managed color · ACEScg', 'Checkbox'));
     await click('Cancel');
-    await check(115, 133);
+    const managed = hostedAndroid ? await check(unmanaged * 1.25, reference) : await check(115, 133);
+    const checkUnmanaged = () => hostedAndroid ? check(unmanaged - 3, unmanaged + 3) : check(68, 81);
+    const checkManaged = () => hostedAndroid ? check(managed - 3, managed + 3) : check(115, 133);
     await click('Undo');
-    await check(68, 81);
+    await checkUnmanaged();
     await click('Redo');
-    await check(115, 133);
+    await checkManaged();
     const { path, data } = await saveProject('managed-hdr-view');
     assert.equal(data.managed_color, true);
+    assert.equal(clipsOf(data)[0].transform.exposure, -1);
     await launch(path);
     await waitState('clips 1');
-    await check(115, 133);
+    await checkManaged();
   }],
   ['Generate a proxy for reordered VFR footage with a nonzero origin', async () => {
     await launch();
