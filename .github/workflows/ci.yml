@@ -50,7 +50,7 @@ jobs:
           name: e2e-desktop-${{ matrix.os }}
           path: |
             test-results/phase6/ui-ci-ui-*/
-            test-results/clip-pipeline/nodes-ui-still-only-*/
+            test-results/clip-pipeline/nodes-ui-hosted-*/
           retention-days: 7
 
   ios:

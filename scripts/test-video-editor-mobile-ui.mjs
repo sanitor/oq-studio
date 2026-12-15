@@ -5453,7 +5453,9 @@ const cases = [
     await click('Add selected media');
     await waitState('clips 2');
     await fitTimeline();
-    const at = async frame => (await timelineRows(name)).find(item => item.accessibleDescription.includes(`start ${frame} frames`));
+    const at = frame => client.waitFor(async () =>
+      (await timelineRows(name)).find(item => item.accessibleDescription.includes(`start ${frame} frames`)),
+    { description: `visible retime clip at frame ${frame}` });
     await client.click(await at(0));
     await changeSpeed(50);
     await waitState('Video track clips cannot overlap');
@@ -7056,6 +7058,8 @@ try {
   try { cleanup(); } catch (error) { report.cleanupError = error.message; }
   const { profilePassed, cases } = writeReport();
   report.profilePassed = profilePassed;
-  console.log(`[${platform}] ${cases.filter(result => result.status === 'passed').length}/${cases.length} scenarios passed. Evidence: ${output}`);
+  const passedCount = cases.filter(result => result.status === 'passed').length;
+  const requestedCount = selectedCases.size || cases.length;
+  console.log(`[${platform}] ${passedCount}/${requestedCount} selected scenarios passed (${cases.length} registered). Evidence: ${output}`);
 }
 if (!report.profilePassed) process.exitCode = 1;

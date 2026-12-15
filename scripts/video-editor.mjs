@@ -102,7 +102,7 @@ if (uiModes.includes(mode)) {
   const binary = join(root, 'apps/open_quartz_video_editor/target/debug', editorExecutable);
   if (mode === 'test-ui-ci') {
     await run(process.execPath, ['scripts/test-video-editor-ui.mjs', binary, '--ci-ui'], env);
-    if (!windows) await run(process.execPath, ['scripts/test-video-editor-nodes-ui.mjs', binary, '--still-only'], env);
+    await run(process.execPath, ['scripts/test-video-editor-nodes-ui.mjs', binary, '--hosted'], env);
   } else if (mode === 'test-ui-stills') {
     await run(process.execPath, ['scripts/test-video-editor-nodes-ui.mjs', binary, '--still-only'], env);
   } else if (mode === 'test-ui-audio') {

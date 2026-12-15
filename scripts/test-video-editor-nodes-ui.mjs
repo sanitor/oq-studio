@@ -14,15 +14,19 @@ import { writeHtmlReport } from './slint-ui-report.mjs';
 const args = process.argv.slice(2);
 const smoke = args.includes('--smoke');
 const stillOnly = args.includes('--still-only');
+const hosted = args.includes('--hosted');
+const hostedWindows = hosted && process.platform === 'win32';
 const parametersOnly = args.includes('--parameters-only');
-const positional = args.filter(arg => !['--smoke', '--still-only', '--parameters-only'].includes(arg));
-assert([smoke, stillOnly, parametersOnly].filter(Boolean).length <= 1, 'Choose one test tier');
-assert(positional.length <= 1 && positional.every(arg => !arg.startsWith('--')), 'Expected [binary] [--smoke|--still-only|--parameters-only]');
-const tier = parametersOnly ? 'parameters-only' : stillOnly ? 'still-only' : smoke ? 'smoke' : 'full';
+const positional = args.filter(arg => !['--smoke', '--still-only', '--parameters-only', '--hosted'].includes(arg));
+assert([smoke, stillOnly, parametersOnly, hosted].filter(Boolean).length <= 1, 'Choose one test tier');
+assert(positional.length <= 1 && positional.every(arg => !arg.startsWith('--')), 'Expected [binary] [--smoke|--still-only|--parameters-only|--hosted]');
+const tier = hosted ? 'hosted' : parametersOnly ? 'parameters-only' : stillOnly ? 'still-only' : smoke ? 'smoke' : 'full';
 const output = resolve(process.env.VIDEO_EDITOR_NODES_TEST_OUTPUT || `test-results/clip-pipeline/nodes-ui-${tier}-${new Date().toISOString().replaceAll(/[:.]/g, '-')}`);
 const binary = resolve(positional[0] || 'apps/open_quartz_video_editor/target/debug/open_quartz_video_editor');
 const ffmpeg = resolve(process.env.OPEN_QUARTZ_FFMPEG_PATH || 'apps/open_quartz_slint/runtime/ffmpeg');
 const project = join(output, 'clip-pipelines.oqvideo.json');
+const redName = hosted ? 'red.png' : 'red.mp4';
+const blueName = hosted ? 'blue.png' : 'blue.mp4';
 await mkdir(output, { recursive: true });
 const report = { passed: false, tier, binary, project, steps: [], screenshots: [], launches: [], caseDefinitions: [] };
 const server = createServer();
@@ -41,7 +45,7 @@ const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 async function launch(path, extraArgs = []) {
   stdout = ''; stderr = '';
-  child = spawn(binary, [...(path ? ['--project', path] : []), ...extraArgs], {
+  child = spawn(binary, [...(path && !hosted ? ['--project', path] : []), ...extraArgs], {
     env: { ...process.env, SLINT_MCP_PORT: String(serverPort), OPEN_QUARTZ_UI_CLOSE_STDIN: '1', OPEN_QUARTZ_EDITOR_RECOVERY_DIR: join(output, 'recovery'), OPEN_QUARTZ_RENDER_QUEUE_DIR: join(output, 'render-queue') },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -55,6 +59,9 @@ async function launch(path, extraArgs = []) {
   await client.waitFor(async () => {
     try { await client.init(); await client.useWindow(); return true; } catch { return false; }
   }, { description: 'real native video editor window' });
+  // Opening through the hosted window lets its graphics surface initialize
+  // before the saved project schedules its first preview frame.
+  if (path && hosted) await fileAction('OPEN', path, 'Open project');
 }
 async function button(label, { visible = true } = {}) {
   for(let retry=0;retry<6;retry++){
@@ -186,7 +193,18 @@ async function addEffect(label) {
   return oneNewNode(before);
 }
 async function selectClip(name) {
-  await click(`Pipeline for ${name}`);
+  const label = `Pipeline for ${name}`;
+  await client.waitFor(async () => {
+    try {
+      const [clip] = await client.byLabel(label, { role: 'Button' });
+      if (!clip) return false;
+      await client.click(clip);
+      return true;
+    } catch (error) {
+      if (/destroyed|stale/i.test(error.message)) return false;
+      throw error;
+    }
+  }, { description: `select ${label}` });
   await client.waitFor(async()=>{try{return (await headers()).some(element=>nodeState(element).id==='video');}catch{return false;}},{description:`${name} graph published`});
   await click('Fit graph in view');
 }
@@ -303,14 +321,14 @@ async function snapshot(name, color) {
   report.screenshots.push(path);
   if (color) assert(await previewMatches(png, color), `${name}: expected ${color} GPU pixels`);
 }
-async function step(name, run, { core = false } = {}) {
+async function step(name, run, { core = false, displayName = name } = {}) {
   if (smoke && !core) return;
-  report.caseDefinitions.push({ id: name, title: name, description: 'Native UI actions and observable results', screenshotPrefixes: [] });
+  report.caseDefinitions.push({ id: name, title: displayName, description: 'Native UI actions and observable results', screenshotPrefixes: [] });
   const startedAt = new Date().toISOString(), first = report.screenshots.length;
   try {
     const details = await run();
     report.steps.push({ name, passed: true, startedAt, finishedAt: new Date().toISOString(), screenshots: report.screenshots.slice(first), ...(details ? { details } : {}) });
-    console.log(`[video-editor-nodes] PASS ${name}`);
+    console.log(`[video-editor-nodes] PASS ${displayName}`);
   } catch (error) {
     report.steps.push({ name, passed: false, startedAt, finishedAt: new Date().toISOString(), error: error.message, screenshots: report.screenshots.slice(first) });
     throw error;
@@ -318,7 +336,14 @@ async function step(name, run, { core = false } = {}) {
 }
 function generate(name, color) {
   const path = join(output, name);
-  execFileSync(process.env.OPEN_QUARTZ_TEST_FFMPEG_PATH || ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=320x180:r=30`, '-vf', 'scale=in_color_matrix=bt601:out_color_matrix=bt709', '-t', '3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', '-y', path], {
+  const codec = hosted
+    ? ['-frames:v', '1', '-c:v', 'png', '-threads', '1']
+    : ['-vf', 'scale=in_color_matrix=bt601:out_color_matrix=bt709', '-t', '3', '-c:v', 'libx264',
+      '-pix_fmt', 'yuv420p', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'];
+  execFileSync(process.env.OPEN_QUARTZ_TEST_FFMPEG_PATH || ffmpeg, [
+    '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=320x180:r=30`,
+    ...codec, '-y', path,
+  ], {
     env: { ...process.env, DYLD_LIBRARY_PATH: '', DYLD_FALLBACK_LIBRARY_PATH: '' },
   });
   return path;
@@ -332,7 +357,7 @@ function clipFor(data, name) {
 }
 function graphFor(data, name) { return clipFor(data, name).pipeline.graph; }
 const CORRECTOR_EXPOSURE = 'Corrector Exposure (stops)';
-const correctorNode = (data, id) => graphFor(data, 'red.mp4').nodes.find(node => node.id === id);
+const correctorNode = (data, id) => graphFor(data, redName).nodes.find(node => node.id === id);
 async function correctorValue(value) {
   await client.waitFor(async () => {
     try {
@@ -379,21 +404,27 @@ async function stillImageRoundTrip() {
 }
 
 async function runVideoCases() {
-  const red = generate('red.mp4', 'red'), blue = generate('blue.mp4', 'blue');
-  await step('Create two real hardware-decoded clips through the native UI', async () => {
+  const red = generate(redName, 'red'), blue = generate(blueName, 'blue');
+  const prepareInputs = async () => {
     await launch(); await waitState('assets 0; clips 0');
     await fileAction('IMPORT', red, 'Import media');
-    await waitState('source PTS 0 ns · CPU image bytes 0');
+    if (!hosted) await waitState('source PTS 0 ns · CPU image bytes 0');
+    else if (!hostedWindows) await waitColor('red');
     await click('ADD CLIP'); await waitState('clips 1');
     await fileAction('IMPORT', blue, 'Import media'); await waitState('assets 2');
-    await waitColor('blue');
-    await click('Add blue.mp4 to timeline'); await waitState('clips 2');
+    if (!hostedWindows) await waitColor('blue');
+    await click(`Add ${blueName} to timeline`); await waitState('clips 2');
     await click('FIT TIMELINE');
-    await click('Nodes workspace'); await selectClip('red.mp4');
-    await waitNodeCount(2); await snapshot('01-nodes-default-red', 'red');
+    await click('Nodes workspace'); await selectClip(redName);
+    await waitNodeCount(2);
+    if (!hostedWindows) await snapshot('01-nodes-default-red', 'red');
     originalData = await save(true);
     assert.equal(originalData.schema_version, 27);
     assert.deepEqual(originalData.tracks.flatMap(track => track.clips).map(clip => [clip.timeline_start, clip.duration]), [[0, 90], [90, 90]]);
+  };
+  if (hosted) await prepareInputs();
+  else await step('Create two real hardware-decoded clips through the native UI', async () => {
+    await prepareInputs();
   }, { core: true });
   await step('Source and output remain selectable, read-only and non-deletable', async () => {
     for (const id of ['video', 'output']) {
@@ -409,9 +440,10 @@ async function runVideoCases() {
           throw error;
         }
       }, { description: `${id} protected inspector settles without Delete` });
-      await waitNodeCount(2); await snapshot(`02-protected-${id}`, 'red');
+      await waitNodeCount(2);
+      if (!hostedWindows) await snapshot(`02-protected-${id}`, 'red');
     }
-    assert.deepEqual(graphFor(await save(), 'red.mp4'), graphFor(originalData, 'red.mp4'));
+    assert.deepEqual(graphFor(await save(), redName), graphFor(originalData, redName));
   });
   await step('Fuzzy node search filters tiles, shows empty results, and clears', async () => {
     const search = (await client.byLabel('Search nodes', { role: 'TextInput' }))[0];
@@ -427,6 +459,10 @@ async function runVideoCases() {
     await client.waitFor(async () => (await tiles()).length > 3, { description: 'restored node catalog' });
   }, { core: true });
 
+  if (hostedWindows) {
+    await close();
+    return;
+  }
   await step('The real catalog Invert transforms red GPU video to cyan', async () => {
     await selectNode('video');
     const before = new Set((await headers()).map(element => nodeState(element).id));
@@ -443,7 +479,7 @@ async function runVideoCases() {
     await audition('Grayscale', 'grayscale-red');
     await audition('Threshold', 'white');
     await audition('Invert', 'cyan');
-    assert.deepEqual(graphFor(await save(), 'red.mp4'), graphFor(originalData, 'red.mp4'));
+    assert.deepEqual(graphFor(await save(), redName), graphFor(originalData, redName));
     await click('Cancel effect preview');
     await waitColor('red');
     await audition('Invert', 'cyan');
@@ -458,15 +494,15 @@ async function runVideoCases() {
     await selectNode(invertId);
     assert.equal((await client.byLabel('Shader source', { role: 'TextInput', visible: false })).length, 0);
     assert.equal((await client.byLabel('Apply shader', { role: 'Button', visible: false })).length, 0);
-    const data = await save(); const graph = graphFor(data, 'red.mp4');
+    const data = await save(); const graph = graphFor(data, redName);
     assert(graph.edges.some(edge => edge.source === 'video' && edge.target === invertId));
     assert(graph.edges.some(edge => edge.source === invertId && edge.target === 'output'));
-    assert.deepEqual(graphFor(data, 'blue.mp4'), graphFor(originalData, 'blue.mp4'));
+    assert.deepEqual(graphFor(data, blueName), graphFor(originalData, blueName));
     return { nodeId: invertId };
-  }, { core: true });
+  }, { core: true, ...(hosted ? { displayName: 'The real catalog Invert transforms a red still to cyan' } : {}) });
   await step('Clip switching isolates graphs and uses the same final video viewer', async () => {
-    await selectClip('blue.mp4'); await waitNodeCount(2); await snapshot('04-isolated-blue', 'blue');
-    await selectClip('red.mp4'); await waitNodeCount(3); await snapshot('05-return-red-cyan', 'cyan');
+    await selectClip(blueName); await waitNodeCount(2); await snapshot('04-isolated-blue', 'blue');
+    await selectClip(redName); await waitNodeCount(3); await snapshot('05-return-red-cyan', 'cyan');
   }, { core: true });
   await step('Shared custom shader editor applies real constant green output', async () => {
     await selectNode('output');
@@ -474,7 +510,7 @@ async function runVideoCases() {
     await waitNodeCount(4); await waitColor('cyan');
     await selectNode(customId); await setShader(GREEN);
     await snapshot('06-custom-shader-green', 'green');
-    const node = graphFor(await save(), 'red.mp4').nodes.find(node => node.id === customId);
+    const node = graphFor(await save(), redName).nodes.find(node => node.id === customId);
     assert.equal(node.data.shaderCode, GREEN);
     return { nodeId: customId, shader: GREEN };
   }, { core: true });
@@ -504,14 +540,14 @@ async function runVideoCases() {
     await waitConnectionStart();
     await client.activate(await port(outputLabel, false));
     await snapshot('09-port-bypass-green', 'green');
-    let graph = graphFor(await save(), 'red.mp4');
+    let graph = graphFor(await save(), redName);
     assert(graph.edges.some(edge => edge.source === customId && edge.target === 'output'));
     await click('UNDO'); await snapshot('10-undo-port-reconnect-magenta', 'magenta');
     await selectNode(secondInvert.id); await activate('Delete node');
     await waitNodeCount(4); await snapshot('11-safe-serial-remove-green', 'green');
     await click('UNDO'); await waitNodeCount(5); await waitColor('magenta');
     await click('REDO'); await waitNodeCount(4); await snapshot('12-redo-serial-remove-green', 'green');
-    graph = graphFor(await save(), 'red.mp4');
+    graph = graphFor(await save(), redName);
     assert(!graph.nodes.some(node => node.id === secondInvert.id));
     assert(graph.edges.some(edge => edge.source === customId && edge.target === 'output'));
   }, { core: true });
@@ -555,11 +591,11 @@ async function runVideoCases() {
   }, { core: true });
   await step('Save preserves graph, uniforms, layout, clip isolation and source timestamps', async () => {
     savedData = await save();
-    const graph = graphFor(savedData, 'red.mp4'), custom = graph.nodes.find(node => node.id === customId);
+    const graph = graphFor(savedData, redName), custom = graph.nodes.find(node => node.id === customId);
     assert.equal(custom.data.label, RENAMED); assert.equal(custom.data.shaderCode, GAIN);
     assert.equal(custom.data.uniforms.gain, 0.25);
-    assert.deepEqual(graphFor(savedData, 'blue.mp4'), graphFor(originalData, 'blue.mp4'));
-    for (const name of ['red.mp4', 'blue.mp4']) {
+    assert.deepEqual(graphFor(savedData, blueName), graphFor(originalData, blueName));
+    for (const name of [redName, blueName]) {
       const before = clipFor(originalData, name), after = clipFor(savedData, name);
       for (const key of ['timeline_start', 'duration', 'source_in_pts', 'source_subtick_numerator', 'source_subtick_denominator']) assert.equal(after[key], before[key], `${name} ${key} must not be retimed by a static graph`);
     }
@@ -568,29 +604,29 @@ async function runVideoCases() {
   }, { core: true });
   await step('Reopen real native window restores editable graph and actual per-clip GPU output', async () => {
     await launch(project); await waitState('clips 2');
-    await click('Nodes workspace'); await selectClip('red.mp4');
+    await click('Nodes workspace'); await selectClip(redName);
     await waitNodeCount(4); await snapshot('17-reopened-dim-green', 'dim-green');
     await selectNode(customId);
     assert.equal(nodeState(await header(customId)).label, RENAMED);
     await collapseSection('SHADER EDITOR'); await collapseSection('OUTPUT SIZE');
     assert.equal((await revealInspector('Uniform gain')).accessibleValue, '0.25');
-    await selectClip('blue.mp4'); await waitNodeCount(2); await snapshot('18-reopened-isolated-blue', 'blue');
-    await selectClip('red.mp4'); await waitNodeCount(4); await snapshot('19-reopened-red-grade', 'dim-green');
+    await selectClip(blueName); await waitNodeCount(2); await snapshot('18-reopened-isolated-blue', 'blue');
+    await selectClip(redName); await waitNodeCount(4); await snapshot('19-reopened-red-grade', 'dim-green');
     assert.deepEqual(await save(), savedData, 'Save/reopen must preserve the complete document');
     await close();
   }, { core: true });
   let correctorId, correctorSaved;
   await step('Native Color Corrector creates a typed serial node and previews without saving transient values', async () => {
     await launch(project); await waitState('clips 2');
-    await click('Nodes workspace'); await selectClip('red.mp4');
+    await click('Nodes workspace'); await selectClip(redName);
     await selectNode(customId); await setShader(GREEN); await waitColor('green');
     const corrector = await addEffect('Color Corrector'); correctorId = corrector.id;
     await waitNodeCount(5); await selectNode(correctorId); await snapshot('20-native-corrector-identity', 'green');
     const baseline = await save(), node = correctorNode(baseline, correctorId);
     assert.equal(node.type, 'colorcorrector'); assert.equal(node.data.type, 'colorcorrector');
     assert.equal(node.data.shaderCode, ''); assert.equal(node.data.colorCorrector.primaries.exposure, 0);
-    assert(graphFor(baseline, 'red.mp4').edges.some(edge => edge.source === customId && edge.target === correctorId));
-    assert(graphFor(baseline, 'red.mp4').edges.some(edge => edge.source === correctorId && edge.target === 'output'));
+    assert(graphFor(baseline, redName).edges.some(edge => edge.source === customId && edge.target === correctorId));
+    assert(graphFor(baseline, redName).edges.some(edge => edge.source === correctorId && edge.target === 'output'));
     const exposure = await revealInspector(CORRECTOR_EXPOSURE);
     await client.click(exposure); await client.setValue(exposure, '-2');
     await snapshot('21-native-corrector-transient-gpu', 'dim-green');
@@ -599,7 +635,7 @@ async function runVideoCases() {
     const graded = await save(); assert.equal(correctorNode(graded, correctorId).data.colorCorrector.primaries.exposure, -2);
     await click('UNDO'); await correctorValue(0); await snapshot('22-native-corrector-one-step-undo', 'green');
     await click('REDO'); await correctorValue(-2); await snapshot('23-native-corrector-redo', 'dim-green');
-    assert.deepEqual(graphFor(graded, 'blue.mp4'), graphFor(originalData, 'blue.mp4'));
+    assert.deepEqual(graphFor(graded, blueName), graphFor(originalData, blueName));
   }, { core: true });
   await step('Native bypass, stage reset, cancellation and wheel drag retain one-gesture history', async () => {
     await client.click(await revealInspector('Corrector enabled', 'Checkbox')); await snapshot('24-native-corrector-bypass', 'green');
@@ -622,8 +658,8 @@ async function runVideoCases() {
     assert.deepEqual(await save(), beforeCancel, 'Cancelled native edit must not create document state');
     const switching = await revealInspector(CORRECTOR_EXPOSURE);
     await client.click(switching); await client.setValue(switching, '-1');
-    await selectClip('blue.mp4'); await waitColor('blue');
-    await selectClip('red.mp4'); await selectNode(correctorId); await correctorValue(-2); await waitColor('dim-green');
+    await selectClip(blueName); await waitColor('blue');
+    await selectClip(redName); await selectNode(correctorId); await correctorValue(-2); await waitColor('dim-green');
     assert.deepEqual(await save(), beforeCancel, 'Selection changes must discard a transient Corrector gesture');
     await client.activate(await revealInspector('Corrector primaries Offset', 'Button'));
     const wheel = await revealInspector('Offset color wheel; arrow keys adjust, Escape cancels', 'Button');
@@ -658,18 +694,18 @@ async function runVideoCases() {
     await click('NEXT'); await waitState('playhead 1 frames'); await click('SPLIT'); await waitState('clips 3');
     await selectNode(correctorId); await editCorrector(-1);
     data = await save();
-    const asset = data.assets.find(asset => asset.name === 'red.mp4');
+    const asset = data.assets.find(asset => asset.name === redName);
     const halves = data.tracks.flatMap(track => track.clips).filter(clip => clip.asset_id === asset.id).sort((a, b) => a.timeline_start - b.timeline_start);
     assert.equal(halves.length, 2);
     assert.deepEqual(halves.map(clip => clip.pipeline.graph.nodes.find(node => node.id === correctorId).data.colorCorrector.primaries.exposure), [-2, -1]);
     await click('UNDO'); await correctorValue(-2); await click('UNDO'); await waitState('clips 2');
     assert.deepEqual(await save(), beforeSplit, 'Undo split must restore the exact independent pipeline snapshot');
-    await selectClip('blue.mp4'); await snapshot('25-corrector-clip-isolation', 'blue');
-    await selectClip('red.mp4'); await selectNode(correctorId); await snapshot('26-corrector-isolated-return', 'dim-green');
+    await selectClip(blueName); await snapshot('25-corrector-clip-isolation', 'blue');
+    await selectClip(redName); await selectNode(correctorId); await snapshot('26-corrector-isolated-return', 'dim-green');
     correctorSaved = await save(); await close();
   });
   await step('Save and reopen restore the actual native Corrector and managed GPU result', async () => {
-    await launch(project); await waitState('clips 2'); await click('Nodes workspace'); await selectClip('red.mp4');
+    await launch(project); await waitState('clips 2'); await click('Nodes workspace'); await selectClip(redName);
     await click('Fit graph in view');
     await waitNodeCount(5); await selectNode(correctorId); await correctorValue(-2);
     await snapshot('27-reopened-native-corrector', 'dim-green');
@@ -691,9 +727,9 @@ async function runVideoCases() {
   await step('Duplicate, switch and remove independent grade versions on a clip', async () => {
     const path = join(output, 'grade-versions.oqvideo.json');
     await launch();
-    await fileAction('IMPORT', join(output, 'red.mp4'), 'Import media'); await waitState('assets 1');
+    await fileAction('IMPORT', join(output, redName), 'Import media'); await waitState('assets 1');
     await click('ADD CLIP'); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4'); await waitColor('red');
+    await click('Nodes workspace'); await selectClip(redName); await waitColor('red');
     const options = () => client.find({ label: 'Grade version', role: 'Combobox' });
     const choose = async (key, label) => {
       await client.click(await options()); await client.key(key); await client.key('\n');
@@ -717,7 +753,7 @@ async function runVideoCases() {
     assert.equal(grades.alternatives[0].label.name, 'Original');
     assert.equal(grades.alternatives[0].pipeline.graph.nodes.length, 2);
     await close();
-    await launch(path); await waitState('clips 1'); await click('Nodes workspace'); await selectClip('red.mp4');
+    await launch(path); await waitState('clips 1'); await click('Nodes workspace'); await selectClip(redName);
     await waitColor('cyan');
     await click('Grade versions'); assert.equal((await options()).accessibleValue, 'Night');
     await click('Remove grade'); assert.equal((await options()).accessibleValue, 'Original');
@@ -730,9 +766,9 @@ async function runVideoCases() {
   await step('Monitor the source and an intermediate node without changing the saved output', async () => {
     const path = join(output, 'monitor-tap.oqvideo.json');
     await launch();
-    await fileAction('IMPORT', join(output, 'red.mp4'), 'Import media'); await waitState('assets 1');
+    await fileAction('IMPORT', join(output, redName), 'Import media'); await waitState('assets 1');
     await click('ADD CLIP'); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4');
+    await click('Nodes workspace'); await selectClip(redName);
     await selectNode('video'); const { id: first } = await addEffect('Invert'); await waitColor('cyan');
     await selectNode(first); await addEffect('Invert'); await waitColor('red');
     await selectNode(first); await click('View selected node'); await waitColor('cyan');
@@ -747,9 +783,9 @@ async function runVideoCases() {
   await step('Mix ACEScg channels in the native grade, bypass and reset the matrix', async () => {
     const path = join(output, 'rgb-mixer.oqvideo.json');
     await launch();
-    await fileAction('IMPORT', join(output, 'red.mp4'), 'Import media'); await waitState('assets 1');
+    await fileAction('IMPORT', join(output, redName), 'Import media'); await waitState('assets 1');
     await click('ADD CLIP'); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4');
+    await click('Nodes workspace'); await selectClip(redName);
     await selectNode('video'); const corrector = await addEffect('Color Corrector');
     await selectNode(corrector.id); await waitColor('red');
     await client.activate(await revealInspector('Corrector palette RGB Mixer', 'Button'));
@@ -768,15 +804,15 @@ async function runVideoCases() {
     await click('UNDO'); await waitColor('mixed-red');
     await close();
     await launch(path); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4'); await waitColor('mixed-red');
+    await click('Nodes workspace'); await selectClip(redName); await waitColor('mixed-red');
     await close();
   }, { core: true });
   await step('Blend two image branches and composite a luminance matte', async () => {
     const path = join(output, 'compositing.oqvideo.json');
     await launch();
-    await fileAction('IMPORT', join(output, 'red.mp4'), 'Import media'); await waitState('assets 1');
+    await fileAction('IMPORT', join(output, redName), 'Import media'); await waitState('assets 1');
     await click('ADD CLIP'); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4');
+    await click('Nodes workspace'); await selectClip(redName);
     await selectNode('video'); const invert = await addEffect('Invert'); await waitColor('cyan');
     await selectNode(invert.id); const blend = await addEffect('Blend'); await waitColor('neutral-mid');
     await selectNode(blend.id);
@@ -798,15 +834,15 @@ async function runVideoCases() {
     await selectNode(mask.id); await activate('Delete node'); await waitColor('cyan');
     await click('UNDO'); await waitColor('masked-cyan');
     await close(); await launch(path); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4'); await waitColor('masked-cyan');
+    await click('Nodes workspace'); await selectClip(redName); await waitColor('masked-cyan');
     await close();
   }, { core: true });
   await step('Shape master and per-channel curves from the native grade inspector', async () => {
     const path = join(output, 'curves.oqvideo.json');
     await launch();
-    await fileAction('IMPORT', join(output, 'red.mp4'), 'Import media'); await waitState('assets 1');
+    await fileAction('IMPORT', join(output, redName), 'Import media'); await waitState('assets 1');
     await click('ADD CLIP'); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4');
+    await click('Nodes workspace'); await selectClip(redName);
     await selectNode('video'); const shader = await addEffect('Custom Shader');
     await selectNode(shader.id);
     await setShader(GREEN.replace('vec4f(0.0, 1.0, 0.0, 1.0)', 'vec4f(0.5, 0.5, 0.5, 1.0)'));
@@ -831,15 +867,15 @@ async function runVideoCases() {
     await client.activate(await revealInspector('Reset Curves', 'Button')); await waitColor('middle-gray');
     await click('UNDO'); await waitColor('dark-gray');
     await close(); await launch(path); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4'); await waitColor('dark-gray');
+    await click('Nodes workspace'); await selectClip(redName); await waitColor('dark-gray');
     await close();
   }, { core: true });
   await step('Compare the original and grade on the same frame with a monitor wipe', async () => {
     const path = join(output, 'compare.oqvideo.json');
     await launch();
-    await fileAction('IMPORT', join(output, 'red.mp4'), 'Import media'); await waitState('assets 1');
+    await fileAction('IMPORT', join(output, redName), 'Import media'); await waitState('assets 1');
     await click('ADD CLIP'); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4');
+    await click('Nodes workspace'); await selectClip(redName);
     await selectNode('video'); await addEffect('Invert'); await waitColor('cyan');
     await click('Compare original');
     const split = () => client.find({ label: 'Original comparison split', role: 'Slider' });
@@ -886,23 +922,23 @@ async function runVideoCases() {
     await writeFile(lut, `LUT_3D_SIZE ${size}\n${rows.join('\n')}\n`);
     await writeFile(invalid, 'LUT_3D_SIZE 2\n0 0 0\n');
     await launch();
-    await fileAction('IMPORT', join(output, 'red.mp4'), 'Import media'); await waitState('assets 1');
+    await fileAction('IMPORT', join(output, redName), 'Import media'); await waitState('assets 1');
     await click('ADD CLIP'); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4'); await selectNode('video');
+    await click('Nodes workspace'); await selectClip(redName); await selectNode('video');
     await fileAction('Import CUBE LUT', invalid, 'Load CUBE LUT');
     await waitState('CUBE sample count'); await waitNodeCount(2); await waitColor('red');
     await fileAction('Import CUBE LUT', lut, 'Load CUBE LUT'); await waitNodeCount(3); await waitColor('green');
     await fileAction('SAVE AS', path, 'Save project'); await waitState('Project saved');
     await click('UNDO'); await waitColor('red'); await click('REDO'); await waitColor('green');
     await close(); await unlink(lut); await launch(path); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4'); await waitColor('green');
+    await click('Nodes workspace'); await selectClip(redName); await waitColor('green');
     await close();
   }, { core: true });
   await step('Qualify a grade by hue and inspect the output matte', async () => {
     await launch();
-    await fileAction('IMPORT', join(output, 'red.mp4'), 'Import media'); await waitState('assets 1');
+    await fileAction('IMPORT', join(output, redName), 'Import media'); await waitState('assets 1');
     await click('ADD CLIP'); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4');
+    await click('Nodes workspace'); await selectClip(redName);
     await selectNode('video'); await addEffect('Invert'); await waitColor('cyan');
     const corrector = await addEffect('Color Corrector'); await selectNode(corrector.id);
     const edit = async (label, value) => {
@@ -930,15 +966,15 @@ async function runVideoCases() {
     await client.waitFor(async () => !(await button('SAVE')).accessibleEnabled,
       { description: 'Save is disabled after undo returns to the saved project' });
     await close(); await launch(project); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4'); await waitColor('dim-cyan');
+    await click('Nodes workspace'); await selectClip(redName); await waitColor('dim-cyan');
     await close();
   }, { core: true });
   await step('Capture, compare, remove and reopen embedded reference stills', async () => {
     const path = join(output, 'reference-stills.oqvideo.json');
     await launch();
-    await fileAction('IMPORT', join(output, 'red.mp4'), 'Import media'); await waitState('assets 1');
+    await fileAction('IMPORT', join(output, redName), 'Import media'); await waitState('assets 1');
     await click('ADD CLIP'); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4'); await waitColor('red');
+    await click('Nodes workspace'); await selectClip(redName); await waitColor('red');
     await click('Grab still'); await waitState('Reference still captured');
     await selectNode('video'); await addEffect('Invert'); await waitColor('cyan');
     await click('Grab still'); await waitState('Reference still captured');
@@ -959,16 +995,16 @@ async function runVideoCases() {
     await client.waitFor(async () => !(await button('SAVE')).accessibleEnabled,
       { description: 'Save is disabled after undo returns to the saved project' });
     await close(); await launch(path); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4');
+    await click('Nodes workspace'); await selectClip(redName);
     await click('Show still'); await waitColor('red'); await click('Show live'); await waitColor('cyan');
     await close();
   }, { core: true });
   await step('Bypass one image node without losing authored settings or connections', async () => {
     const path = join(output, 'bypass.oqvideo.json');
     await launch();
-    await fileAction('IMPORT', join(output, 'red.mp4'), 'Import media'); await waitState('assets 1');
+    await fileAction('IMPORT', join(output, redName), 'Import media'); await waitState('assets 1');
     await click('ADD CLIP'); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4');
+    await click('Nodes workspace'); await selectClip(redName);
     await selectNode('video'); const invert = await addEffect('Invert'); await waitColor('cyan');
     await selectNode(invert.id); await click('Bypass node'); await waitColor('red'); await waitNodeCount(3);
     await fileAction('SAVE AS', path, 'Save project'); await waitState('Project saved');
@@ -977,7 +1013,7 @@ async function runVideoCases() {
     assert.equal(graph.edges.find(edge => edge.target === 'output').source, invert.id);
     await click('Enable node'); await waitColor('cyan'); await click('UNDO'); await waitColor('red');
     await close(); await launch(path); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4'); await waitColor('red');
+    await click('Nodes workspace'); await selectClip(redName); await waitColor('red');
     await selectNode(invert.id); await click('Enable node'); await waitColor('cyan');
     await click('SAVE'); await waitState('Project saved'); await close();
   }, { core: true });
@@ -991,10 +1027,10 @@ async function parameterControls() {
     }));
     const args = ['--parameter-presentation', display];
     await launch(undefined, args);
-    await fileAction('IMPORT', generate('red.mp4', 'red'), 'Import media');
+    await fileAction('IMPORT', generate(redName, 'red'), 'Import media');
     await waitState('assets 1');
     await click('ADD CLIP'); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4'); await selectNode('video');
+    await click('Nodes workspace'); await selectClip(redName); await selectNode('video');
     const corrector = await addEffect('Color Corrector'); await selectNode(corrector.id);
     const edit = async (label, value) => {
       const input = await revealInspector(label);
@@ -1015,7 +1051,7 @@ async function parameterControls() {
     await click('REDO'); await waitColor('white');
     await close();
     await launch(project, args); await waitState('clips 1');
-    await click('Nodes workspace'); await selectClip('red.mp4'); await waitColor('white');
+    await click('Nodes workspace'); await selectClip(redName); await waitColor('white');
     await selectNode(corrector.id);
     assert.equal(Number((await revealInspector('Corrector Warmth override')).accessibleValue), 25);
     await close();
@@ -1066,7 +1102,10 @@ async function parameterControls() {
 try {
   if (parametersOnly) await parameterControls();
   else if (stillOnly) await stillImageRoundTrip();
-  else await runVideoCases();
+  else {
+    await runVideoCases();
+    if (hosted && !hostedWindows) await parameterControls();
+  }
   report.passed = true;
 } catch (error) {
   report.error = error.stack;
