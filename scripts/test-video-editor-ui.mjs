@@ -722,7 +722,23 @@ async function shortTimelineRoundTrip() {
  };
  const waitFrame = () => ciUiOnly ? undefined : waitState('source PTS 0 ns · CPU image bytes 0');
  await step('Import red on hardware and place clip',async()=>{await fileAction('IMPORT',red,'Import media');await waitState('assets 1');await waitFrame();await snapshotIfReadable('03-red-media','red');await click('ADD CLIP');await waitState('clips 1');}, { core: true, hostedTitle: 'Import a still and place it on the timeline' });
- await step('Import blue and verify exact adjacent placement via media plus',async()=>{await fileAction('IMPORT',blue,'Import media');await waitState('assets 2');await waitFrame();await client.click(await assetCard(redName));await client.click(await assetCard(blueName));if (captureSnapshots) await expectColor('blue');await snapshotIfReadable('04-blue-media','blue');await click(ciUiOnly ? 'ADD CLIP' : `Add ${blueName} to timeline`);await waitState('clips 2');for(let n=0;n<6;n++)await click('ZOOM OUT');assert((await timeline(blueName))[0].accessibleDescription.includes('start 90 frames; duration 90'));}, { core: true, hostedTitle: 'Place a second still at the exact adjacent frame' });
+ await step('Import blue and verify exact adjacent placement via media plus', async () => {
+   await fileAction('IMPORT', blue, 'Import media');
+   await waitState('assets 2');
+   await waitFrame();
+   if (ciUiOnly && captureSnapshots) {
+     await client.activate(await assetCard(blueName));
+   } else {
+     await client.click(await assetCard(redName));
+     await client.click(await assetCard(blueName));
+   }
+   if (captureSnapshots) await expectColor('blue');
+   await snapshotIfReadable('04-blue-media', 'blue');
+   await click(ciUiOnly ? 'ADD CLIP' : `Add ${blueName} to timeline`);
+   await waitState('clips 2');
+   for (let n = 0; n < 6; n++) await click('ZOOM OUT');
+   assert((await timeline(blueName))[0].accessibleDescription.includes('start 90 frames; duration 90'));
+ }, { core: true, hostedTitle: 'Place a second still at the exact adjacent frame' });
  await step('Move with one undo/redo; black gap',async()=>{const item=(await timeline(blueName))[0];await client.drag(item,{x:item.absolutePosition.x+item.size.width/2+40,y:item.absolutePosition.y+item.size.height/2});await client.waitFor(async()=> (await timeline(blueName))[0].accessibleDescription.includes('start 100 frames'),{description:'clip move'});await click('UNDO');assert((await timeline(blueName))[0].accessibleDescription.includes('start 90 frames'));await click('REDO');assert((await timeline(blueName))[0].accessibleDescription.includes('start 100 frames'));if (!ciUiOnly) await waitState('source PTS gap ns');await snapshotIfReadable('05-gap','black');}, { core: true, hostedTitle: 'Move a clip with one-step undo and redo' });
  await step('Trim both edges with actual gestures',async()=>{for(const [edge,delta,expected]of [['start',40,'start 10 frames; duration 80'],['end',-40,'start 10 frames; duration 70']]){const item=await client.find({label:`Trim ${edge} of ${redName}`,role:'Button'});await client.drag(item,{x:item.absolutePosition.x+item.size.width/2+delta,y:item.absolutePosition.y+item.size.height/2});await client.waitFor(async()=> (await timeline(redName))[0].accessibleDescription.includes(expected),{description:`trim ${edge}`});}}, { core: true });
  await step('Split at frame45, lift and undo',async()=>{await client.click((await timeline(redName))[0]);for(let n=0;n<35;n++)await click('NEXT');await waitState('playhead 45 frames');await click('SPLIT');await waitState('clips 3');assert.deepEqual((await timeline(redName)).map(i=>i.accessibleDescription),['Timeline start 10 frames; duration 35 frames','Timeline start 45 frames; duration 35 frames']);await click('DELETE');await waitState('clips 2');await click('UNDO');await waitState('clips 3');await snapshotIfReadable('06-split');}, { core: true });
