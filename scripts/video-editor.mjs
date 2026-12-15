@@ -117,6 +117,7 @@ if (uiModes.includes(mode)) {
     const { default: installer } = await import('@ffmpeg-installer/ffmpeg');
     env.OPEN_QUARTZ_HOSTED_FFMPEG = installer.path;
     env.OPEN_QUARTZ_TEST_FFMPEG_PATH = installer.path;
+    env.RUST_BACKTRACE ??= '1';
     // Keep the default 1440×900 logical workspace visible on the hosted
     // macOS display, which can have only 645 pixels of usable height.
     if (!windows) env.SLINT_SCALE_FACTOR ??= '0.65';
