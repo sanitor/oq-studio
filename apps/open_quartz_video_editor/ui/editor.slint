@@ -316,6 +316,7 @@ component AudioTimelineClip inherits Rectangle {
         zoom: root.zoom; scroll_x: root.scroll_x; cancel_token: root.cancel_token;
         accessible-role: button; accessible-label: "Audio clip " + root.item.name;
         accessible-description: root.item.description;
+        accessible-action-default => { root.clicked(); }
         began => { root.begin(root.body_mode(self.mouse-x, self.mouse-y)); }
         preview(value, x, y) => { root.update(value, x, y); }
         finished(value, x, y) => { root.finish(value); }
@@ -412,6 +413,7 @@ component TimelineClip inherits Rectangle {
     accessible-role: button;
     accessible-label: root.item.asset_name;
     accessible-description: "Timeline start " + root.item.start + " frames; duration " + root.item.duration + " frames" + (root.error == "" ? "" : "; " + root.error);
+    accessible-action-default => { root.clicked(false); }
     // A rounded clip in FemtoVG allocates an offscreen target for the whole
     // timeline item, which can exceed the GPU texture limit for ordinary media.
     // Keep the rounded shell, but scissor its contents with a square inset.

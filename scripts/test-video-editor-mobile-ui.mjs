@@ -5528,7 +5528,7 @@ const cases = [
     const at = frame => client.waitFor(async () =>
       (await timelineRows(name)).find(item => item.accessibleDescription.includes(`start ${frame} frames`)),
     { description: `visible retime clip at frame ${frame}` });
-    await client.click(await at(0));
+    await activate(() => at(0));
     await changeSpeed(50);
     await waitState('Video track clips cannot overlap');
     assert.equal((await timelineRows(name)).length, 2);
@@ -5540,11 +5540,18 @@ const cases = [
     assert((await at(0)).accessibleDescription.includes('duration 30 frames'));
     await timelineCommand('Monitoring', 'Audio mixer');
     await click('Unlock Audio 1');
+    await control('Lock Audio 1');
     await click('Close Audio mixer');
-    await client.click(await at(30));
+    await fitTimeline();
+    await activate(() => at(30));
+    await click('Properties');
+    const selectedTiming = await revealProperty('clip_properties', 'Timeline start');
+    assert.equal(Number(selectedTiming.accessibleValue), 30);
+    await click('Close inspector');
     await timelineCommand('Clip tools', 'Delete clip');
     await waitState('clips 1');
-    await client.click(await at(0));
+    await fitTimeline();
+    await activate(() => at(0));
     await changeSpeed(400);
     await clipFrames(name, 15);
     await click('Play');
@@ -5555,12 +5562,12 @@ const cases = [
     await clipFrames(name, 120);
     await showAudioLanes();
     await audioRange(name, '0 samples to 192000');
-    await client.click(await audioClip(name));
+    await activate(() => audioClip(name));
     await openAudioProperties();
     await client.activate(await revealAudioProperty('Unlink audio', 'Button'));
     await click('Close inspector');
     await scrollArea('timeline_scroll', 0, 1000);
-    await client.click(await at(0));
+    await activate(() => at(0));
     await changeSpeed(100);
     await clipFrames(name, 60);
     await showAudioLanes();
