@@ -42,11 +42,16 @@ const server=createServer();await new Promise(r=>server.listen(0,'127.0.0.1',r))
 let child,client,exited,stdout='',stderr='';
 const project=join(output,'edit.oqvideo.json');
 async function launch(path){
-  stdout='';stderr='';child=spawn(binary,[...(mobileOnly?['--mobile-ui']:[]),...(path?['--project',path]:[])],{env:{...process.env,SLINT_MCP_PORT:String(port),OPEN_QUARTZ_UI_CLOSE_STDIN:'1',OPEN_QUARTZ_EDITOR_RECOVERY_DIR:join(output,'recovery'),OPEN_QUARTZ_RENDER_QUEUE_DIR:join(output,'render-queue'),OPEN_QUARTZ_PROXY_CACHE_DIR:join(output,'proxies'),OPEN_QUARTZ_PANORAMA_MEDIA_DIR:join(output,'panorama-media')},stdio:['pipe','pipe','pipe']});
+  stdout='';stderr='';child=spawn(binary,[...(mobileOnly?['--mobile-ui']:[]),...(path && !ciUiOnly ? ['--project', path] : [])],{env:{...process.env,SLINT_MCP_PORT:String(port),OPEN_QUARTZ_UI_CLOSE_STDIN:'1',OPEN_QUARTZ_EDITOR_RECOVERY_DIR:join(output,'recovery'),OPEN_QUARTZ_RENDER_QUEUE_DIR:join(output,'render-queue'),OPEN_QUARTZ_PROXY_CACHE_DIR:join(output,'proxies'),OPEN_QUARTZ_PANORAMA_MEDIA_DIR:join(output,'panorama-media')},stdio:['pipe','pipe','pipe']});
   child.stdout.on('data',data=>stdout+=data);child.stderr.on('data',data=>stderr+=data);
   exited=new Promise((accept,reject)=>{child.once('error',reject);child.once('close',(code,signal)=>accept({code,signal}));});
   client=new SlintUiClient(`http://127.0.0.1:${port}/mcp`);
   await client.waitFor(async()=>{try{await client.init();await client.useWindow();return true;}catch{return false;}},{description:'native editor window'});
+  if (path && ciUiOnly) {
+    // Initialize the window surface before the opened project submits a preview frame.
+    await fileAction('OPEN', path, 'Open project');
+    await waitState('Project opened');
+  }
 }
 async function close() {
   if (mobileOnly) child.stdin.end('close\n');
