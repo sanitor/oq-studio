@@ -568,8 +568,22 @@ async function recoveryRoundTrip() {
 }
 async function editorialTimelineRoundTrip(fixturePath, foregroundName, backgroundName) {
  const timelineToolsProject = join(output, 'timeline-tools.oqvideo.json');
- const item = async name => (await timeline(name))[0];
+ const item = name => client.waitFor(async () => (await timeline(name))[0],
+   { description: `visible timeline clip ${name}` });
  const shiftSelect = async name => client.click(await item(name), { modifiers: { shift: true } });
+ const openTimeline = async path => {
+   await launch(path);
+   await waitState('clips 3');
+   if (!ciUiOnly) return;
+   const viewport = await client.find({ id: 'EditorWindow::timeline_scroll' });
+   const minimumHeight = 200;
+   if (viewport.size.height >= minimumHeight) return;
+   const divider = await client.find({ label: 'Resize timeline', role: 'Button' });
+   const { x, y } = center(divider);
+   await client.drag(divider, { x, y: y - (minimumHeight - viewport.size.height + 12) });
+   await client.waitFor(async () => (await client.find({ id: 'EditorWindow::timeline_scroll' })).size.height >= minimumHeight,
+     { description: 'timeline viewport fits both video lanes' });
+ };
  const snapProject = join(output, 'timeline-snap.oqvideo.json');
  const dragTimelineBy = async (element, frames) => {
    await client.drag(element, { x: center(element).x + 4 * frames, y: center(element).y });
@@ -589,7 +603,7 @@ async function editorialTimelineRoundTrip(fixturePath, foregroundName, backgroun
      { id: 'snap-trim', frame: 72, name: 'Trim reference' },
    ];
    await writeFile(snapProject, JSON.stringify(fixture));
-   await launch(snapProject); await waitState('clips 3');
+   await openTimeline(snapProject);
    await zoomForSnapping();
    const snap = () => client.find({ label: 'Toggle timeline snapping', role: 'Button' });
    assert.equal((await snap()).accessibleDescription, 'Snapping enabled');
@@ -617,7 +631,7 @@ async function editorialTimelineRoundTrip(fixturePath, foregroundName, backgroun
    await close();
  }, { core: true });
  await step('A selected clip on another track can anchor a snapped group move', async () => {
-   await launch(snapProject); await waitState('clips 3');
+   await openTimeline(snapProject);
    await zoomForSnapping();
    await client.click(await item(foregroundName));
    await shiftSelect(backgroundName); await waitState('2 selected');
@@ -637,7 +651,7 @@ async function editorialTimelineRoundTrip(fixturePath, foregroundName, backgroun
    Object.assign(lower.clips[0], { timeline_start: 4, duration: 6 });
    fixture.data.tracks = [upper, lower];
    await writeFile(timelineToolsProject, JSON.stringify(fixture));
-   await launch(timelineToolsProject); await waitState('clips 3');
+   await openTimeline(timelineToolsProject);
    await client.click(await item(foregroundName)); await waitState('playhead 7 frames');
    await shiftSelect(backgroundName); await waitState('2 selected');
    const first = await item(foregroundName);
@@ -665,7 +679,7 @@ async function editorialTimelineRoundTrip(fixturePath, foregroundName, backgroun
    await close();
  }, { core: true });
  await step('Reject a conflicting group move and reopen and remove a saved timeline marker', async () => {
-   await launch(join(output, 'timeline-marker.oqvideo.json')); await waitState('clips 3');
+   await openTimeline(join(output, 'timeline-marker.oqvideo.json'));
    await click('Go to Cutaway'); await waitState('playhead 7 frames');
    assert.equal((await findInput('Marker name')).accessibleValue, 'Cutaway');
    await click('Remove marker');
