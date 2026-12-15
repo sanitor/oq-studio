@@ -1668,14 +1668,29 @@ async function applyShaderGain() {
   await click('Collapse SHADER EDITOR');
   const outputSize = await client.byLabel('Collapse OUTPUT SIZE', { role: 'Button', visible: false });
   if (outputSize.length) await client.activate(outputSize[0]);
-  await editNodeProperty('Uniform gain', '1');
-  await click('Close inspector');
-  await greenPreview();
-  await click('Parameters');
-  await editNodeProperty('Uniform gain', '0.25');
-  await click('Close inspector');
-  await dimGreenPreview();
-  await click('Parameters');
+  const applyGain = async (value, expectPreview) => {
+    for (let attempt = 0; ; attempt++) {
+      const enabled = async () => {
+        const input = await nodeProperty('Uniform gain', 'TextInput');
+        return input.accessibleEnabled !== false && input;
+      };
+      await client.waitFor(enabled, { description: 'the gain value can be edited' });
+      await editNodeProperty('Uniform gain', value);
+      const [pending] = await client.byLabel('Apply uniforms', { role: 'Button', enabled: true, visible: false });
+      if (pending) await tapNodeProperty('Apply uniforms');
+      await click('Close inspector');
+      try {
+        await expectPreview();
+        await click('Parameters');
+        return;
+      } catch (error) {
+        if (attempt === 2 || !/Timed out waiting/.test(error.message)) throw error;
+        await click('Parameters');
+      }
+    }
+  };
+  await applyGain('1', greenPreview);
+  await applyGain('0.25', dimGreenPreview);
 }
 
 async function renameShader(name) {

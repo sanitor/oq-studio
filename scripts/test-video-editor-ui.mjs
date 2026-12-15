@@ -145,7 +145,7 @@ const previewColors = {
   'three-quarter': [[218, 234], [0, 24], [125, 150]],
   black: [[0, 4], [0, 4], [0, 4]],
 };
-async function previewHasColor(png, color) {
+async function previewHasColor(png, color, sampleRadius = 15) {
   const preview = await client.find({ label: 'Video preview', role: 'Image' });
   const image = decodePng(png);
   const window = await client.windowProperties();
@@ -155,8 +155,8 @@ async function previewHasColor(png, color) {
   const position = center(preview);
   const x = Math.floor(position.x * sx);
   const y = Math.floor(position.y * sy);
-  const radiusX = Math.max(1, Math.floor(15 * Math.min(1, sx)));
-  const radiusY = Math.max(1, Math.floor(15 * Math.min(1, sy)));
+  const radiusX = Math.max(1, Math.floor(sampleRadius * Math.min(1, sx)));
+  const radiusY = Math.max(1, Math.floor(sampleRadius * Math.min(1, sy)));
   const ranges = previewColors[color] || previewColors.black;
   let hits = 0;
   for (let dy = -radiusY; dy < radiusY; dy++) {
@@ -171,8 +171,8 @@ async function previewHasColor(png, color) {
   return hits >= 4 * radiusX * radiusY * (890 / 900);
 }
 async function snapshot(name,color){const path=join(output,`${name}.png`);const png=await client.screenshot(path);report.screenshots.push(path);if(color)assert(await previewHasColor(png,color),`${name}: wrong visible ${color} pixels`);return png;}
-async function expectColor(color) {
-  await client.waitFor(async () => previewHasColor(await client.screenshot(), color),
+async function expectColor(color, sampleRadius) {
+  await client.waitFor(async () => previewHasColor(await client.screenshot(), color, sampleRadius),
     { description: `composited ${color} pixels` });
 }
 async function step(name, run, { core = false, hostedTitle } = {}) {
@@ -921,7 +921,7 @@ async function playbackRoundTrip() {
    }, { description: 'the playing video advances the native sequence clock' });
    const pause = await client.waitFor(async () => (await client.byLabel('PAUSE', { role: 'Button', enabled: true }))[0],
      { description: 'Pause is available while the sequence plays' });
-   await client.activate(pause);
+   await client.click(pause);
    await client.waitFor(async () => (await client.byLabel('PLAY', { role: 'Button', enabled: true }))[0],
      { description: 'Play is available once the sequence pauses' });
    const paused = await playhead();
@@ -929,6 +929,8 @@ async function playbackRoundTrip() {
    await snapshot('07-playing-paused', 'red');
    await delay(200);
    assert.equal(await playhead(), paused);
+   await fileAction('SAVE AS', join(output, 'playback.oqvideo.json'), 'Save project');
+   await waitState('Project saved');
    await close();
  }, { core: true });
 }
@@ -2842,7 +2844,8 @@ async function runVideoCases() {
    await click('NEXT'); await expectColor('blue');
    await choose('Keyframe interpolation', ['\uf701'], 'Linear');
    await click('PREVIOUS'); await expectColor('blue');
-   await click('PREVIOUS'); await expectColor('red');
+   // The crop edge is close to the center sample at this frame.
+   await click('PREVIOUS'); await expectColor('red', 4);
    await choose('Keyframe interpolation', ['\uf701', '\uf701'], 'Bezier');
    const plot = await client.find({ label: 'Bezier curve' });
    const graph = plot.absolutePosition;
