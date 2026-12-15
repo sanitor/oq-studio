@@ -1537,8 +1537,7 @@ async function openCorrector(name, total = 1) {
 
 const exposureLabel = 'Corrector Exposure (stops)';
 const exposureInput = () => revealNodeProperty(exposureLabel);
-const nodeProperty = (label, role = 'Button') => label === 'Apply Color Corrector'
-  ? control(label, role) : revealNodeProperty(label, role);
+const nodeProperty = (label, role = 'Button') => revealNodeProperty(label, role);
 
 async function editNodeProperty(label, value) {
   await waitForPipeline();
@@ -1566,12 +1565,22 @@ async function toggleNodeCheckbox(label) {
 }
 
 async function applyCorrectorDraft() {
-  const drafts = () => client.byLabel('Discard changes', { role: 'Button', visible: false });
-  if ((await drafts()).length) {
-    await activate(() => nodeProperty('Apply Color Corrector'));
-    await client.waitFor(async () => !(await drafts()).length, { description: 'Color Corrector changes applied' });
-    await waitForPipeline();
-  }
+  let submitted = false;
+  await client.waitFor(async () => {
+    const drafts = await client.byLabel('Discard changes', { role: 'Button', visible: false });
+    if (!drafts.length) return true;
+    if (submitted) return false;
+    const [apply] = await client.byLabel('Apply Color Corrector', { role: 'Button', enabled: true });
+    if (!apply) return false;
+    try {
+      await client.activate(apply);
+      submitted = true;
+    } catch (error) {
+      if (!/destroyed|stale/i.test(error.message)) throw error;
+    }
+    return false;
+  }, { description: 'Color Corrector changes applied' });
+  await waitForPipeline();
 }
 
 async function editExposure(value) {
