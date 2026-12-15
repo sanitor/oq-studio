@@ -730,8 +730,37 @@ async function shortTimelineRoundTrip() {
  await step('Cancel active drag with Escape',async()=>{const item=(await timeline(blueName))[0];const moving=client.drag(item,{x:item.absolutePosition.x+item.size.width/2+160,y:item.absolutePosition.y+item.size.height/2});await delay(120);await client.key('\u001b');await moving;assert((await timeline(blueName))[0].accessibleDescription.includes('start 100 frames'));});
  if (!ciUiOnly) await step('Play and pause real GPU video',async()=>{await client.click((await timeline(blueName))[0]);await click('PLAY');await client.waitFor(async()=>/playhead 1[1-7]\d frames/.test(await state()),{description:'video playback'});await click('PAUSE');await snapshotIfReadable('07-playing-paused','blue');const paused=await state();await delay(200);assert.equal((await state()).match(/playhead (\d+)/)[1],paused.match(/playhead (\d+)/)[1]);}, { core: true });
  await step('Save project through UI and verify source timestamps',async()=>{await fileAction('SAVE AS',editedProject,'Save project');await waitState('Project saved');const data=JSON.parse(await readFile(editedProject,'utf8')).data;assert.equal(data.width,640);assert.equal(data.height,360);assert.deepEqual(data.tracks.flatMap(track => track.clips).map(c=>[c.timeline_start,c.duration]),[[10,35],[45,35],[100,90]]);const asset=data.assets.find(a=>a.name===redName);if (!ciUiOnly) assert.equal(data.tracks.flatMap(track => track.clips)[0].source_in_pts,asset.start_pts+asset.time_base.denominator/asset.time_base.numerator/3);assert(!data.assets[0].path.startsWith('/'));await close();}, { core: true, hostedTitle: 'Save exact edited clip placements through the native project dialog' });
- await step('Reopen, detect missing media and reject wrong relink',async()=>{await rename(red,relocated);await launch(editedProject);await waitState('clips 3');const item=(await client.byLabel(redName,{role:'Button'})).find(i=>i.accessibleDescription?.includes('; offline'));assert(item);await client.click(item);await waitState('Media offline');await snapshotIfReadable('08-offline');await fileAction('RELINK',blue,'Relink media');await waitState('does not match');assert((await client.byLabel(redName,{role:'Button'})).some(i=>i.accessibleDescription?.includes('; offline')));}, { core: true });
- await step('Relink matching original and restore hardware image',async()=>{await fileAction('RELINK',relocated,'Relink media');await client.waitFor(async()=> (await buttons(redName)).some(i=>i.accessibleDescription?.includes('; online')),{description:'matched relink'});const item=(await buttons(redName)).find(i=>i.accessibleDescription?.includes('; online'));await client.click(item);await waitFrame();await snapshotIfReadable('09-restored','red');await click('SAVE');await waitState('Project saved');if (ciUiOnly) { const { data } = JSON.parse(await readFile(editedProject, 'utf8')); const asset = data.assets.find(asset => asset.name === redName); assert.equal(basename(asset.path), basename(relocated)); }await close();}, { core: true, hostedTitle: 'Relink a matching still and persist its recovered path' });
+ await step('Reopen, detect missing media and reject wrong relink', async () => {
+   await rename(red, relocated);
+   await launch(editedProject);
+   await waitState('clips 3');
+   const offline = await assetCard(redName);
+   assert(offline.accessibleDescription.endsWith('; offline'));
+   await client.activate(offline);
+   if (captureSnapshots) await waitState('Media offline');
+   else await client.waitFor(async () => (await buttons('RELINK')).some(button => button.accessibleEnabled),
+     { description: 'offline asset selection enables Relink' });
+   await snapshotIfReadable('08-offline');
+   await fileAction('RELINK', blue, 'Relink media');
+   await waitState('does not match');
+   assert((await assetCard(redName)).accessibleDescription.endsWith('; offline'));
+ }, { core: true });
+ await step('Relink matching original and restore hardware image', async () => {
+   await fileAction('RELINK', relocated, 'Relink media');
+   await client.waitFor(async () => (await assetCard(redName)).accessibleDescription.endsWith('; online'),
+     { description: 'matched relink' });
+   await client.activate(await assetCard(redName));
+   await waitFrame();
+   await snapshotIfReadable('09-restored', 'red');
+   await click('SAVE');
+   await waitState('Project saved');
+   if (ciUiOnly) {
+     const { data } = JSON.parse(await readFile(editedProject, 'utf8'));
+     const asset = data.assets.find(asset => asset.name === redName);
+     assert.equal(basename(asset.path), basename(relocated));
+   }
+   await close();
+ }, { core: true, hostedTitle: 'Relink a matching still and persist its recovered path' });
 }
 
 async function runVideoCases() {
