@@ -1638,7 +1638,9 @@ async function runVideoCases() {
    await click('Overwrite'); await waitState('assets 3; clips 3');
    assert.deepEqual(await positions(incoming), [[0, 1], [16, 74]]);
    assert.deepEqual(await positions(outgoing), [[1, 15]]);
-   await enter(await findInput('Roll cut (frame)'), 15);
+   await enter(await clipControl('Roll cut (frame)'), 15);
+   await client.waitFor(async () => (await item(outgoing)).accessibleDescription === 'Timeline start 1 frames; duration 14 frames',
+     { description: 'the outgoing clip is shortened by one frame after the roll' });
    assert.deepEqual(await positions(outgoing), [[1, 14]]);
    assert.deepEqual(await positions(incoming), [[0, 1], [15, 75]]);
 
@@ -1658,8 +1660,7 @@ async function runVideoCases() {
    await click('FIT TIMELINE');
    await click('Lock Audio 1');
    await client.click(await item(outgoing));
-   const roll = () => client.waitFor(async () => (await client.byLabel('Roll cut (frame)', { role: 'TextInput' }))[0],
-     { description: 'selected outgoing clip exposes its roll cut' });
+   const roll = () => clipControl('Roll cut (frame)');
    await enter(await roll(), 16);
    await waitState('Audio 1 is locked');
    assert.deepEqual(await positions(outgoing), [[1, 14]]);
@@ -1679,11 +1680,11 @@ async function runVideoCases() {
    await launch(audioProject); await waitState('clips 1');
    await click('Lock Audio 1');
    await client.click(await item('linked-tone.mp4'));
-   await enter(await findInput('Timeline end'), 45);
+   await enter(await clipControl('Timeline end'), 45);
    await waitState('Audio 1 is locked');
    assert((await item('linked-tone.mp4')).accessibleDescription.includes('duration 90 frames'));
    await click('Unlock Audio 1');
-   await enter(await findInput('Timeline end'), 60);
+   await enter(await clipControl('Timeline end'), 60);
    assert((await audioClip('linked-tone.mp4')).accessibleDescription.startsWith('0 samples to 96000'));
    await click('UNDO');
    assert((await audioClip('linked-tone.mp4')).accessibleDescription.startsWith('0 samples to 144000'));
@@ -1722,13 +1723,14 @@ async function runVideoCases() {
  await step('Unlink and edit source, position, trim and gain at sample precision', async () => {
    await launch(audioProject); await waitState('clips 1');
    await client.click(await audioClip('linked-tone.mp4'));
-   assert.equal(Boolean((await findInput('Audio start')).accessibleEnabled), false);
+   const audioField = label => clipControl(label, 'TextInput', 'audio_properties');
+   assert.equal(Boolean((await audioField('Audio start')).accessibleEnabled), false);
    await click('Unlink audio');
    const length = 144000;
-   await enter(await findInput('Audio start'), 123);
-   await enter(await findInput('Audio end'), 48123);
-   await enter(await findInput('Audio source in'), 24000);
-   await enter(await findInput('Audio clip gain (%)'), 50);
+   await enter(await audioField('Audio start'), 123);
+   await enter(await audioField('Audio end'), 48123);
+   await enter(await audioField('Audio source in'), 24000);
+   await enter(await audioField('Audio clip gain (%)'), 50);
    assert((await audioClip('linked-tone.mp4')).accessibleDescription.startsWith('123 samples to 48123'));
    await client.click(await clipControl('Delete audio clip', 'Button', 'audio_properties'));
    await client.waitFor(async () => (await client.byLabel('Audio clip linked-tone.mp4', {
