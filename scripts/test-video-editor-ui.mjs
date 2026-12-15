@@ -101,6 +101,12 @@ async function fileAction(action, path, submit) {
 }
 const timeline=async name=>(await buttons(name)).filter(item=>item.accessibleDescription?.startsWith('Timeline start'));
 const findInput = label => client.find({ label, role: 'TextInput' });
+async function setSequenceSize(width, height) {
+  await click('SEQUENCE');
+  await client.setValue(await findInput('Sequence width'), width);
+  await client.setValue(await findInput('Sequence height'), height);
+  await click('Apply settings');
+}
 async function assetCard(name) {
   const visibleCard = async () => {
     const cards = (await buttons(name)).filter(item => item.typeNamesAndIds?.some(type => type.typeName === 'AssetCard'));
@@ -907,10 +913,7 @@ async function playbackRoundTrip() {
    const source = generate('playback-red.mp4', 'red', 12);
    const playhead = async () => Number((await state()).match(/playhead (\d+) frames/)?.[1]);
    await launch();
-   await click('SEQUENCE');
-   await client.setValue(await findInput('Sequence width'), '320');
-   await client.setValue(await findInput('Sequence height'), '180');
-   await click('Apply settings');
+   await setSequenceSize(320, 180);
    await fileAction('IMPORT', source, 'Import media');
    await waitState('assets 1');
    await click('ADD CLIP');
@@ -1011,14 +1014,14 @@ async function runVideoCases() {
   await snapshot('13-long-reopened','red');await close();
  });
  const multiProject = join(output, 'multitrack.oqvideo.json');
- // Preserve two live streams and different cadences on the hosted adapter
- // with a smaller fixture for the preview readback during pointer movement.
- const layerSize = hostedParity ? '640x360' : '1920x1080';
- const background = generate('background.mp4', 'blue', 5, 30, layerSize);
- const foreground = generate('foreground.mp4', 'red', 5, 24, layerSize);
+ const background = generate('background.mp4', 'blue', 5, 30, '1920x1080');
+ const foreground = generate('foreground.mp4', 'red', 5, 24, '1920x1080');
  const item = async name => (await timeline(name))[0];
  await step('Drag media to the upper video track and render both layers', async () => {
    await launch();
+   // Keep the full-size originals for proxy tests. A smaller preview canvas
+   // lets the hosted paint path keep up with transform gestures.
+   if (hostedParity) await setSequenceSize(640, 360);
    await fileAction('IMPORT', background, 'Import media'); await waitState('assets 1');
    await click('ADD CLIP'); await waitState('clips 1');
    await fileAction('IMPORT', foreground, 'Import media'); await waitState('assets 2');
@@ -1225,14 +1228,8 @@ async function runVideoCases() {
  await step('Linked audio and a resampled WAV play together and export as stereo AAC', async () => {
    const { linked, independent } = writeAudioFixture();
    await launch();
-   if (hostedParity) {
-     // Match the three-second fixture's picture size so software-adapter
-     // readbacks leave the UI time to observe the live PCM meter.
-     await click('SEQUENCE');
-     await client.setValue(await findInput('Sequence width'), '320');
-     await client.setValue(await findInput('Sequence height'), '180');
-     await click('Apply settings');
-   }
+   // Match the picture size to keep audio and UI polling active together.
+   if (hostedParity) await setSequenceSize(320, 180);
    await fileAction('IMPORT', linked, 'Import media'); await waitState('assets 1');
    await click('ADD CLIP'); await waitState('clips 1');
    await client.waitFor(async () => (await audioClip('linked-tone.mp4')).accessibleDescription.endsWith('linked video'),
@@ -3575,7 +3572,7 @@ async function runVideoCases() {
    await click('SAVE'); await waitState('Project saved');
    const { data } = JSON.parse(await readFile(multiProject, 'utf8'));
    const transform = data.tracks[0].clips[0].transform;
-   for (const [key, value] of Object.entries({ x: 30/1920, y: -20/1080, scale: 0.9, rotation: 12, opacity: 0.5, exposure: -0.5 })) {
+   for (const [key, value] of Object.entries({ x: 30/data.width, y: -20/data.height, scale: 0.9, rotation: 12, opacity: 0.5, exposure: -0.5 })) {
      assert(Math.abs(transform[key] - value) < 1e-6, `${key} persisted on the picked foreground`);
    }
    await click('Lock Video 3');
