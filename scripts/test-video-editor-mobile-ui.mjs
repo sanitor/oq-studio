@@ -745,19 +745,21 @@ async function saveProject(name) {
   return { path, data: JSON.parse(source).data };
 }
 
-async function openExportFixture(name, { offline = false } = {}) {
+async function openExportFixture(name, { offline = false, still = false } = {}) {
   await launch();
-  await importVideo(`${name}-blue.mp4`, 'blue');
+  const mediaName = color => still ? visualFixtureName(`${name}-${color}`) : `${name}-${color}.mp4`;
+  const importFixture = still ? importVisualFixture : importVideo;
+  await importFixture(mediaName('blue'), 'blue');
   await click('Add selected media');
   await waitState('clips 1');
-  await importVideo(`${name}-red.mp4`, 'red');
+  await importFixture(mediaName('red'), 'red');
   await click('Add selected media');
   await waitState('clips 2');
   const seed = await saveProject(`${name}-seed`);
   const envelope = JSON.parse(readDeviceFile(seed.path));
   const { data } = envelope;
   const placed = color => {
-    const asset = data.assets.find(value => value.name === `${name}-${color}.mp4`);
+    const asset = data.assets.find(value => value.name === mediaName(color));
     assert(asset);
     const clip = clipsOf(data).find(value => value.asset_id === asset.id);
     assert(clip, `Expected ${color} source on the timeline`);
@@ -1368,7 +1370,7 @@ async function dragTimeline(item, frames, pixelsPerFrame) {
 }
 
 async function openTimelineFixture(name, snap = false) {
-  const seed = await openExportFixture(name);
+  const seed = await openExportFixture(name, { still: hostedAndroid });
   const envelope = JSON.parse(readDeviceFile(seed));
   const [upper, lower] = envelope.data.tracks;
   const ranges = snap === 'edges' ? [[12, 44], [120, 16], [8, 20]]
@@ -1385,7 +1387,7 @@ async function openTimelineFixture(name, snap = false) {
   await saveFixture(`${name}-timeline`, envelope);
   await waitState('clips 3');
   await fitTimeline();
-  const red = `${name}-red.mp4`, blue = `${name}-blue.mp4`;
+  const red = visualFixtureName(`${name}-red`), blue = visualFixtureName(`${name}-blue`);
   if (snap) {
     while ((await timelineClip(red)).size.width / ranges[0][1] > 5) {
       await timelineCommand('Timeline', 'Zoom out');
@@ -1503,10 +1505,10 @@ async function gradeVersions() {
 }
 
 const hostedAndroid = hosted && platform === 'android';
-const nodeFixtureName = stem => `${stem}.${hostedAndroid ? 'png' : 'mp4'}`;
-const nodeBlue = nodeFixtureName('nodes-blue');
+const visualFixtureName = stem => `${stem}.${hostedAndroid ? 'png' : 'mp4'}`;
+const nodeBlue = visualFixtureName('nodes-blue');
 
-async function importNodeFixture(name, color) {
+async function importVisualFixture(name, color) {
   if (!hostedAndroid) return importVideo(name, color);
   const file = join(output, name);
   const ffmpeg = process.env.OPEN_QUARTZ_TEST_FFMPEG_PATH || join(root, 'apps/open_quartz_slint/runtime/ffmpeg');
@@ -1517,11 +1519,11 @@ async function importNodeFixture(name, color) {
 
 async function openNodeClip(name, total = 1) {
   await launch();
-  await importNodeFixture(name, 'red');
+  await importVisualFixture(name, 'red');
   await click('Add selected media');
   await waitState('clips 1');
   if (total === 2) {
-    await importNodeFixture(nodeBlue, 'blue');
+    await importVisualFixture(nodeBlue, 'blue');
     await expectColor('blue');
     await click('Add selected media');
     await waitState('clips 2');
@@ -4464,9 +4466,9 @@ const cases = [
     assert.equal(clip.duration, 45);
   }],
   ['Scroll and edit a late clip in an 1,800-cut timeline without mounting every clip', async () => {
-    const name = 'long-timeline-blue.mp4';
+    const name = visualFixtureName('long-timeline-blue');
     await launch();
-    await importVideo(name, 'blue');
+    await importVisualFixture(name, 'blue');
     await click('Add selected media');
     await waitState('clips 1');
     const original = await saveProject('long-timeline-source');
@@ -5848,20 +5850,20 @@ const cases = [
     assert.deepEqual(clipsOf(data).map(clip => [clip.timeline_start, clip.duration]), [[0, 90], [90, 90]]);
   }],
   ['Clip switching isolates graphs and uses the same final video viewer', async () => {
-    await openNodeClip(nodeFixtureName('nodes-red'), 2);
+    await openNodeClip(visualFixtureName('nodes-red'), 2);
     await selectGraphNode('video');
     const invert = await addInvert();
     await expectColor('cyan');
     await click(`Pipeline for ${nodeBlue}`);
     await client.waitFor(async () => (await graphNodes()).length === 2, { description: 'unedited blue graph' });
     await expectColor('blue');
-    await click(`Pipeline for ${nodeFixtureName('nodes-red')}`);
+    await click(`Pipeline for ${visualFixtureName('nodes-red')}`);
     await client.waitFor(async () => (await graphNodes()).some(item => graphNodeId(item) === invert),
       { description: 'original edited red graph' });
     await expectColor('cyan');
   }],
   ['Shared custom shader editor applies real constant green output', async () => {
-    const name = nodeFixtureName('constant-shader-red');
+    const name = visualFixtureName('constant-shader-red');
     const { custom } = await addCustomShader(name);
     await changeShader(shaderGreen);
     await click('Close inspector');
@@ -5870,7 +5872,7 @@ const cases = [
     assert.equal(clipForMedia(data, name).pipeline.graph.nodes.find(node => node.id === custom).data.shaderCode, shaderGreen);
   }],
   ['Downstream effect order, real port reconnection and serial removal change GPU pixels', async () => {
-    const name = nodeFixtureName('shader-order-red');
+    const name = visualFixtureName('shader-order-red');
     const { custom } = await addCustomShader(name);
     await changeShader(shaderGreen);
     await click('Close inspector');
@@ -5900,7 +5902,7 @@ const cases = [
     assert(removed.edges.some(edge => edge.source === custom && edge.target === 'output'));
   }],
   ['Bad shader syntax preserves the last valid frame and saved document', async () => {
-    const { custom } = await addCustomShader(nodeFixtureName('rejected-shader-red'));
+    const { custom } = await addCustomShader(visualFixtureName('rejected-shader-red'));
     await changeShader(shaderGreen);
     await click('Close inspector');
     await greenPreview();
@@ -5921,7 +5923,7 @@ const cases = [
     assert.deepEqual(after, before);
   }],
   ['Uniform edits and label edits use real Inspector commits and one-step history', async () => {
-    const { custom } = await addCustomShader(nodeFixtureName('shader-label-red'));
+    const { custom } = await addCustomShader(visualFixtureName('shader-label-red'));
     const originalLabel = (await graphNode(custom)).accessibleLabel;
     await applyShaderGain();
     await click('Close inspector');
@@ -5939,7 +5941,7 @@ const cases = [
     await dimGreenPreview();
   }],
   ['Save preserves graph, uniforms, layout, clip isolation and source timestamps', async () => {
-    const name = nodeFixtureName('shader-persistence-red');
+    const name = visualFixtureName('shader-persistence-red');
     const { custom, original } = await addCustomShader(name, 2);
     await applyShaderGain();
     await renameShader('Green grade');
@@ -5968,7 +5970,7 @@ const cases = [
     }
   }],
   ['Reopen real native window restores editable graph and actual per-clip GPU output', async () => {
-    const name = nodeFixtureName('reopen-shader-red');
+    const name = visualFixtureName('reopen-shader-red');
     const { custom } = await addCustomShader(name, 2);
     await applyShaderGain();
     await renameShader('Green grade');
@@ -5992,7 +5994,7 @@ const cases = [
     assert.deepEqual((await saveProject('native-reopened-shader')).data, saved.data);
   }],
   ['Node drag commits layout, and undo/redo restore exact world coordinates', async () => {
-    await openNodeClip(nodeFixtureName('graph-drag-red'));
+    await openNodeClip(visualFixtureName('graph-drag-red'));
     await selectGraphNode('video');
     const invert = await addInvert();
     await expectColor('cyan');
@@ -6023,7 +6025,7 @@ const cases = [
     assert([node.position.x, node.position.y].every((value, axis) => Math.abs(value - after[axis]) < 0.0001));
   }],
   ['Duplicate, switch and remove independent grade versions on a clip', async () => {
-    const name = nodeFixtureName('versioned-grade-red');
+    const name = visualFixtureName('versioned-grade-red');
     await openNodeClip(name);
     await gradeVersions();
     await click('Duplicate grade');
@@ -6067,7 +6069,7 @@ const cases = [
     assert(!(await state()).includes('Unsaved changes'));
   }],
   ['Native bypass, stage reset, cancellation and wheel drag retain one-gesture history', async () => {
-    const name = nodeFixtureName('corrector-wheel-red');
+    const name = visualFixtureName('corrector-wheel-red');
     const corrector = await openCorrector(name, 2);
     await editExposure(-2);
     await dimCyan();
@@ -6129,7 +6131,7 @@ const cases = [
     assert.deepEqual((await saveProject('wheel-native-redo')).data, after);
   }],
   ['Native Corrector clipboard and split clones own independent typed configurations', async () => {
-    const name = nodeFixtureName('corrector-clones');
+    const name = visualFixtureName('corrector-clones');
     const original = await openCorrector(name, 2);
     await editExposure(-2);
     await dimCyan();
@@ -6178,7 +6180,7 @@ const cases = [
     await dimCyan();
   }],
   ['Save and reopen restore the actual native Corrector and managed GPU result', async () => {
-    const name = nodeFixtureName('restore-corrector');
+    const name = visualFixtureName('restore-corrector');
     const corrector = await openCorrector(name, 2);
     await editExposure(-2);
     await dimCyan();
@@ -6210,7 +6212,7 @@ const cases = [
     assert.deepEqual(reopened, data);
   }],
   ['Mix ACEScg channels in the native grade, bypass and reset the matrix', async () => {
-    const name = nodeFixtureName('native-mixer-red');
+    const name = visualFixtureName('native-mixer-red');
     await openNodeClip(name);
     await selectGraphNode('video');
     const corrector = await addGraphNode('Color Corrector');
@@ -6295,7 +6297,7 @@ const cases = [
     await expectNeutral(59, 77);
   }],
   ['Qualify a grade by hue and inspect the output matte', async () => {
-    const name = nodeFixtureName('hue-qualifier-red');
+    const name = visualFixtureName('hue-qualifier-red');
     const id = await openCorrector(name);
     await editExposure(-2);
     await dimCyan();
@@ -6366,7 +6368,7 @@ const cases = [
     await dimCyan();
   }],
   ['Blend two image branches and composite a luminance matte', async () => {
-    const name = nodeFixtureName('branch-composite-red');
+    const name = visualFixtureName('branch-composite-red');
     await openNodeClip(name);
     await selectGraphNode('video');
     const invert = await addInvert();
@@ -6475,7 +6477,7 @@ const cases = [
     assert(clipsOf(legacySaved)[0].pipeline.graph.nodes.some(node => node.data.shaderTemplateId === 'oq-clip-cube-v1'));
   }],
   ['Capture, compare, remove and reopen embedded reference stills', async () => {
-    const name = nodeFixtureName('reference-stills-source');
+    const name = visualFixtureName('reference-stills-source');
     await openNodeClip(name);
     await monitorAction('Grab still');
     await waitState('Reference still captured');
@@ -6558,7 +6560,7 @@ const cases = [
     assert.deepEqual([first.timeline_start, second.timeline_start], [0, 30]);
   }],
   ['Native Color Corrector creates a typed serial node and previews without saving transient values', async () => {
-    await openNodeClip(nodeFixtureName('typed-grade-red'), 2);
+    await openNodeClip(visualFixtureName('typed-grade-red'), 2);
     await selectGraphNode('video');
     const invert = await addInvert();
     await selectGraphNode(invert);
@@ -6598,7 +6600,7 @@ const cases = [
     }, { description: 'redo restores the native exposure effect' });
   }],
   ['Monitor the source and an intermediate node without changing the saved output', async () => {
-    await openNodeClip(nodeFixtureName('monitor-red'));
+    await openNodeClip(visualFixtureName('monitor-red'));
     await selectGraphNode('video');
     const first = await addInvert();
     await expectColor('cyan');
@@ -6619,7 +6621,7 @@ const cases = [
     await expectColor('red');
   }],
   ['Bypass one image node without losing authored settings or connections', async () => {
-    await openNodeClip(nodeFixtureName('bypass-red'));
+    await openNodeClip(visualFixtureName('bypass-red'));
     await selectGraphNode('video');
     const invert = await addInvert();
     await expectColor('cyan');
@@ -6638,7 +6640,7 @@ const cases = [
     await launch(path);
     await waitState('clips 1');
     await click('Nodes');
-    await click(`Pipeline for ${nodeFixtureName('bypass-red')}`);
+    await click(`Pipeline for ${visualFixtureName('bypass-red')}`);
     await click('Fit graph in view');
     await expectColor('red');
     await selectGraphNode(invert);
@@ -6646,7 +6648,7 @@ const cases = [
     await expectColor('cyan');
   }],
   ['Compare the original and grade on the same frame with a monitor wipe', async () => {
-    await openNodeClip(nodeFixtureName('wipe-red'));
+    await openNodeClip(visualFixtureName('wipe-red'));
     await selectGraphNode('video');
     await addInvert();
     await expectColor('cyan');
@@ -6773,7 +6775,7 @@ const cases = [
     assert(qualifier.lightnessMax > 0.65 && qualifier.lightnessMax < 0.85);
   }],
   ['Touch dropdown commits the shader enum code and restores it on reopen', async () => {
-    const name = nodeFixtureName('touch-enum');
+    const name = visualFixtureName('touch-enum');
     await openNodeClip(name);
     await selectGraphNode('video');
     const shader = await addGraphNode('Custom Shader');
@@ -6917,6 +6919,12 @@ const hostedAndroidCases = new Set([
   'Compare the original and grade on the same frame with a monitor wipe',
   'Touch dropdown commits the shader enum code and restores it on reopen',
   'Source and output remain selectable, read-only and non-deletable',
+  'Snap a timeline move and both trim edges, and toggle snapping off',
+  'A selected clip on another track can anchor a snapped group move',
+  'Move and delete a multi-track selection in one undo step, and navigate a named marker',
+  'Reject a conflicting group move and reopen and remove a saved timeline marker',
+  'Scroll and edit a late clip in an 1,800-cut timeline without mounting every clip',
+  'Export a rebased SRT sidecar and protect the existing destination',
 ]);
 const hostedIosRequiresDevice = new Set([
   ...iPhoneOnly.keys(),

@@ -95,6 +95,7 @@ async function fileAction(action, path, submit) {
   await click(submit, true);
 }
 const timeline=async name=>(await buttons(name)).filter(item=>item.accessibleDescription?.startsWith('Timeline start'));
+const findInput = label => client.find({ label, role: 'TextInput' });
 const assetCard=async name=>{const cards=(await buttons(name)).filter(item=>item.typeNamesAndIds?.some(type=>type.typeName==='AssetCard'));assert.equal(cards.length,1,`Expected one media card ${name}`);return cards[0];};
 async function waitState(fragment, options) {
   return client.waitFor(async () => {
@@ -109,8 +110,9 @@ async function expectColor(color) {
   await client.waitFor(async () => previewHasColor(await client.screenshot(), color),
     { description: `composited ${color} pixels` });
 }
-async function step(name, run, { core = false } = {}) {
+async function step(name, run, { core = false, hostedTitle } = {}) {
   if (smoke && !core) return;
+  if (ciUiOnly && hostedTitle) name = hostedTitle;
   report.caseDefinitions.push({ id: name, title: name, description: 'Native UI actions and observable results', screenshotPrefixes: [] });
   const startedAt=new Date().toISOString();const first=report.screenshots.length;try{await run();report.steps.push({name,passed:true,startedAt,finishedAt:new Date().toISOString(),screenshots:report.screenshots.slice(first)});console.log(`[video-editor] PASS ${name}`);}catch(error){report.steps.push({name,passed:false,startedAt,finishedAt:new Date().toISOString(),error:error.message,screenshots:report.screenshots.slice(first)});throw error;}}
 function generate(name,color,duration=3,fps=30,size='320x180'){const path=join(output,name);execFileSync(process.env.OPEN_QUARTZ_TEST_FFMPEG_PATH || ffmpeg,['-hide_banner','-loglevel','error','-f','lavfi','-i',`color=c=${color}:s=${size}:r=${fps}`,'-vf','scale=in_color_matrix=bt601:out_color_matrix=bt709','-t',String(duration),'-c:v','libx264','-pix_fmt','yuv420p','-color_primaries','bt709','-color_trc','bt709','-colorspace','bt709','-y',path],{env:{...process.env,DYLD_LIBRARY_PATH:'',DYLD_FALLBACK_LIBRARY_PATH:''}});return path;}
@@ -564,6 +566,174 @@ async function recoveryRoundTrip() {
    await close();
  });
 }
+async function editorialTimelineRoundTrip(fixturePath, foregroundName, backgroundName) {
+ const timelineToolsProject = join(output, 'timeline-tools.oqvideo.json');
+ const item = async name => (await timeline(name))[0];
+ const shiftSelect = async name => client.click(await item(name), { modifiers: { shift: true } });
+ const snapProject = join(output, 'timeline-snap.oqvideo.json');
+ const dragTimelineBy = async (element, frames) => {
+   await client.drag(element, { x: center(element).x + 4 * frames, y: center(element).y });
+ };
+ const zoomForSnapping = async () => {
+   for (let i = 0; i < 6; i++) await click('ZOOM OUT');
+ };
+ await step('Snap a timeline move and both trim edges, and toggle snapping off', async () => {
+   const fixture = JSON.parse(await readFile(fixturePath, 'utf8'));
+   const [upper, , lower] = fixture.data.tracks;
+   Object.assign(upper.clips[0], { timeline_start: 12, duration: 20 });
+   Object.assign(upper.clips[1], { timeline_start: 90, duration: 16 });
+   Object.assign(lower.clips[0], { timeline_start: 8, duration: 20 });
+   fixture.data.tracks = [upper, lower];
+   fixture.data.markers = [
+     { id: 'snap-move', frame: 60, name: 'Movement reference' },
+     { id: 'snap-trim', frame: 72, name: 'Trim reference' },
+   ];
+   await writeFile(snapProject, JSON.stringify(fixture));
+   await launch(snapProject); await waitState('clips 3');
+   await zoomForSnapping();
+   const snap = () => client.find({ label: 'Toggle timeline snapping', role: 'Button' });
+   assert.equal((await snap()).accessibleDescription, 'Snapping enabled');
+   await dragTimelineBy(await item(foregroundName), 47);
+   assert.deepEqual(await positions(foregroundName), [[60, 20], [90, 16]]);
+   assert.equal((await client.byLabel('Snap guide')).length, 0);
+   await click('UNDO');
+   assert.deepEqual(await positions(foregroundName), [[12, 20], [90, 16]]);
+   await client.click(await snap());
+   assert.equal((await snap()).accessibleDescription, 'Snapping disabled');
+   await dragTimelineBy(await item(foregroundName), 47);
+   assert.deepEqual(await positions(foregroundName), [[59, 20], [90, 16]]);
+   await click('UNDO');
+   await client.click(await snap());
+   assert.equal((await snap()).accessibleDescription, 'Snapping enabled');
+   await dragTimelineBy(await item(foregroundName), 47);
+   const left = (await buttons(`Trim start of ${foregroundName}`))[0];
+   await dragTimelineBy(left, 11);
+   assert.deepEqual(await positions(foregroundName), [[72, 8], [90, 16]]);
+   const right = (await buttons(`Trim end of ${foregroundName}`))[0];
+   await dragTimelineBy(right, 9);
+   assert.deepEqual(await positions(foregroundName), [[72, 18], [90, 16]]);
+   await click('UNDO'); await click('UNDO'); await click('UNDO');
+   assert.deepEqual(await positions(foregroundName), [[12, 20], [90, 16]]);
+   await close();
+ }, { core: true });
+ await step('A selected clip on another track can anchor a snapped group move', async () => {
+   await launch(snapProject); await waitState('clips 3');
+   await zoomForSnapping();
+   await client.click(await item(foregroundName));
+   await shiftSelect(backgroundName); await waitState('2 selected');
+   await dragTimelineBy(await item(foregroundName), 51);
+   assert.deepEqual(await positions(foregroundName), [[64, 20], [90, 16]]);
+   assert.deepEqual(await positions(backgroundName), [[60, 20]]);
+   await click('UNDO');
+   assert.deepEqual(await positions(foregroundName), [[12, 20], [90, 16]]);
+   assert.deepEqual(await positions(backgroundName), [[8, 20]]);
+   await close();
+ });
+ await step('Move and delete a multi-track selection in one undo step, and navigate a named marker', async () => {
+   const fixture = JSON.parse(await readFile(fixturePath, 'utf8'));
+   const [upper, , lower] = fixture.data.tracks;
+   Object.assign(upper.clips[0], { timeline_start: 7, duration: 6 });
+   Object.assign(upper.clips[1], { timeline_start: 16, duration: 6 });
+   Object.assign(lower.clips[0], { timeline_start: 4, duration: 6 });
+   fixture.data.tracks = [upper, lower];
+   await writeFile(timelineToolsProject, JSON.stringify(fixture));
+   await launch(timelineToolsProject); await waitState('clips 3');
+   await client.click(await item(foregroundName)); await waitState('playhead 7 frames');
+   await shiftSelect(backgroundName); await waitState('2 selected');
+   const first = await item(foregroundName);
+   const px = first.size.width / 6;
+   await client.drag(first, { x: center(first).x + 2 * px, y: center(first).y });
+   assert.deepEqual(await positions(foregroundName), [[9, 6], [16, 6]]);
+   assert.deepEqual(await positions(backgroundName), [[6, 6]]);
+   await click('UNDO');
+   assert.deepEqual(await positions(foregroundName), [[7, 6], [16, 6]]);
+   assert.deepEqual(await positions(backgroundName), [[4, 6]]);
+   await click('DELETE'); await waitState('clips 1');
+   assert.deepEqual(await positions(foregroundName), [[16, 6]]);
+   assert.deepEqual(await positions(backgroundName), []);
+   await click('UNDO'); await waitState('clips 3');
+
+   await client.click(await item(foregroundName)); await waitState('playhead 7 frames');
+   await click('Add marker');
+   await enter(await findInput('Marker name'), 'Cutaway');
+   await client.waitFor(async () => (await buttons('Go to Cutaway')).length === 1,
+     { description: 'ruler shows the renamed marker' });
+   await click('PREVIOUS'); await waitState('playhead 6 frames');
+   await click('Go to Cutaway'); await waitState('playhead 7 frames');
+   await fileAction('SAVE AS', join(output, 'timeline-marker.oqvideo.json'), 'Save project');
+   await waitState('Project saved');
+   await close();
+ }, { core: true });
+ await step('Reject a conflicting group move and reopen and remove a saved timeline marker', async () => {
+   await launch(join(output, 'timeline-marker.oqvideo.json')); await waitState('clips 3');
+   await click('Go to Cutaway'); await waitState('playhead 7 frames');
+   assert.equal((await findInput('Marker name')).accessibleValue, 'Cutaway');
+   await click('Remove marker');
+   assert.equal((await buttons('Go to Cutaway')).length, 0);
+   await click('UNDO'); assert.equal((await buttons('Go to Cutaway')).length, 1);
+   await client.click(await item(foregroundName)); await waitState('playhead 7 frames');
+   await shiftSelect(backgroundName); await waitState('2 selected');
+   const first = await item(foregroundName);
+   await client.drag(first, { x: center(first).x + first.size.width, y: center(first).y });
+   await waitState('Video track clips cannot overlap');
+   assert.deepEqual(await positions(foregroundName), [[7, 6], [16, 6]]);
+   assert.deepEqual(await positions(backgroundName), [[4, 6]]);
+   await close();
+ });
+}
+
+async function hostedTimelineFixture() {
+  const source = JSON.parse(await readFile(join(output, 'edited-stills.oqvideo.json'), 'utf8'));
+  const [lane] = source.data.tracks;
+  const red = source.data.assets.find(asset => asset.name === 'red.png');
+  const blue = source.data.assets.find(asset => asset.name === 'blue.png');
+  const overlay = lane.clips.filter(clip => clip.asset_id === red.id);
+  const background = lane.clips.filter(clip => clip.asset_id === blue.id);
+  assert.equal(overlay.length, 2);
+  assert.equal(background.length, 1);
+  source.data.tracks = [
+    { ...lane, id: 'hosted-overlay', name: 'Overlay', clips: overlay },
+    { ...lane, id: 'hosted-spare', name: 'Spare', clips: [] },
+    { ...lane, name: 'Background', clips: background },
+  ];
+  const path = join(output, 'hosted-timeline-fixture.oqvideo.json');
+  await writeFile(path, JSON.stringify(source));
+  return path;
+}
+
+async function shortTimelineRoundTrip() {
+ if (ciUiOnly) await launch(project);
+ const editedProject = ciUiOnly ? join(output, 'edited-stills.oqvideo.json') : project;
+ const extension = ciUiOnly ? 'png' : 'mp4';
+ const redName = `red.${extension}`, blueName = `blue.${extension}`;
+ const fixture = (name, color) => {
+   if (!ciUiOnly) return generate(name, color);
+   const path = join(output, name);
+   fixtureCommand(['-f', 'lavfi', '-i', `color=c=${color}:s=320x180`,
+     '-frames:v', '1', '-c:v', 'png', '-threads', '1', '-y', path]);
+   return path;
+ };
+ const red = fixture(redName, 'red'), blue = fixture(blueName, 'blue');
+ const relocated = join(output, `red-relocated.${extension}`);
+ const snapshotIfReadable = async (name, color) => {
+   if (!captureSnapshots) return;
+   if (ciUiOnly && color) await expectColor(color);
+   await snapshot(name, color);
+ };
+ const waitFrame = () => ciUiOnly ? undefined : waitState('source PTS 0 ns · CPU image bytes 0');
+ await step('Import red on hardware and place clip',async()=>{await fileAction('IMPORT',red,'Import media');await waitState('assets 1');await waitFrame();await snapshotIfReadable('03-red-media','red');await click('ADD CLIP');await waitState('clips 1');}, { core: true, hostedTitle: 'Import a still and place it on the timeline' });
+ await step('Import blue and verify exact adjacent placement via media plus',async()=>{await fileAction('IMPORT',blue,'Import media');await waitState('assets 2');await waitFrame();await client.click(await assetCard(redName));await client.click(await assetCard(blueName));if (captureSnapshots) await expectColor('blue');await snapshotIfReadable('04-blue-media','blue');await click(ciUiOnly ? 'ADD CLIP' : `Add ${blueName} to timeline`);await waitState('clips 2');for(let n=0;n<6;n++)await click('ZOOM OUT');assert((await timeline(blueName))[0].accessibleDescription.includes('start 90 frames; duration 90'));}, { core: true, hostedTitle: 'Place a second still at the exact adjacent frame' });
+ await step('Move with one undo/redo; black gap',async()=>{const item=(await timeline(blueName))[0];await client.drag(item,{x:item.absolutePosition.x+item.size.width/2+40,y:item.absolutePosition.y+item.size.height/2});await client.waitFor(async()=> (await timeline(blueName))[0].accessibleDescription.includes('start 100 frames'),{description:'clip move'});await click('UNDO');assert((await timeline(blueName))[0].accessibleDescription.includes('start 90 frames'));await click('REDO');assert((await timeline(blueName))[0].accessibleDescription.includes('start 100 frames'));if (!ciUiOnly) await waitState('source PTS gap ns');await snapshotIfReadable('05-gap','black');}, { core: true, hostedTitle: 'Move a clip with one-step undo and redo' });
+ await step('Trim both edges with actual gestures',async()=>{for(const [edge,delta,expected]of [['start',40,'start 10 frames; duration 80'],['end',-40,'start 10 frames; duration 70']]){const item=await client.find({label:`Trim ${edge} of ${redName}`,role:'Button'});await client.drag(item,{x:item.absolutePosition.x+item.size.width/2+delta,y:item.absolutePosition.y+item.size.height/2});await client.waitFor(async()=> (await timeline(redName))[0].accessibleDescription.includes(expected),{description:`trim ${edge}`});}}, { core: true });
+ await step('Split at frame45, lift and undo',async()=>{await client.click((await timeline(redName))[0]);for(let n=0;n<35;n++)await click('NEXT');await waitState('playhead 45 frames');await click('SPLIT');await waitState('clips 3');assert.deepEqual((await timeline(redName)).map(i=>i.accessibleDescription),['Timeline start 10 frames; duration 35 frames','Timeline start 45 frames; duration 35 frames']);await click('DELETE');await waitState('clips 2');await click('UNDO');await waitState('clips 3');await snapshotIfReadable('06-split');}, { core: true });
+ await step('Inspector overlap rejection leaves clip unchanged',async()=>{await client.click((await timeline(blueName))[0]);await client.waitFor(async()=> (await client.find({label:'Timeline start',role:'TextInput'})).accessibleValue==='100',{description:'selected blue clip timing is published'});const input=await client.find({label:'Timeline start',role:'TextInput'});await client.click(input);await client.setValue(input,'20');await client.key('\n');await waitState('overlaps');assert((await timeline(blueName))[0].accessibleDescription.includes('start 100 frames'));});
+ await step('Cancel active drag with Escape',async()=>{const item=(await timeline(blueName))[0];const moving=client.drag(item,{x:item.absolutePosition.x+item.size.width/2+160,y:item.absolutePosition.y+item.size.height/2});await delay(120);await client.key('\u001b');await moving;assert((await timeline(blueName))[0].accessibleDescription.includes('start 100 frames'));});
+ if (!ciUiOnly) await step('Play and pause real GPU video',async()=>{await client.click((await timeline(blueName))[0]);await click('PLAY');await client.waitFor(async()=>/playhead 1[1-7]\d frames/.test(await state()),{description:'video playback'});await click('PAUSE');await snapshotIfReadable('07-playing-paused','blue');const paused=await state();await delay(200);assert.equal((await state()).match(/playhead (\d+)/)[1],paused.match(/playhead (\d+)/)[1]);}, { core: true });
+ await step('Save project through UI and verify source timestamps',async()=>{await fileAction('SAVE AS',editedProject,'Save project');await waitState('Project saved');const data=JSON.parse(await readFile(editedProject,'utf8')).data;assert.equal(data.width,640);assert.equal(data.height,360);assert.deepEqual(data.tracks.flatMap(track => track.clips).map(c=>[c.timeline_start,c.duration]),[[10,35],[45,35],[100,90]]);const asset=data.assets.find(a=>a.name===redName);if (!ciUiOnly) assert.equal(data.tracks.flatMap(track => track.clips)[0].source_in_pts,asset.start_pts+asset.time_base.denominator/asset.time_base.numerator/3);assert(!data.assets[0].path.startsWith('/'));await close();}, { core: true, hostedTitle: 'Save exact edited clip placements through the native project dialog' });
+ await step('Reopen, detect missing media and reject wrong relink',async()=>{await rename(red,relocated);await launch(editedProject);await waitState('clips 3');const item=(await client.byLabel(redName,{role:'Button'})).find(i=>i.accessibleDescription?.includes('; offline'));assert(item);await client.click(item);await waitState('Media offline');await snapshotIfReadable('08-offline');await fileAction('RELINK',blue,'Relink media');await waitState('does not match');assert((await client.byLabel(redName,{role:'Button'})).some(i=>i.accessibleDescription?.includes('; offline')));}, { core: true });
+ await step('Relink matching original and restore hardware image',async()=>{await fileAction('RELINK',relocated,'Relink media');await client.waitFor(async()=> (await buttons(redName)).some(i=>i.accessibleDescription?.includes('; online')),{description:'matched relink'});const item=(await buttons(redName)).find(i=>i.accessibleDescription?.includes('; online'));await client.click(item);await waitFrame();await snapshotIfReadable('09-restored','red');await click('SAVE');await waitState('Project saved');if (ciUiOnly) { const { data } = JSON.parse(await readFile(editedProject, 'utf8')); const asset = data.assets.find(asset => asset.name === redName); assert.equal(basename(asset.path), basename(relocated)); }await close();}, { core: true, hostedTitle: 'Relink a matching still and persist its recovered path' });
+}
+
 async function runVideoCases() {
  await step('Empty native window',async()=>{await launch();await waitState('assets 0; clips 0');await click('EXPORT');await waitState('Add media to the timeline before exporting');if (captureSnapshots) await snapshot('01-empty');}, { core: true });
  if (!ciUiOnly) await step('Frameless window controls follow configuration and maximize/restore',async()=>{
@@ -609,19 +779,8 @@ async function runVideoCases() {
      await close();
    }
  }, { core: true });
+ await shortTimelineRoundTrip();
  if (ciUiOnly) return;
- const red = generate('red.mp4', 'red'), blue = generate('blue.mp4', 'blue');
- await step('Import red on hardware and place clip',async()=>{await fileAction('IMPORT',red,'Import media');await waitState('source PTS 0 ns · CPU image bytes 0');await snapshot('03-red-media','red');await click('ADD CLIP');await waitState('clips 1');}, { core: true });
- await step('Import blue and verify exact adjacent placement via media plus',async()=>{await fileAction('IMPORT',blue,'Import media');await waitState('assets 2');await waitState('source PTS 0 ns · CPU image bytes 0');await client.click(await assetCard('red.mp4'));await client.click(await assetCard('blue.mp4'));await client.waitFor(async()=>previewHasColor(await client.screenshot(),'blue'),{description:'selected blue media preview'});await snapshot('04-blue-media','blue');await click('Add blue.mp4 to timeline');await waitState('clips 2');for(let n=0;n<6;n++)await click('ZOOM OUT');assert((await timeline('blue.mp4'))[0].accessibleDescription.includes('start 90 frames; duration 90'));}, { core: true });
- await step('Move with one undo/redo; black gap',async()=>{const item=(await timeline('blue.mp4'))[0];await client.drag(item,{x:item.absolutePosition.x+item.size.width/2+40,y:item.absolutePosition.y+item.size.height/2});await client.waitFor(async()=> (await timeline('blue.mp4'))[0].accessibleDescription.includes('start 100 frames'),{description:'clip move'});await click('UNDO');assert((await timeline('blue.mp4'))[0].accessibleDescription.includes('start 90 frames'));await click('REDO');assert((await timeline('blue.mp4'))[0].accessibleDescription.includes('start 100 frames'));await waitState('source PTS gap ns');await snapshot('05-gap','black');}, { core: true });
- await step('Trim both edges with actual gestures',async()=>{for(const [edge,delta,expected]of [['start',40,'start 10 frames; duration 80'],['end',-40,'start 10 frames; duration 70']]){const item=await client.find({label:`Trim ${edge} of red.mp4`,role:'Button'});await client.drag(item,{x:item.absolutePosition.x+item.size.width/2+delta,y:item.absolutePosition.y+item.size.height/2});await client.waitFor(async()=> (await timeline('red.mp4'))[0].accessibleDescription.includes(expected),{description:`trim ${edge}`});}}, { core: true });
- await step('Split at frame45, lift and undo',async()=>{await client.click((await timeline('red.mp4'))[0]);for(let n=0;n<35;n++)await click('NEXT');await waitState('playhead 45 frames');await click('SPLIT');await waitState('clips 3');assert.deepEqual((await timeline('red.mp4')).map(i=>i.accessibleDescription),['Timeline start 10 frames; duration 35 frames','Timeline start 45 frames; duration 35 frames']);await click('DELETE');await waitState('clips 2');await click('UNDO');await waitState('clips 3');await snapshot('06-split');}, { core: true });
- await step('Inspector overlap rejection leaves clip unchanged',async()=>{await client.click((await timeline('blue.mp4'))[0]);await client.waitFor(async()=> (await client.find({label:'Timeline start',role:'TextInput'})).accessibleValue==='100',{description:'selected blue clip timing is published'});const input=await client.find({label:'Timeline start',role:'TextInput'});await client.click(input);await client.setValue(input,'20');await client.key('\n');await waitState('overlaps');assert((await timeline('blue.mp4'))[0].accessibleDescription.includes('start 100 frames'));});
- await step('Cancel active drag with Escape',async()=>{const item=(await timeline('blue.mp4'))[0];const moving=client.drag(item,{x:item.absolutePosition.x+item.size.width/2+160,y:item.absolutePosition.y+item.size.height/2});await delay(120);await client.key('\u001b');await moving;assert((await timeline('blue.mp4'))[0].accessibleDescription.includes('start 100 frames'));});
- await step('Play and pause real GPU video',async()=>{await client.click((await timeline('blue.mp4'))[0]);await click('PLAY');await client.waitFor(async()=>/playhead 1[1-7]\d frames/.test(await state()),{description:'video playback'});await click('PAUSE');await snapshot('07-playing-paused','blue');const paused=await state();await delay(200);assert.equal((await state()).match(/playhead (\d+)/)[1],paused.match(/playhead (\d+)/)[1]);}, { core: true });
- await step('Save project through UI and verify source timestamps',async()=>{await fileAction('SAVE AS',project,'Save project');await waitState('Project saved');const data=JSON.parse(await readFile(project,'utf8')).data;assert.equal(data.width,640);assert.equal(data.height,360);assert.deepEqual(data.tracks.flatMap(track => track.clips).map(c=>[c.timeline_start,c.duration]),[[10,35],[45,35],[100,90]]);const asset=data.assets.find(a=>a.name==='red.mp4');assert.equal(data.tracks.flatMap(track => track.clips)[0].source_in_pts,asset.start_pts+asset.time_base.denominator/asset.time_base.numerator/3);assert(!data.assets[0].path.startsWith('/'));await close();}, { core: true });
- await step('Reopen, detect missing media and reject wrong relink',async()=>{await rename(red,join(output,'red-relocated.mp4'));await launch(project);await waitState('clips 3');const item=(await client.byLabel('red.mp4',{role:'Button'})).find(i=>i.accessibleDescription?.includes('; offline'));assert(item);await client.click(item);await waitState('Media offline');await snapshot('08-offline');await fileAction('RELINK',blue,'Relink media');await waitState('does not match');assert((await client.byLabel('red.mp4',{role:'Button'})).some(i=>i.accessibleDescription?.includes('; offline')));}, { core: true });
- await step('Relink matching original and restore hardware image',async()=>{await fileAction('RELINK',join(output,'red-relocated.mp4'),'Relink media');await client.waitFor(async()=> (await buttons('red.mp4')).some(i=>i.accessibleDescription?.includes('; online')),{description:'matched relink'});const item=(await buttons('red.mp4')).find(i=>i.accessibleDescription?.includes('; online'));await client.click(item);await waitState('source PTS 0 ns · CPU image bytes 0');await snapshot('09-restored','red');await click('SAVE');await waitState('Project saved');await close();}, { core: true });
  if (previewOnly) {
    await linkedAudioPreview();
    await hdrPreviewRoundTrip();
@@ -1087,7 +1246,6 @@ async function runVideoCases() {
    assert.deepEqual((await readdir(output)).sort(), filesBefore);
    await close();
  });
- const findInput = label => client.find({ label, role: 'TextInput' });
  const timingProject = join(output, 'timing.oqvideo.json');
  const outgoing = 'timing-blue.mp4';
  const incoming = 'linked-tone.mp4';
@@ -3131,118 +3289,7 @@ async function runVideoCases() {
    assert.equal((await clipControl('Position X (px)')).accessibleValue, '20.000');
    await close();
  });
- const timelineToolsProject = join(output, 'timeline-tools.oqvideo.json');
- const shiftSelect = async name => client.click(await item(name), { modifiers: { shift: true } });
- const snapProject = join(output, 'timeline-snap.oqvideo.json');
- const dragTimelineBy = async (element, frames) => {
-   await client.drag(element, { x: center(element).x + 4 * frames, y: center(element).y });
- };
- const zoomForSnapping = async () => {
-   for (let i = 0; i < 6; i++) await click('ZOOM OUT');
- };
- await step('Snap a timeline move and both trim edges, and toggle snapping off', async () => {
-   const fixture = JSON.parse(await readFile(exportProject, 'utf8'));
-   const [upper, , lower] = fixture.data.tracks;
-   Object.assign(upper.clips[0], { timeline_start: 12, duration: 20 });
-   Object.assign(upper.clips[1], { timeline_start: 90, duration: 16 });
-   Object.assign(lower.clips[0], { timeline_start: 8, duration: 20 });
-   fixture.data.tracks = [upper, lower];
-   fixture.data.markers = [
-     { id: 'snap-move', frame: 60, name: 'Movement reference' },
-     { id: 'snap-trim', frame: 72, name: 'Trim reference' },
-   ];
-   await writeFile(snapProject, JSON.stringify(fixture));
-   await launch(snapProject); await waitState('clips 3');
-   await zoomForSnapping();
-   const snap = () => client.find({ label: 'Toggle timeline snapping', role: 'Button' });
-   assert.equal((await snap()).accessibleDescription, 'Snapping enabled');
-   await dragTimelineBy(await item('foreground.mp4'), 47);
-   assert.deepEqual(await positions('foreground.mp4'), [[60, 20], [90, 16]]);
-   assert.equal((await client.byLabel('Snap guide')).length, 0);
-   await click('UNDO');
-   assert.deepEqual(await positions('foreground.mp4'), [[12, 20], [90, 16]]);
-   await client.click(await snap());
-   assert.equal((await snap()).accessibleDescription, 'Snapping disabled');
-   await dragTimelineBy(await item('foreground.mp4'), 47);
-   assert.deepEqual(await positions('foreground.mp4'), [[59, 20], [90, 16]]);
-   await click('UNDO');
-   await client.click(await snap());
-   assert.equal((await snap()).accessibleDescription, 'Snapping enabled');
-   await dragTimelineBy(await item('foreground.mp4'), 47);
-   const left = (await buttons('Trim start of foreground.mp4'))[0];
-   await dragTimelineBy(left, 11);
-   assert.deepEqual(await positions('foreground.mp4'), [[72, 8], [90, 16]]);
-   const right = (await buttons('Trim end of foreground.mp4'))[0];
-   await dragTimelineBy(right, 9);
-   assert.deepEqual(await positions('foreground.mp4'), [[72, 18], [90, 16]]);
-   await click('UNDO'); await click('UNDO'); await click('UNDO');
-   assert.deepEqual(await positions('foreground.mp4'), [[12, 20], [90, 16]]);
-   await close();
- }, { core: true });
- await step('A selected clip on another track can anchor a snapped group move', async () => {
-   await launch(snapProject); await waitState('clips 3');
-   await zoomForSnapping();
-   await client.click(await item('foreground.mp4'));
-   await shiftSelect('background.mp4'); await waitState('2 selected');
-   await dragTimelineBy(await item('foreground.mp4'), 51);
-   assert.deepEqual(await positions('foreground.mp4'), [[64, 20], [90, 16]]);
-   assert.deepEqual(await positions('background.mp4'), [[60, 20]]);
-   await click('UNDO');
-   assert.deepEqual(await positions('foreground.mp4'), [[12, 20], [90, 16]]);
-   assert.deepEqual(await positions('background.mp4'), [[8, 20]]);
-   await close();
- });
- await step('Move and delete a multi-track selection in one undo step, and navigate a named marker', async () => {
-   const fixture = JSON.parse(await readFile(exportProject, 'utf8'));
-   const [upper, , lower] = fixture.data.tracks;
-   Object.assign(upper.clips[0], { timeline_start: 7, duration: 6 });
-   Object.assign(upper.clips[1], { timeline_start: 16, duration: 6 });
-   Object.assign(lower.clips[0], { timeline_start: 4, duration: 6 });
-   fixture.data.tracks = [upper, lower];
-   await writeFile(timelineToolsProject, JSON.stringify(fixture));
-   await launch(timelineToolsProject); await waitState('clips 3');
-   await client.click(await item('foreground.mp4')); await waitState('playhead 7 frames');
-   await shiftSelect('background.mp4'); await waitState('2 selected');
-   const first = await item('foreground.mp4');
-   const px = first.size.width / 6;
-   await client.drag(first, { x: center(first).x + 2 * px, y: center(first).y });
-   assert.deepEqual(await positions('foreground.mp4'), [[9, 6], [16, 6]]);
-   assert.deepEqual(await positions('background.mp4'), [[6, 6]]);
-   await click('UNDO');
-   assert.deepEqual(await positions('foreground.mp4'), [[7, 6], [16, 6]]);
-   assert.deepEqual(await positions('background.mp4'), [[4, 6]]);
-   await click('DELETE'); await waitState('clips 1');
-   assert.deepEqual(await positions('foreground.mp4'), [[16, 6]]);
-   assert.deepEqual(await positions('background.mp4'), []);
-   await click('UNDO'); await waitState('clips 3');
-
-   await client.click(await item('foreground.mp4')); await waitState('playhead 7 frames');
-   await click('Add marker');
-   await enter(await findInput('Marker name'), 'Cutaway');
-   await client.waitFor(async () => (await buttons('Go to Cutaway')).length === 1,
-     { description: 'ruler shows the renamed marker' });
-   await click('PREVIOUS'); await waitState('playhead 6 frames');
-   await click('Go to Cutaway'); await waitState('playhead 7 frames');
-   await fileAction('SAVE AS', join(output, 'timeline-marker.oqvideo.json'), 'Save project');
-   await waitState('Project saved');
-   await close();
- }, { core: true });
- await step('Reject a conflicting group move and reopen and remove a saved timeline marker', async () => {
-   await launch(join(output, 'timeline-marker.oqvideo.json')); await waitState('clips 3');
-   await click('Go to Cutaway'); await waitState('playhead 7 frames');
-   assert.equal((await findInput('Marker name')).accessibleValue, 'Cutaway');
-   await click('Remove marker');
-   assert.equal((await buttons('Go to Cutaway')).length, 0);
-   await click('UNDO'); assert.equal((await buttons('Go to Cutaway')).length, 1);
-   await client.click(await item('foreground.mp4')); await waitState('playhead 7 frames');
-   await shiftSelect('background.mp4'); await waitState('2 selected');
-   const first = await item('foreground.mp4');
-   await client.drag(first, { x: center(first).x + first.size.width, y: center(first).y });
-   await waitState('Video track clips cannot overlap');
-   assert.deepEqual(await positions('foreground.mp4'), [[7, 6], [16, 6]]);
-   assert.deepEqual(await positions('background.mp4'), [[4, 6]]);
-   await close();
- });
+ await editorialTimelineRoundTrip(exportProject, 'foreground.mp4', 'background.mp4');
  await step('Slip changes source samples and Slide shifts both neighboring cuts', async () => {
    const fixture = JSON.parse(await readFile(exportProject, 'utf8'));
    const track = fixture.data.tracks.find(track => track.clips.some(clip =>
@@ -4471,6 +4518,7 @@ async function djiPanoramaRoundTrip() {
 try {
   if (ciUiOnly) {
     await runVideoCases();
+    await editorialTimelineRoundTrip(await hostedTimelineFixture(), 'red.png', 'blue.png');
     await invalidExportRangeRoundTrip();
     await recoveryRoundTrip();
   }

@@ -466,10 +466,24 @@ async function runVideoCases() {
     await client.waitFor(async () => (await tiles()).length > 3, { description: 'restored node catalog' });
   }, { core: true });
 
-  if (hostedWindows) {
-    await close();
-    return;
-  }
+  // Windows hosted Slint cannot read back the native monitor texture.
+  // The graph, compiler and serialized history can be verified through the native UI.
+  const waitForPipeline = () => client.waitFor(async () => !(await state()).includes('Pipeline preparation in progress'),
+    { description: 'native graph preparation completes' });
+  const renderedColor = async color => {
+    if (hostedWindows) await waitForPipeline();
+    else await waitColor(color);
+  };
+  const renderedSnapshot = async (name, color) => {
+    if (hostedWindows) await waitForPipeline();
+    else await snapshot(name, color);
+  };
+  const expectGain = async value => {
+    await waitForPipeline();
+    const input = await revealInspector('Uniform gain');
+    assert(input.accessibleValue);
+    assert.equal(Number(input.accessibleValue), value);
+  };
   await step('The real catalog Invert transforms red GPU video to cyan', async () => {
     await selectNode('video');
     const before = new Set((await headers()).map(element => nodeState(element).id));
@@ -479,7 +493,7 @@ async function runVideoCases() {
       const tile = await client.waitFor(async () => (await client.byLabel(`Preview ${name} node`, { role: 'Button' }))[0],
         { description: `catalog exposes a preview tile for ${name}` });
       await client.click(tile);
-      await waitColor(color);
+      await renderedColor(color);
       await waitNodeCount(2);
     };
     await click('Try effects on clip');
@@ -488,16 +502,16 @@ async function runVideoCases() {
     await audition('Invert', 'cyan');
     assert.deepEqual(graphFor(await save(), redName), graphFor(originalData, redName));
     await click('Cancel effect preview');
-    await waitColor('red');
+    await renderedColor('red');
     await audition('Invert', 'cyan');
     await click('Apply previewed effect');
     const invert = await oneNewNode(before);
     invertId = invert.id;
-    await click('UNDO'); await waitNodeCount(2); await waitColor('red');
-    await click('REDO'); await waitNodeCount(3); await waitColor('cyan');
+    await click('UNDO'); await waitNodeCount(2); await renderedColor('red');
+    await click('REDO'); await waitNodeCount(3); await renderedColor('cyan');
     await click('Add effects directly');
     await client.setValue(search, '');
-    await waitNodeCount(3); await snapshot('03-invert-red-to-cyan', 'cyan');
+    await waitNodeCount(3); await renderedSnapshot('03-invert-red-to-cyan', 'cyan');
     await selectNode(invertId);
     assert.equal((await client.byLabel('Shader source', { role: 'TextInput', visible: false })).length, 0);
     assert.equal((await client.byLabel('Apply shader', { role: 'Button', visible: false })).length, 0);
@@ -506,21 +520,23 @@ async function runVideoCases() {
     assert(graph.edges.some(edge => edge.source === invertId && edge.target === 'output'));
     assert.deepEqual(graphFor(data, blueName), graphFor(originalData, blueName));
     return { nodeId: invertId };
-  }, { core: true, ...(hosted ? { displayName: 'The real catalog Invert transforms a red still to cyan' } : {}) });
+  }, { core: true, ...(hosted ? { displayName: hostedWindows
+    ? 'Audition, apply and undo a catalog effect through the native graph'
+    : 'The real catalog Invert transforms a red still to cyan' } : {}) });
   await step('Clip switching isolates graphs and uses the same final video viewer', async () => {
-    await selectClip(blueName); await waitNodeCount(2); await snapshot('04-isolated-blue', 'blue');
-    await selectClip(redName); await waitNodeCount(3); await snapshot('05-return-red-cyan', 'cyan');
+    await selectClip(blueName); await waitNodeCount(2); await renderedSnapshot('04-isolated-blue', 'blue');
+    await selectClip(redName); await waitNodeCount(3); await renderedSnapshot('05-return-red-cyan', 'cyan');
   }, { core: true });
   await step('Shared custom shader editor applies real constant green output', async () => {
     await selectNode('output');
     const custom = await addEffect('Custom Shader'); customId = custom.id;
-    await waitNodeCount(4); await waitColor('cyan');
+    await waitNodeCount(4); await renderedColor('cyan');
     await selectNode(customId); await setShader(GREEN);
-    await snapshot('06-custom-shader-green', 'green');
+    await renderedSnapshot('06-custom-shader-green', 'green');
     const node = graphFor(await save(), redName).nodes.find(node => node.id === customId);
     assert.equal(node.data.shaderCode, GREEN);
     return { nodeId: customId, shader: GREEN };
-  }, { core: true });
+  }, { core: true, displayName: hostedWindows ? 'Apply and save a custom shader through the native editor' : undefined });
   await step('Node drag commits layout, and undo/redo restore exact world coordinates', async () => {
     await click('Fit graph in view');
     const item = await header(customId), before = nodeState(item);
@@ -533,31 +549,31 @@ async function runVideoCases() {
     await client.waitFor(async () => { const current = nodeState(await header(customId)); return Math.abs(current.x - before.x) < 0.01 && Math.abs(current.y - before.y) < 0.01; }, { description: 'undo node layout' });
     await click('REDO');
     await client.waitFor(async () => { const current = nodeState(await header(customId)); return Math.abs(current.x - after.x) < 0.01 && Math.abs(current.y - after.y) < 0.01; }, { description: 'redo node layout' });
-    await snapshot('07-layout-redo', 'green');
+    await renderedSnapshot('07-layout-redo', 'green');
     return { before, after };
   }, { core: true });
   await step('Downstream effect order, real port reconnection and serial removal change GPU pixels', async () => {
     await selectNode(customId);
     const secondInvert = await addEffect('Invert');
-    await waitNodeCount(5); await snapshot('08-green-then-invert-magenta', 'magenta');
+    await waitNodeCount(5); await renderedSnapshot('08-green-then-invert-magenta', 'magenta');
     await click('Fit graph in view');
     const customLabel=nodeState(await header(customId)).label;
     const outputLabel=nodeState(await header('output')).label;
     await client.activate(await port(customLabel, true));
     await waitConnectionStart();
     await client.activate(await port(outputLabel, false));
-    await snapshot('09-port-bypass-green', 'green');
+    await renderedSnapshot('09-port-bypass-green', 'green');
     let graph = graphFor(await save(), redName);
     assert(graph.edges.some(edge => edge.source === customId && edge.target === 'output'));
-    await click('UNDO'); await snapshot('10-undo-port-reconnect-magenta', 'magenta');
+    await click('UNDO'); await renderedSnapshot('10-undo-port-reconnect-magenta', 'magenta');
     await selectNode(secondInvert.id); await activate('Delete node');
-    await waitNodeCount(4); await snapshot('11-safe-serial-remove-green', 'green');
-    await click('UNDO'); await waitNodeCount(5); await waitColor('magenta');
-    await click('REDO'); await waitNodeCount(4); await snapshot('12-redo-serial-remove-green', 'green');
+    await waitNodeCount(4); await renderedSnapshot('11-safe-serial-remove-green', 'green');
+    await click('UNDO'); await waitNodeCount(5); await renderedColor('magenta');
+    await click('REDO'); await waitNodeCount(4); await renderedSnapshot('12-redo-serial-remove-green', 'green');
     graph = graphFor(await save(), redName);
     assert(!graph.nodes.some(node => node.id === secondInvert.id));
     assert(graph.edges.some(edge => edge.source === customId && edge.target === 'output'));
-  }, { core: true });
+  }, { core: true, displayName: hostedWindows ? 'Reconnect and remove effects with graph history' : undefined });
   await step('Bad shader syntax preserves the last valid frame and saved document', async () => {
     const pipelineErrors = () => client.byLabel('Pipeline error', { role: 'Text' });
     await selectNode(customId);
@@ -566,12 +582,12 @@ async function runVideoCases() {
     await setShader(BAD);
     await client.waitFor(async () => (await pipelineErrors()).length === 1, { description: 'visible real compiler error' });
     assert.equal((await client.find({ label: 'Shader source', role: 'TextInput', visible: false })).accessibleValue, BAD);
-    await snapshot('13-rejected-shader-retains-green', 'green');
+    await renderedSnapshot('13-rejected-shader-retains-green', 'green');
     await activate('Discard changes');
     await client.waitFor(async () => (await pipelineErrors()).length === 0 && (await client.byLabel('Discard changes', { role: 'Button' })).length === 0, { description: 'discard restores clean valid shader' });
     assert.equal((await client.find({ label: 'Shader source', role: 'TextInput', visible: false })).accessibleValue, GREEN);
     assert.deepEqual(await save(), before, 'Rejected shader must not change the serialized document');
-  });
+  }, { displayName: hostedWindows ? 'Reject invalid shader syntax and preserve the saved document' : undefined });
   await step('Uniform edits and label edits use real Inspector commits and one-step history', async () => {
     await selectNode(customId);
     await setShader(GAIN);
@@ -579,12 +595,14 @@ async function runVideoCases() {
     await collapseSection('SHADER EDITOR'); await collapseSection('OUTPUT SIZE');
     let gain = await revealInspector('Uniform gain');
     await client.click(gain); await client.setValue(gain,'1'); await client.key('\n');
-    await waitColor('green');
+    await expectGain(1);
+    await renderedColor('green');
     gain = await revealInspector('Uniform gain');
     await client.click(gain); await client.setValue(gain,'0.25'); await client.key('\n');
-    await snapshot('14-uniform-dim-green','dim-green');
-    await click('UNDO'); await waitColor('green');
-    await click('REDO'); await snapshot('15-uniform-redo-dim-green', 'dim-green');
+    await expectGain(0.25);
+    await renderedSnapshot('14-uniform-dim-green','dim-green');
+    await click('UNDO'); await expectGain(1); await renderedColor('green');
+    await click('REDO'); await expectGain(0.25); await renderedSnapshot('15-uniform-redo-dim-green', 'dim-green');
     const originalLabel=nodeState(await header(customId)).label;
     await client.setValue(await client.find({ label: 'Node label', role: 'TextInput' }), RENAMED);
     await client.key('\n');
@@ -594,7 +612,7 @@ async function runVideoCases() {
     await client.waitFor(async () => nodeState(await header(customId)).label === originalLabel, { description: 'undo node label' });
     await click('REDO');
     await client.waitFor(async () => nodeState(await header(customId)).label === RENAMED, { description: 'redo node label' });
-    await snapshot('16-label-redo', 'dim-green');
+    await renderedSnapshot('16-label-redo', 'dim-green');
   }, { core: true });
   await step('Save preserves graph, uniforms, layout, clip isolation and source timestamps', async () => {
     savedData = await save();
@@ -612,16 +630,17 @@ async function runVideoCases() {
   await step('Reopen real native window restores editable graph and actual per-clip GPU output', async () => {
     await launch(project); await waitState('clips 2');
     await click('Nodes workspace'); await selectClip(redName);
-    await waitNodeCount(4); await snapshot('17-reopened-dim-green', 'dim-green');
+    await waitNodeCount(4); await renderedSnapshot('17-reopened-dim-green', 'dim-green');
     await selectNode(customId);
     assert.equal(nodeState(await header(customId)).label, RENAMED);
     await collapseSection('SHADER EDITOR'); await collapseSection('OUTPUT SIZE');
     assert.equal((await revealInspector('Uniform gain')).accessibleValue, '0.25');
-    await selectClip(blueName); await waitNodeCount(2); await snapshot('18-reopened-isolated-blue', 'blue');
-    await selectClip(redName); await waitNodeCount(4); await snapshot('19-reopened-red-grade', 'dim-green');
+    await selectClip(blueName); await waitNodeCount(2); await renderedSnapshot('18-reopened-isolated-blue', 'blue');
+    await selectClip(redName); await waitNodeCount(4); await renderedSnapshot('19-reopened-red-grade', 'dim-green');
     assert.deepEqual(await save(), savedData, 'Save/reopen must preserve the complete document');
     await close();
-  }, { core: true });
+  }, { core: true, displayName: hostedWindows ? 'Reopen a project and restore its editable per-clip graphs' : undefined });
+  if (hostedWindows) return;
   let correctorId, correctorSaved;
   await step('Native Color Corrector creates a typed serial node and previews without saving transient values', async () => {
     await launch(project); await waitState('clips 2');

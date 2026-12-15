@@ -82,10 +82,14 @@ if(mode==='package'){
   }
 }
 
-async function runEditorUi(binary, options, testEnv) {
+async function runEditorUi(binary, options, testEnv, hosted = false) {
   const failures = [];
-  for (const script of ['test-video-editor-ui.mjs', 'test-video-editor-nodes-ui.mjs']) {
-    try { await run(process.execPath, [`scripts/${script}`, binary, ...options], testEnv); }
+  const suites = [
+    ['test-video-editor-ui.mjs', hosted ? ['--ci-ui'] : options],
+    ['test-video-editor-nodes-ui.mjs', hosted ? ['--hosted'] : options],
+  ];
+  for (const [script, flags] of suites) {
+    try { await run(process.execPath, [`scripts/${script}`, binary, ...flags], testEnv); }
     catch (error) { failures.push(error); }
   }
   if (failures.length) throw new AggregateError(failures, 'Video Editor UI failed');
@@ -101,8 +105,7 @@ if (uiModes.includes(mode)) {
   await run('cargo',['build','--locked','--manifest-path',manifest,'--features','ui-automation'],env);
   const binary = join(root, 'apps/open_quartz_video_editor/target/debug', editorExecutable);
   if (mode === 'test-ui-ci') {
-    await run(process.execPath, ['scripts/test-video-editor-ui.mjs', binary, '--ci-ui'], env);
-    await run(process.execPath, ['scripts/test-video-editor-nodes-ui.mjs', binary, '--hosted'], env);
+    await runEditorUi(binary, [], env, true);
   } else if (mode === 'test-ui-stills') {
     await run(process.execPath, ['scripts/test-video-editor-nodes-ui.mjs', binary, '--still-only'], env);
   } else if (mode === 'test-ui-audio') {
