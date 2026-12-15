@@ -664,6 +664,9 @@ async function runVideoCases() {
     await toggle('Primaries enabled', false); await waitColor('green');
     await toggle('Primaries enabled', true); await waitColor('dim-green');
     await client.activate(await enabledControl('Reset Primaries', 'Button'));
+    await idle();
+    // Reset is at the top of the scroll area. Short windows omit the offscreen input from the UI tree.
+    await revealInspector(CORRECTOR_EXPOSURE);
     await correctorValue(0); await waitColor('green');
     await click('UNDO'); await correctorValue(-2); await waitColor('dim-green');
     const beforeCancel = await save();
