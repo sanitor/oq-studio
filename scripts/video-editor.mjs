@@ -84,15 +84,25 @@ if(mode==='package'){
 
 async function runEditorUi(binary, options, testEnv, hosted = false) {
   const failures = [];
+  const parity = hosted && Boolean(testEnv.OPEN_QUARTZ_HOSTED_FFMPEG);
+  const evidence = parity && join(root, 'test-results', 'desktop-e2e',
+    new Date().toISOString().replaceAll(/[:.]/g, '-'));
   const suites = [
-    ['test-video-editor-ui.mjs', hosted ? [testEnv.OPEN_QUARTZ_HOSTED_FFMPEG ? '--hosted-parity' : '--ci-ui'] : options],
-    ['test-video-editor-nodes-ui.mjs', hosted ? [testEnv.OPEN_QUARTZ_HOSTED_FFMPEG ? '--hosted-parity' : '--hosted'] : options],
+    ['test-video-editor-ui.mjs', hosted ? [parity ? '--hosted-parity' : '--ci-ui'] : options,
+      'VIDEO_EDITOR_TEST_OUTPUT', 'timeline'],
+    ['test-video-editor-nodes-ui.mjs', hosted ? [parity ? '--hosted-parity' : '--hosted'] : options,
+      'VIDEO_EDITOR_NODES_TEST_OUTPUT', 'nodes'],
   ];
-  for (const [script, flags] of suites) {
-    try { await run(process.execPath, [`scripts/${script}`, binary, ...flags], testEnv); }
+  for (const [script, flags, outputVariable, directory] of suites) {
+    const env = parity ? { ...testEnv, [outputVariable]: join(evidence, directory) } : testEnv;
+    try { await run(process.execPath, [`scripts/${script}`, binary, ...flags], env); }
     catch (error) { failures.push(error); }
   }
   if (failures.length) throw new AggregateError(failures, 'Video Editor UI failed');
+  if (parity) {
+    await run(process.execPath, ['scripts/test-video-editor-mobile-ui.mjs', '--audit-desktop',
+      join(evidence, 'timeline', 'result.json'), join(evidence, 'nodes', 'result.json')], testEnv);
+  }
 }
 const uiModes = ['test-ui', 'test-ui-ci', 'test-ui-stills', 'test-ui-audio', 'test-ui-preview', 'test-ui-delivery', 'test-ui-matte', 'test-ui-hdr-monitor'];
 if (windows && [...uiModes, 'test-coverage'].includes(mode)) {

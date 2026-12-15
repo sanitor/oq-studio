@@ -45,6 +45,7 @@ pub(crate) fn run(
     let hdr = !master && options.color != ExportColor::Sdr;
     if hdr {
         crate::delivery::validate_hdr_range(&project, &frames)?;
+        project.managed_color = true;
     }
     let directory = path.parent().ok_or("Output directory is missing")?;
     let staging = tempfile::Builder::new()
@@ -218,7 +219,6 @@ pub(crate) fn run(
             if region.as_ref().is_none_or(|(_, end)| index >= *end) {
                 let (mut request, end) = sequence_region(&project, 0, revision, frame, frames.end)?;
                 if hdr {
-                    request.managed_output = true;
                     request.managed_view = false;
                 }
                 playback::configure_limits(&mut pipeline, &request, project.fps)?;

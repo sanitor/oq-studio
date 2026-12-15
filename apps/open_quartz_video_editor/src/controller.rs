@@ -3057,7 +3057,7 @@ impl Controller {
         self.backend
             .queue
             .on_submitted_work_done(move || drop(retained));
-        let image = slint::Image::try_from((*texture.texture).clone())
+        let image = self.preview_image(&texture.texture)
             .map_err(|e| format!("Cannot import media thumbnail: {e:?}"))?;
         Ok(Thumbnail {
             image,

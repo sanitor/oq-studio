@@ -341,6 +341,7 @@ async function linkedAudioPreview() {
 }
 
 async function proxyRoundTrip() {
+ let cacheKey;
  await step('Generate a proxy for reordered VFR footage with a nonzero origin', async () => {
    const original = resolve('tests/fixtures/source-time.mp4');
    const cacheFiles = async () => {
@@ -354,6 +355,7 @@ async function proxyRoundTrip() {
    await click('Prepare proxy'); await waitState('Proxy ready');
    const created = (await cacheFiles()).filter(name => !previous.has(name));
    assert.equal(created.length, 1);
+   [cacheKey] = created;
    const timestamps = path => {
      const decoded = spawnSync(ffmpeg, ['-hide_banner', '-copyts', '-i', path,
        '-vf', 'showinfo', ...framePassthrough, '-f', 'null', '-'], { env: { ...process.env, DYLD_LIBRARY_PATH: '', DYLD_FALLBACK_LIBRARY_PATH: '' }, encoding: 'utf8' });
@@ -374,13 +376,15 @@ async function proxyRoundTrip() {
    await waitState('Project saved');
    await close();
  });
+ return cacheKey;
 }
 
 async function hardwareDeliveryRoundTrip() {
   await step('Deliver SDR, HDR10 and HLG MP4 with linked AAC audio', async () => {
-    const picture = generate('delivery-picture.mp4', 'red');
+    const seconds = hostedParity ? 30 : 3;
+    const picture = generate('delivery-picture.mp4', 'red', seconds);
     const input = join(output, 'delivery-linked.mp4');
-    fixtureCommand(['-i', picture, '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=3',
+    fixtureCommand(['-i', picture, '-f', 'lavfi', '-i', `sine=frequency=440:sample_rate=48000:duration=${seconds}`,
       '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-y', input]);
     await launch();
     await click('SEQUENCE');
@@ -429,24 +433,25 @@ async function hardwareDeliveryRoundTrip() {
     }
     const cancelled = join(output, 'cancelled-delivery.mp4');
     await click('EXPORT');
-    await client.setValue(await client.find({ label: 'Export end frame (exclusive)', role: 'TextInput' }), '90');
+    await client.setValue(await client.find({ label: 'Export end frame (exclusive)', role: 'TextInput' }), String(seconds * 30));
     await client.setValue(await client.find({ label: 'File path', role: 'TextInput' }), cancelled);
     await click('Export MP4'); await waitState('Exporting MP4');
-    await click('Cancel export'); await waitState('Export cancelled');
+    await client.activate(await client.find({ label: 'Cancel export', role: 'Button' }));
+    await waitState('Export cancelled');
     const files = await readdir(output);
     assert(!files.includes('cancelled-delivery.mp4'));
-    assert(!files.some(name => name.startsWith('.oq-export-')));
+    assert(!files.some(name => /^\.oq-(?:hosted-)?export-/.test(name)));
     await fileAction('SAVE AS', join(output, 'delivery.oqvideo.json'), 'Save project');
     await waitState('Project saved'); await close();
   }, { core: true });
 }
 
-async function proxyCacheAndCancellation() {
+async function proxyCacheAndCancellation(cacheKey) {
  await step('Reuse the verified proxy after reopening and cancel a proxy batch', async () => {
    const proxyDirectory = join(output, 'proxies');
    const entries = async () => (await readdir(proxyDirectory)).sort();
    const cached = (await entries()).filter(name => /^[a-f0-9]{64}\.mp4$/.test(name));
-   assert.equal(cached.length, 1);
+   assert(cached.includes(cacheKey));
    await launch(join(output, 'proxy-vfr.oqvideo.json'));
    await waitState('clips 1');
    await client.click(await assetCard('source-time.mp4'));
@@ -850,8 +855,7 @@ async function runVideoCases() {
    await linkedAudioPreview();
    await hdrPreviewRoundTrip();
    await maskTrackingRoundTrip();
-   await proxyRoundTrip();
-   await proxyCacheAndCancellation();
+   await proxyCacheAndCancellation(await proxyRoundTrip());
    return;
  }
  await step('Long media plus preserves full duration beyond GPU texture limits',async()=>{
@@ -2558,7 +2562,8 @@ async function runVideoCases() {
    await expectColor('blue');
    await close();
  });
- await proxyRoundTrip();
+ const cacheKey = await proxyRoundTrip();
+ if (hostedParity) await proxyCacheAndCancellation(cacheKey);
  const chooseExportOption = async (label, steps, value) => {
    const box = await client.find({ label, role: 'Combobox' });
    await client.click(box);
@@ -4604,23 +4609,41 @@ try {
   else if (matteOnly) await personMatteRoundTrip();
   else if (deliveryOnly) await hardwareDeliveryRoundTrip();
   else {
-    if (audioOnly || (!smoke && !previewOnly)) await audioOnlyRoundTrip();
-    if (!audioOnly) await runVideoCases();
-    if (!audioOnly && !previewOnly) await panoramaImportRoundTrip();
-    if (!audioOnly && !previewOnly && !hostedParity) await personMatteRoundTrip();
-    if (!audioOnly && !previewOnly) await interchangeRoundTrip();
-    if (!audioOnly && !previewOnly) await multicamRoundTrip();
-    if (!audioOnly && !previewOnly) await audioDeliveryRoundTrip();
-    if (!audioOnly && !previewOnly) await gradeWorkflowRoundTrip();
-    if (!audioOnly && !previewOnly) await sharedGradeRoundTrip();
-    if (!audioOnly && !previewOnly) await polygonMaskRoundTrip();
-    if (hostedParity && !audioOnly && !previewOnly) {
-      await hardwareDeliveryRoundTrip();
-      await maskTrackingRoundTrip();
+    const workflows = [];
+    if (audioOnly || (!smoke && !previewOnly)) workflows.push(audioOnlyRoundTrip);
+    if (!audioOnly) workflows.push(runVideoCases);
+    if (!audioOnly && !previewOnly) {
+      workflows.push(panoramaImportRoundTrip);
+      if (!hostedParity) workflows.push(personMatteRoundTrip);
+      workflows.push(interchangeRoundTrip, multicamRoundTrip, audioDeliveryRoundTrip,
+        gradeWorkflowRoundTrip, sharedGradeRoundTrip, polygonMaskRoundTrip);
+      if (hostedParity) workflows.push(hardwareDeliveryRoundTrip, maskTrackingRoundTrip);
     }
-    if (!audioOnly) await hdrMonitorRoundTrip();
-    if (!audioOnly && !hostedParity && process.env.OPEN_QUARTZ_TEST_TRANSCRIPT_AUDIO) await transcriptRoundTrip();
-    if (!audioOnly) await seekCloseRoundTrip();
+    if (!audioOnly) workflows.push(hdrMonitorRoundTrip);
+    if (!audioOnly && !hostedParity && process.env.OPEN_QUARTZ_TEST_TRANSCRIPT_AUDIO) {
+      workflows.push(transcriptRoundTrip);
+    }
+    if (!audioOnly) workflows.push(seekCloseRoundTrip);
+    const errors = [];
+    for (const workflow of workflows) {
+      try {
+        await workflow();
+      } catch (error) {
+        if (!hostedParity) throw error;
+        errors.push(`${workflow.name}: ${error.stack}`);
+        console.error(errors.at(-1));
+        if (child) {
+          await writeFile(join(output, `failure-${workflow.name}.log`), stdout + stderr);
+          if (stderr.trim()) console.error(stderr.trim());
+          await client.tree({ path: join(output, `failure-${workflow.name}.json`) }).catch(() => {});
+          if (captureSnapshots) await client.screenshot(join(output, `failure-${workflow.name}.png`)).catch(() => {});
+          child.kill('SIGTERM');
+          await exited;
+          child = undefined;
+        }
+      }
+    }
+    if (errors.length) throw Error(errors.join('\n\n'));
   }
   report.passed=true;
 } catch (error) {

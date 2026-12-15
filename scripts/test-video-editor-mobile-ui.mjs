@@ -2195,10 +2195,13 @@ const cases = [
         await activate(() => control('Resize timeline'));
         await waitState('playhead 1 frames');
         await revealProperty('clip_properties', 'Timeline start');
-        await expectRgbWhere((r, g, b) => r > 210 && g < 30 && b < 30,
-          'the fitted landscape monitor still presents the red frame');
+        await client.waitFor(async () => {
+          const [r, g, b] = await readPreviewSignal(0.5, 0.5);
+          return r > 210 && g < 30 && b < 30;
+        }, { description: 'the fitted landscape monitor still presents the red frame' });
       } catch (error) {
         await client.tree({ path: join(output, 'rotation-failure.json') }).catch(() => {});
+        await client.screenshot(join(output, 'rotation-failure.png')).catch(() => {});
         throw error;
       } finally {
         adb('shell', 'cmd', 'window', 'user-rotation', ...originalRotation);
