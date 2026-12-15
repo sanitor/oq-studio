@@ -1502,13 +1502,26 @@ async function gradeVersions() {
   await chooseMobileCommand('Grade versions');
 }
 
+const hostedAndroid = hosted && platform === 'android';
+const nodeFixtureName = stem => `${stem}.${hostedAndroid ? 'png' : 'mp4'}`;
+const nodeBlue = nodeFixtureName('nodes-blue');
+
+async function importNodeFixture(name, color) {
+  if (!hostedAndroid) return importVideo(name, color);
+  const file = join(output, name);
+  const ffmpeg = process.env.OPEN_QUARTZ_TEST_FFMPEG_PATH || join(root, 'apps/open_quartz_slint/runtime/ffmpeg');
+  execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=320x180`,
+    '-frames:v', '1', '-c:v', 'png', '-threads', '1', '-y', file]);
+  await importStillFile(file);
+}
+
 async function openNodeClip(name, total = 1) {
   await launch();
-  await importVideo(name, 'red');
+  await importNodeFixture(name, 'red');
   await click('Add selected media');
   await waitState('clips 1');
   if (total === 2) {
-    await importVideo('nodes-blue.mp4', 'blue');
+    await importNodeFixture(nodeBlue, 'blue');
     await expectColor('blue');
     await click('Add selected media');
     await waitState('clips 2');
@@ -5835,20 +5848,20 @@ const cases = [
     assert.deepEqual(clipsOf(data).map(clip => [clip.timeline_start, clip.duration]), [[0, 90], [90, 90]]);
   }],
   ['Clip switching isolates graphs and uses the same final video viewer', async () => {
-    await openNodeClip('nodes-red.mp4', 2);
+    await openNodeClip(nodeFixtureName('nodes-red'), 2);
     await selectGraphNode('video');
     const invert = await addInvert();
     await expectColor('cyan');
-    await click('Pipeline for nodes-blue.mp4');
+    await click(`Pipeline for ${nodeBlue}`);
     await client.waitFor(async () => (await graphNodes()).length === 2, { description: 'unedited blue graph' });
     await expectColor('blue');
-    await click('Pipeline for nodes-red.mp4');
+    await click(`Pipeline for ${nodeFixtureName('nodes-red')}`);
     await client.waitFor(async () => (await graphNodes()).some(item => graphNodeId(item) === invert),
       { description: 'original edited red graph' });
     await expectColor('cyan');
   }],
   ['Shared custom shader editor applies real constant green output', async () => {
-    const name = 'constant-shader-red.mp4';
+    const name = nodeFixtureName('constant-shader-red');
     const { custom } = await addCustomShader(name);
     await changeShader(shaderGreen);
     await click('Close inspector');
@@ -5857,7 +5870,7 @@ const cases = [
     assert.equal(clipForMedia(data, name).pipeline.graph.nodes.find(node => node.id === custom).data.shaderCode, shaderGreen);
   }],
   ['Downstream effect order, real port reconnection and serial removal change GPU pixels', async () => {
-    const name = 'shader-order-red.mp4';
+    const name = nodeFixtureName('shader-order-red');
     const { custom } = await addCustomShader(name);
     await changeShader(shaderGreen);
     await click('Close inspector');
@@ -5887,7 +5900,7 @@ const cases = [
     assert(removed.edges.some(edge => edge.source === custom && edge.target === 'output'));
   }],
   ['Bad shader syntax preserves the last valid frame and saved document', async () => {
-    const { custom } = await addCustomShader('rejected-shader-red.mp4');
+    const { custom } = await addCustomShader(nodeFixtureName('rejected-shader-red'));
     await changeShader(shaderGreen);
     await click('Close inspector');
     await greenPreview();
@@ -5908,7 +5921,7 @@ const cases = [
     assert.deepEqual(after, before);
   }],
   ['Uniform edits and label edits use real Inspector commits and one-step history', async () => {
-    const { custom } = await addCustomShader('shader-label-red.mp4');
+    const { custom } = await addCustomShader(nodeFixtureName('shader-label-red'));
     const originalLabel = (await graphNode(custom)).accessibleLabel;
     await applyShaderGain();
     await click('Close inspector');
@@ -5926,7 +5939,7 @@ const cases = [
     await dimGreenPreview();
   }],
   ['Save preserves graph, uniforms, layout, clip isolation and source timestamps', async () => {
-    const name = 'shader-persistence-red.mp4';
+    const name = nodeFixtureName('shader-persistence-red');
     const { custom, original } = await addCustomShader(name, 2);
     await applyShaderGain();
     await renameShader('Green grade');
@@ -5947,15 +5960,15 @@ const cases = [
     assert.equal(saved.data.shaderCode, shaderGain);
     assert.equal(saved.data.uniforms.gain, 0.25);
     for (const [index, axis] of ['x', 'y'].entries()) assert(Math.abs(saved.position[axis] - position[index]) < 0.0001);
-    assert.deepEqual(clipForMedia(data, 'nodes-blue.mp4').pipeline, clipForMedia(original, 'nodes-blue.mp4').pipeline);
-    for (const media of [name, 'nodes-blue.mp4']) {
+    assert.deepEqual(clipForMedia(data, nodeBlue).pipeline, clipForMedia(original, nodeBlue).pipeline);
+    for (const media of [name, nodeBlue]) {
       const snapshot = clipForMedia(original, media), edited = clipForMedia(data, media);
       for (const key of ['timeline_start', 'duration', 'source_in_pts', 'source_subtick_numerator', 'source_subtick_denominator'])
         assert.equal(edited[key], snapshot[key], `${media} stable ${key}`);
     }
   }],
   ['Reopen real native window restores editable graph and actual per-clip GPU output', async () => {
-    const name = 'reopen-shader-red.mp4';
+    const name = nodeFixtureName('reopen-shader-red');
     const { custom } = await addCustomShader(name, 2);
     await applyShaderGain();
     await renameShader('Green grade');
@@ -5971,7 +5984,7 @@ const cases = [
     await click('Parameters');
     assert.equal(Number((await nodeProperty('Uniform gain', 'TextInput')).accessibleValue), 0.25);
     await click('Close inspector');
-    await click('Pipeline for nodes-blue.mp4');
+    await click(`Pipeline for ${nodeBlue}`);
     await client.waitFor(async () => (await graphNodes()).length === 2, { description: 'untouched blue graph remains isolated' });
     await expectColor('blue');
     await click(`Pipeline for ${name}`);
@@ -5979,7 +5992,7 @@ const cases = [
     assert.deepEqual((await saveProject('native-reopened-shader')).data, saved.data);
   }],
   ['Node drag commits layout, and undo/redo restore exact world coordinates', async () => {
-    await openNodeClip('graph-drag-red.mp4');
+    await openNodeClip(nodeFixtureName('graph-drag-red'));
     await selectGraphNode('video');
     const invert = await addInvert();
     await expectColor('cyan');
@@ -6010,7 +6023,7 @@ const cases = [
     assert([node.position.x, node.position.y].every((value, axis) => Math.abs(value - after[axis]) < 0.0001));
   }],
   ['Duplicate, switch and remove independent grade versions on a clip', async () => {
-    const name = 'versioned-grade-red.mp4';
+    const name = nodeFixtureName('versioned-grade-red');
     await openNodeClip(name);
     await gradeVersions();
     await click('Duplicate grade');
@@ -6054,7 +6067,7 @@ const cases = [
     assert(!(await state()).includes('Unsaved changes'));
   }],
   ['Native bypass, stage reset, cancellation and wheel drag retain one-gesture history', async () => {
-    const name = 'corrector-wheel-red.mp4';
+    const name = nodeFixtureName('corrector-wheel-red');
     const corrector = await openCorrector(name, 2);
     await editExposure(-2);
     await dimCyan();
@@ -6093,7 +6106,7 @@ const cases = [
     await click('Parameters');
     await client.setValue(await exposureInput(), '-1');
     await click('Close inspector');
-    await click('Pipeline for nodes-blue.mp4');
+    await click(`Pipeline for ${nodeBlue}`);
     await expectColor('blue');
     await click(`Pipeline for ${name}`);
     await selectGraphNode(corrector);
@@ -6116,7 +6129,7 @@ const cases = [
     assert.deepEqual((await saveProject('wheel-native-redo')).data, after);
   }],
   ['Native Corrector clipboard and split clones own independent typed configurations', async () => {
-    const name = 'corrector-clones.mp4';
+    const name = nodeFixtureName('corrector-clones');
     const original = await openCorrector(name, 2);
     await editExposure(-2);
     await dimCyan();
@@ -6159,13 +6172,13 @@ const cases = [
     await waitState('clips 2');
     data = (await saveProject('undo-corrector-split')).data;
     assert.deepEqual(data.tracks, baseline.tracks);
-    await click('Pipeline for nodes-blue.mp4');
+    await click(`Pipeline for ${nodeBlue}`);
     await expectColor('blue');
     await click(`Pipeline for ${name}`);
     await dimCyan();
   }],
   ['Save and reopen restore the actual native Corrector and managed GPU result', async () => {
-    const name = 'restore-corrector.mp4';
+    const name = nodeFixtureName('restore-corrector');
     const corrector = await openCorrector(name, 2);
     await editExposure(-2);
     await dimCyan();
@@ -6197,7 +6210,7 @@ const cases = [
     assert.deepEqual(reopened, data);
   }],
   ['Mix ACEScg channels in the native grade, bypass and reset the matrix', async () => {
-    const name = 'native-mixer-red.mp4';
+    const name = nodeFixtureName('native-mixer-red');
     await openNodeClip(name);
     await selectGraphNode('video');
     const corrector = await addGraphNode('Color Corrector');
@@ -6282,7 +6295,7 @@ const cases = [
     await expectNeutral(59, 77);
   }],
   ['Qualify a grade by hue and inspect the output matte', async () => {
-    const name = 'hue-qualifier-red.mp4';
+    const name = nodeFixtureName('hue-qualifier-red');
     const id = await openCorrector(name);
     await editExposure(-2);
     await dimCyan();
@@ -6353,7 +6366,7 @@ const cases = [
     await dimCyan();
   }],
   ['Blend two image branches and composite a luminance matte', async () => {
-    const name = 'branch-composite-red.mp4';
+    const name = nodeFixtureName('branch-composite-red');
     await openNodeClip(name);
     await selectGraphNode('video');
     const invert = await addInvert();
@@ -6462,7 +6475,7 @@ const cases = [
     assert(clipsOf(legacySaved)[0].pipeline.graph.nodes.some(node => node.data.shaderTemplateId === 'oq-clip-cube-v1'));
   }],
   ['Capture, compare, remove and reopen embedded reference stills', async () => {
-    const name = 'reference-stills-source.mp4';
+    const name = nodeFixtureName('reference-stills-source');
     await openNodeClip(name);
     await monitorAction('Grab still');
     await waitState('Reference still captured');
@@ -6545,7 +6558,7 @@ const cases = [
     assert.deepEqual([first.timeline_start, second.timeline_start], [0, 30]);
   }],
   ['Native Color Corrector creates a typed serial node and previews without saving transient values', async () => {
-    await openNodeClip('typed-grade-red.mp4', 2);
+    await openNodeClip(nodeFixtureName('typed-grade-red'), 2);
     await selectGraphNode('video');
     const invert = await addInvert();
     await selectGraphNode(invert);
@@ -6585,7 +6598,7 @@ const cases = [
     }, { description: 'redo restores the native exposure effect' });
   }],
   ['Monitor the source and an intermediate node without changing the saved output', async () => {
-    await openNodeClip('monitor-red.mp4');
+    await openNodeClip(nodeFixtureName('monitor-red'));
     await selectGraphNode('video');
     const first = await addInvert();
     await expectColor('cyan');
@@ -6606,7 +6619,7 @@ const cases = [
     await expectColor('red');
   }],
   ['Bypass one image node without losing authored settings or connections', async () => {
-    await openNodeClip('bypass-red.mp4');
+    await openNodeClip(nodeFixtureName('bypass-red'));
     await selectGraphNode('video');
     const invert = await addInvert();
     await expectColor('cyan');
@@ -6625,7 +6638,7 @@ const cases = [
     await launch(path);
     await waitState('clips 1');
     await click('Nodes');
-    await click('Pipeline for bypass-red.mp4');
+    await click(`Pipeline for ${nodeFixtureName('bypass-red')}`);
     await click('Fit graph in view');
     await expectColor('red');
     await selectGraphNode(invert);
@@ -6633,7 +6646,7 @@ const cases = [
     await expectColor('cyan');
   }],
   ['Compare the original and grade on the same frame with a monitor wipe', async () => {
-    await openNodeClip('wipe-red.mp4');
+    await openNodeClip(nodeFixtureName('wipe-red'));
     await selectGraphNode('video');
     await addInvert();
     await expectColor('cyan');
@@ -6760,7 +6773,7 @@ const cases = [
     assert(qualifier.lightnessMax > 0.65 && qualifier.lightnessMax < 0.85);
   }],
   ['Touch dropdown commits the shader enum code and restores it on reopen', async () => {
-    const name = 'touch-enum.mp4';
+    const name = nodeFixtureName('touch-enum');
     await openNodeClip(name);
     await selectGraphNode('video');
     const shader = await addGraphNode('Custom Shader');
@@ -6882,6 +6895,28 @@ const hostedAndroidCases = new Set([
   'The same clip graph applies an effect to a still image and survives reopening',
   'Fuzzy node search filters tiles, shows empty results, and clears',
   'Client presentation override and typed Corrector controls preserve render values',
+  'Clip switching isolates graphs and uses the same final video viewer',
+  'Shared custom shader editor applies real constant green output',
+  'Downstream effect order, real port reconnection and serial removal change GPU pixels',
+  'Bad shader syntax preserves the last valid frame and saved document',
+  'Uniform edits and label edits use real Inspector commits and one-step history',
+  'Save preserves graph, uniforms, layout, clip isolation and source timestamps',
+  'Reopen real native window restores editable graph and actual per-clip GPU output',
+  'Node drag commits layout, and undo/redo restore exact world coordinates',
+  'Duplicate, switch and remove independent grade versions on a clip',
+  'Native bypass, stage reset, cancellation and wheel drag retain one-gesture history',
+  'Native Corrector clipboard and split clones own independent typed configurations',
+  'Save and reopen restore the actual native Corrector and managed GPU result',
+  'Mix ACEScg channels in the native grade, bypass and reset the matrix',
+  'Qualify a grade by hue and inspect the output matte',
+  'Blend two image branches and composite a luminance matte',
+  'Capture, compare, remove and reopen embedded reference stills',
+  'Native Color Corrector creates a typed serial node and previews without saving transient values',
+  'Monitor the source and an intermediate node without changing the saved output',
+  'Bypass one image node without losing authored settings or connections',
+  'Compare the original and grade on the same frame with a monitor wipe',
+  'Touch dropdown commits the shader enum code and restores it on reopen',
+  'Source and output remain selectable, read-only and non-deletable',
 ]);
 const hostedIosRequiresDevice = new Set([
   ...iPhoneOnly.keys(),
