@@ -182,7 +182,10 @@ fn delivery_shader(color: ExportColor) -> String {
 #[cfg(any(target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e")))]
 fn conversion(transfer: HdrTransfer, managed: bool) -> String {
     #[cfg(target_os = "android")]
-    let sample = if crate::android_video_surface::enabled() {
+    let gpu_surface = crate::android_video_surface::enabled();
+    #[cfg(not(target_os = "android"))]
+    let gpu_surface = false;
+    let sample = if gpu_surface {
         "let code = clamp(textureLoad(p010, position, 0).rgb, vec3f(0.0), vec3f(1.0));"
     } else {
         r#"
@@ -196,8 +199,6 @@ fn conversion(transfer: HdrTransfer, managed: bool) -> String {
                 y + 1.8814 * cb), vec3f(0.0), vec3f(1.0));
         "#
     };
-    #[cfg(not(target_os = "android"))]
-    let sample = "let code = clamp(textureLoad(p010, position, 0).rgb, vec3f(0.0), vec3f(1.0));";
     let decode = match transfer {
         HdrTransfer::Pq => r#"
             let u = pow(code, vec3f(32.0 / 2523.0));

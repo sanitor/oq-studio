@@ -101,7 +101,10 @@ async function fileAction(action, path, submit) {
 }
 const timeline=async name=>(await buttons(name)).filter(item=>item.accessibleDescription?.startsWith('Timeline start'));
 const findInput = label => client.find({ label, role: 'TextInput' });
-const assetCard=async name=>{const cards=(await buttons(name)).filter(item=>item.typeNamesAndIds?.some(type=>type.typeName==='AssetCard'));assert.equal(cards.length,1,`Expected one media card ${name}`);return cards[0];};
+const assetCard = name => client.waitFor(async () => {
+  const cards = (await buttons(name)).filter(item => item.typeNamesAndIds?.some(type => type.typeName === 'AssetCard'));
+  return cards.length === 1 && cards[0];
+}, { description: `media card ${name}` });
 async function waitState(fragment, options) {
   return client.waitFor(async () => {
     const current = await state();
@@ -751,7 +754,7 @@ async function shortTimelineRoundTrip() {
    await fileAction('IMPORT', blue, 'Import media');
    await waitState('assets 2');
    await waitFrame();
-   if (ciUiOnly && captureSnapshots) {
+   if ((ciUiOnly && captureSnapshots) || hostedParity) {
      await client.activate(await assetCard(blueName));
    } else {
      await client.click(await assetCard(redName));
@@ -759,7 +762,11 @@ async function shortTimelineRoundTrip() {
    }
    if (captureSnapshots) await expectColor('blue');
    await snapshotIfReadable('04-blue-media', 'blue');
-   await click(ciUiOnly ? 'ADD CLIP' : `Add ${blueName} to timeline`);
+   if (hostedParity) {
+     await client.activate(await client.find({ label: `Add ${blueName} to timeline`, role: 'Button', visible: false }));
+   } else {
+     await click(ciUiOnly ? 'ADD CLIP' : `Add ${blueName} to timeline`);
+   }
    await waitState('clips 2');
    for (let n = 0; n < 6; n++) await click('ZOOM OUT');
    assert((await timeline(blueName))[0].accessibleDescription.includes('start 90 frames; duration 90'));

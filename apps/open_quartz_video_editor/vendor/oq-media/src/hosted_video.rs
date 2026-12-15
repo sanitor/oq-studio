@@ -142,16 +142,23 @@ impl Reader {
         };
         let (width, height) = (frame.width(), frame.height());
         let format = frame.format();
+        let hdr = matches!(transfer, TransferFunction::Pq | TransferFunction::Hlg);
+        let output = if hdr {
+            format::Pixel::YUV444P10LE
+        } else {
+            format::Pixel::RGBA
+        };
         if self.scaler.as_ref().is_none_or(|scaler| {
             let input = scaler.input();
             (input.width, input.height, input.format) != (width, height, format)
+                || scaler.output().format != output
         }) {
             self.scaler = Some(
                 scaling::Context::get(
                     format,
                     width,
                     height,
-                    format::Pixel::RGBA,
+                    output,
                     width,
                     height,
                     scaling::Flags::BILINEAR,
@@ -167,14 +174,15 @@ impl Reader {
             color::Space::BT2020NCL | color::Space::BT2020CL => ffi::SWS_CS_BT2020,
             _ => ffi::SWS_CS_DEFAULT,
         };
+        let full = frame.color_range() == color::Range::JPEG;
         if unsafe {
             let coeff = ffi::sws_getCoefficients(matrix);
             ffi::sws_setColorspaceDetails(
                 scaler.as_mut_ptr(),
                 coeff,
-                i32::from(frame.color_range() == color::Range::JPEG),
+                i32::from(full),
                 coeff,
-                1,
+                i32::from(!hdr || full),
                 0,
                 1 << 16,
                 1 << 16,
@@ -186,13 +194,17 @@ impl Reader {
         scaler
             .run(&frame, &mut converted)
             .map_err(|error| error.to_string())?;
-        let row_bytes = width as usize * 4;
-        let rgba = converted
-            .data(0)
-            .chunks_exact(converted.stride(0))
-            .take(height as usize)
-            .flat_map(|row| row[..row_bytes].iter().copied())
-            .collect();
+        let rgba = if hdr {
+            pack_hdr(&converted, full)
+        } else {
+            let row_bytes = width as usize * 4;
+            converted
+                .data(0)
+                .chunks_exact(converted.stride(0))
+                .take(height as usize)
+                .flat_map(|row| row[..row_bytes].iter().copied())
+                .collect()
+        };
         Ok(Some(Picture {
             pts_ns,
             width,
@@ -202,4 +214,23 @@ impl Reader {
             duration_ns,
         }))
     }
+}
+
+// Keep all ten signal bits for the same GPU input shader used by Android.
+fn pack_hdr(frame: &Video, full: bool) -> Vec<u8> {
+    let (width, height) = (frame.width() as usize, frame.height() as usize);
+    let mut bytes = Vec::with_capacity(width * height * 4);
+    let planes = [0, 1, 2].map(|plane| (frame.data(plane), frame.stride(plane)));
+    for row in 0..height {
+        for column in 0..width {
+            let mut word = u32::from(full) << 30;
+            for ((data, stride), shift) in planes.into_iter().zip([0, 10, 20]) {
+                let offset = row * stride + column * 2;
+                let value = u16::from_le_bytes([data[offset], data[offset + 1]]);
+                word |= u32::from(value & 1023) << shift;
+            }
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    bytes
 }

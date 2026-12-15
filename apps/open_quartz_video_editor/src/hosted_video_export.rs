@@ -145,6 +145,8 @@ pub(crate) fn run(
             "libx265",
             "-preset",
             "ultrafast",
+            "-crf",
+            "12",
             "-pix_fmt",
             "yuv420p10le",
             "-x265-params",
