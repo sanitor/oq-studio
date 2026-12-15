@@ -308,7 +308,7 @@ pub(super) fn prepare_region(
             }
         }
     }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))))]
     for (node, (path, _, track)) in &key.sources {
         if (_discontinuity && node == SOURCE_ID)
             || configured.as_ref().and_then(|previous| previous.sources.get(node)) != key.sources.get(node) {
@@ -328,7 +328,7 @@ fn prewarm(graph: &mut PreparedNativeGraph, request: &PreviewRequest, epoch: u64
 
 fn publish(updates: &Mutex<Option<PreviewUpdate>>, wake: &FrameWake, request: &PreviewRequest, epoch: u64, frame: u64, image: Result<StableFrame, String>, source_pts_ns: Vec<(String, Option<i64>)>, cpu_copy_bytes: u64) -> bool {
     let actual_pts_ns = image.as_ref().ok().and_then(|frame| frame.identity.content_stamp.as_ref().and_then(|stamp| stamp.media_pts_ns));
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(any(target_os = "ios", target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e")))]
     let actual_pts_ns = actual_pts_ns.or_else(|| {
         let mut primary = source_pts_ns.iter()
             .filter(|(node, _)| crate::panorama_input::primary_source(node).is_none());
@@ -356,6 +356,8 @@ fn publish(updates: &Mutex<Option<PreviewUpdate>>, wake: &FrameWake, request: &P
 fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, configured: &mut Option<PreviewConfiguration>,
     epoch: &mut u64, sequence: &mut u64, stats: &mut PreviewProgress, updates: &Mutex<Option<PreviewUpdate>>, wake: &FrameWake,
     #[cfg(any(target_os = "ios", target_os = "android"))] mobile_video: &mut crate::mobile_video::PreviewSources,
+    #[cfg(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))]
+    hosted_video: &mut super::hosted_video::PreviewSources,
 ) -> Result<bool, String> {
     // Preparation/prewarm cannot commit or mutate the current clip's graph.
     if session.project.is_some() && session.end < session.duration && session.warm.is_none()
@@ -411,6 +413,12 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
                 let (mobile_pts, mobile_upload_bytes) = mobile_video.upload(pipeline, inputs)?;
                 session.observe_upload(started)?;
                 (FrameMetadata { mobile_pts, mobile_upload_bytes, ..metadata }, BTreeMap::<String, u64>::new())
+            };
+            #[cfg(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))]
+            let (metadata, source_times) = {
+                if !source_times.is_empty() && !session.pending.is_empty() { break; }
+                let (mobile_pts, mobile_upload_bytes) = hosted_video.upload(pipeline, &session.request, &source_times)?;
+                (FrameMetadata { mobile_pts, mobile_upload_bytes, ..metadata }, BTreeMap::new())
             };
             let demand = FrameDemand { request_id: id, graph_revision: pipeline.revision(), output_node_id: OUTPUT_ID.into(), sources: Vec::new(),
                 input: FrameEvaluationInput { stamp: FrameStamp { epoch: *epoch, frame: id, timeline_ns: source_ns, deadline_ns },
@@ -496,6 +504,8 @@ fn worker_step(pipeline: &mut FramePipeline, session: &mut PlaybackSession, conf
             pipeline.commit_graph(warm.graph)?; *configured = Some(warm.key);
             #[cfg(any(target_os = "ios", target_os = "android"))]
             mobile_video.committed_region();
+            #[cfg(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))]
+            hosted_video.committed_region();
             session.request = warm.request; session.next_frame = session.end; session.end = warm.end;
             *epoch = epoch.saturating_add(1); session.refill = true;
         }
@@ -514,6 +524,8 @@ pub(super) fn run(render: RenderDevice, validation_receiver: mpsc::Receiver<Pipe
     let mut stats = PreviewProgress::default();
     #[cfg(any(target_os = "ios", target_os = "android"))]
     let mut mobile_video = crate::mobile_video::PreviewSources::default();
+    #[cfg(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))]
+    let mut hosted_video = super::hosted_video::PreviewSources::default();
     loop {
         if closed.load(Ordering::Acquire) { break; }
         for validation in validation_receiver.try_iter() {
@@ -547,6 +559,8 @@ pub(super) fn run(render: RenderDevice, validation_receiver: mpsc::Receiver<Pipe
                 stats.source_opens += configure(&mut pipeline, &mut configured, &session.request)?.1;
                 #[cfg(any(target_os = "ios", target_os = "android"))]
                 mobile_video.committed_region();
+                #[cfg(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))]
+                hosted_video.committed_region();
                 stats.width = session.request.width; stats.height = session.request.height; stats.playing = session.project.is_some();
                 Ok(session)
             });
@@ -562,6 +576,8 @@ pub(super) fn run(render: RenderDevice, validation_receiver: mpsc::Receiver<Pipe
             match worker_step(&mut pipeline, session, &mut configured, &mut epoch, &mut sequence, &mut stats, &updates, &wake,
                 #[cfg(any(target_os = "ios", target_os = "android"))]
                 &mut mobile_video,
+                #[cfg(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))]
+                &mut hosted_video,
             ) {
                 Ok(true) => { current = None; }
                 Ok(false) => {}

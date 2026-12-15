@@ -51,7 +51,7 @@ impl ExportSequence for Sequence {
     }
 }
 
-fn video_source_ids(
+pub(super) fn video_source_ids(
     project: &ProjectData,
     end: u64,
     cadence: &Cadence,

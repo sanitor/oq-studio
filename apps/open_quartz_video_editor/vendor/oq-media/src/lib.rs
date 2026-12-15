@@ -221,6 +221,9 @@ mod audio;
 #[cfg(all(any(target_os = "macos", windows), feature = "audio"))]
 pub use audio::{audio_sample, probe_audio, AudioProbe, AudioReader, AudioSourceInfo, StereoSample, AUDIO_RATE, MAX_AUDIO_BLOCK};
 
+#[cfg(all(any(target_os = "macos", windows), feature = "hosted-e2e", debug_assertions))]
+pub mod hosted_video;
+
 #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
 fn require_media_sdk() -> Result<(), MediaError> {
     let version = unsafe { std::ffi::CStr::from_ptr(ffmpeg_next::ffi::av_version_info()) }

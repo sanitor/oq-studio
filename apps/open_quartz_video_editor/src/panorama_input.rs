@@ -22,7 +22,7 @@ pub(crate) fn rear_source(front: &str) -> String {
     format!("{front}:{REAR_SOURCE}")
 }
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e")))]
 pub(crate) fn primary_source(rear: &str) -> Option<&str> {
     let (front, suffix) = rear.rsplit_once(':')?;
     (suffix == REAR_SOURCE).then_some(front)

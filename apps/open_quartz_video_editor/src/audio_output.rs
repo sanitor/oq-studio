@@ -119,7 +119,11 @@ impl AudioPlayback {
         let worker = thread::Builder::new()
             .name("oq-editor-audio".into())
             .spawn(move || {
-                if let Err(error) = platform::play(mix, start, end, &worker_clock, &worker_cancel) {
+                #[cfg(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))]
+                let result = play_on_hosted_clock(mix, start, end, &worker_clock, &worker_cancel);
+                #[cfg(not(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e")))]
+                let result = platform::play(mix, start, end, &worker_clock, &worker_cancel);
+                if let Err(error) = result {
                     if !worker_cancel.load(Ordering::Acquire) {
                         *worker_error.lock().unwrap() = Some(error);
                     }
@@ -137,6 +141,30 @@ impl AudioPlayback {
     pub fn error(&self) -> Option<String> {
         self.error.lock().unwrap().take()
     }
+}
+
+#[cfg(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))]
+fn play_on_hosted_clock(mut mix: AudioMix, start: u64, end: u64, clock: &AudioClock, cancel: &AtomicBool) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    while !clock.video_ready.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
+        thread::park_timeout(Duration::from_millis(2));
+    }
+    let anchor = Instant::now();
+    let mut samples = [[0.0; 2]; BLOCK];
+    let mut position = start;
+    while position < end && !cancel.load(Ordering::Acquire) {
+        let count = (end - position).min(BLOCK as u64) as usize;
+        mix.render(position, &mut samples[..count])?;
+        clock.update_meters(&mix);
+        position += count as u64;
+        let elapsed = Duration::from_secs_f64((position - start) as f64 / SAMPLE_RATE as f64);
+        while let Some(remaining) = elapsed.checked_sub(anchor.elapsed()).filter(|_| !cancel.load(Ordering::Acquire)) {
+            thread::park_timeout(remaining);
+        }
+        clock.played.store(position - start, Ordering::Release);
+    }
+    clock.finished.store(true, Ordering::Release);
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]

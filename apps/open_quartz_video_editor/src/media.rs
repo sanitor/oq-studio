@@ -80,8 +80,24 @@ pub fn probe(path: &Path) -> Result<MediaAsset, String> {
     };
     #[cfg(any(target_os = "macos", windows))]
     {
-        let mut session = oq_media::Session::open(&canonical).map_err(|e| e.to_string())?;
-        let info = session.source_info().clone();
+        #[cfg(all(debug_assertions, feature = "hosted-e2e"))]
+        let (info, width, height, transfer) = {
+            let mut reader = oq_media::hosted_video::Reader::open(&canonical)?;
+            let info = reader.info.clone();
+            let frame = reader.at(0)?;
+            (info, frame.width, frame.height, frame.transfer)
+        };
+        #[cfg(not(all(debug_assertions, feature = "hosted-e2e")))]
+        let (info, width, height, transfer) = {
+            let mut session = oq_media::Session::open(&canonical).map_err(|e| e.to_string())?;
+            let info = session.source_info().clone();
+            let frame = session.frame_at_ns(0, 1).map_err(|e| e.to_string())?
+                .ok_or("Video file has no decodable presentation frame")?.frame.frame;
+            if !matches!(frame.format(), oq_media::PixelFormat::Nv12 | oq_media::PixelFormat::P010) {
+                return Err("The editor requires an NV12 or P010 hardware video surface".into());
+            }
+            (info, frame.width(), frame.height(), frame.color().transfer)
+        };
         if !matches!(info.codec.as_str(), "h264" | "hevc") {
             return Err("Supported visual files are PNG, JPEG, H.264 and HEVC".into());
         }
@@ -96,13 +112,6 @@ pub fn probe(path: &Path) -> Result<MediaAsset, String> {
                 "Precise editing requires a seekable file with known origin and duration".into(),
             );
         }
-        let frame = session
-            .frame_at_ns(0, 1)
-            .map_err(|e| e.to_string())?
-            .ok_or("Video file has no decodable presentation frame")?;
-        if !matches!(frame.frame.frame.format(), oq_media::PixelFormat::Nv12 | oq_media::PixelFormat::P010) {
-            return Err("The editor requires an NV12 or P010 hardware video surface".into());
-        }
         Ok(MediaAsset {
             id: new_id("asset", 0),
             name,
@@ -110,8 +119,8 @@ pub fn probe(path: &Path) -> Result<MediaAsset, String> {
             fingerprint: fingerprint(&canonical)?,
             size_bytes: metadata.len(),
             still: false,
-            width: frame.frame.frame.width(),
-            height: frame.frame.frame.height(),
+            width,
+            height,
             duration_pts: info.duration_pts,
             start_pts: info.start_pts,
             time_base: Rational::new(info.time_base.numerator, info.time_base.denominator)?,
@@ -120,7 +129,7 @@ pub fn probe(path: &Path) -> Result<MediaAsset, String> {
                 .map(|fps| Rational::new(fps.numerator, fps.denominator))
                 .transpose()?,
             camera_log: None,
-            hdr_transfer: match frame.frame.frame.color().transfer {
+            hdr_transfer: match transfer {
                 oq_media::TransferFunction::Pq => Some(HdrTransfer::Pq),
                 oq_media::TransferFunction::Hlg => Some(HdrTransfer::Hlg),
                 _ => None,

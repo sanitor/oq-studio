@@ -4,7 +4,7 @@ use open_quartz::execution::{
     FrameAdmission, FrameDemand, FrameEvaluationInput, FrameOutcome, FramePipeline, FrameWindowConfig,
     PreparedNativeGraph,
 };
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))))]
 use open_quartz::media::native::{NativeVideoConfig, NativeVideoSourceKind};
 use open_quartz::project::ClockStep;
 use open_quartz::outputs::{FrameStamp, PlaybackCapabilities};
@@ -756,13 +756,13 @@ fn pipeline_graph(
     Ok(graph)
 }
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e")))]
 #[path = "mobile_color.rs"]
 mod mobile_color;
 
 fn graph(request: &PreviewRequest) -> Result<open_quartz::Graph, String> {
     let mut graph = build_graph(request)?;
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e")))]
     mobile_color::convert_sources(&mut graph, request.sources(), request.managed_output)?;
     crate::color_lut::add_texture_inputs(&mut graph)?;
     Ok(graph)
@@ -865,9 +865,17 @@ mod composition;
 mod playback;
 use playback::run;
 
+#[cfg(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))]
+#[path = "hosted_video.rs"]
+pub(crate) mod hosted_video;
+
 #[cfg(any(target_os = "macos", windows))]
 #[path = "sequence_export.rs"]
 mod sequence_export;
+
+#[cfg(any(target_os = "ios", target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e")))]
+#[path = "preview_export_frame.rs"]
+mod export_frame;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[path = "mobile_sequence_export.rs"]

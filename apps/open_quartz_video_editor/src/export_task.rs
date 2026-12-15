@@ -30,7 +30,9 @@ impl ExportTask {
         let worker = thread::Builder::new()
             .name("oq-editor-export".into())
             .spawn(move || {
-                #[cfg(any(target_os = "macos", windows))]
+                #[cfg(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))]
+                let runner = super::hosted_video::export::run;
+                #[cfg(all(any(target_os = "macos", windows), not(all(debug_assertions, feature = "hosted-e2e"))))]
                 let runner = if path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"))

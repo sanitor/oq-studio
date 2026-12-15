@@ -12,6 +12,7 @@ import { writeHtmlReport } from './slint-ui-report.mjs';
 const args = process.argv.slice(2);
 const smoke = args.includes('--smoke');
 const ciUiOnly = args.includes('--ci-ui');
+const hostedParity = args.includes('--hosted-parity');
 // On the hosted Windows adapter the Slint software screenshot painter cannot
 // read the native preview texture. Keep the UI assertions and tree diagnostics.
 const captureSnapshots = !ciUiOnly || process.platform !== 'win32';
@@ -28,10 +29,10 @@ const audioDeliveryOnly = args.includes('--audio-delivery-only');
 const multicamOnly = args.includes('--multicam-only');
 const seekCloseOnly = args.includes('--seek-close-only');
 const panoramaOnly = args.includes('--panorama-only');
-assert([ciUiOnly, smoke, mobileOnly, audioOnly, previewOnly, deliveryOnly, matteOnly, hdrMonitorOnly, transcriptOnly, seekCloseOnly, interchangeOnly, multicamOnly, audioDeliveryOnly, gradeWorkflowOnly, panoramaOnly].filter(Boolean).length <= 1, 'Choose at most one test filter');
-const positional = args.filter(arg => !['--ci-ui', '--smoke', '--mobile-only', '--audio-only', '--preview-only', '--delivery-only', '--matte-only', '--hdr-monitor-only', '--transcript-only', '--seek-close-only', '--interchange-only', '--multicam-only', '--audio-delivery-only', '--grade-workflow-only', '--panorama-only'].includes(arg));
+assert([ciUiOnly, hostedParity, smoke, mobileOnly, audioOnly, previewOnly, deliveryOnly, matteOnly, hdrMonitorOnly, transcriptOnly, seekCloseOnly, interchangeOnly, multicamOnly, audioDeliveryOnly, gradeWorkflowOnly, panoramaOnly].filter(Boolean).length <= 1, 'Choose at most one test filter');
+const positional = args.filter(arg => !['--ci-ui', '--hosted-parity', '--smoke', '--mobile-only', '--audio-only', '--preview-only', '--delivery-only', '--matte-only', '--hdr-monitor-only', '--transcript-only', '--seek-close-only', '--interchange-only', '--multicam-only', '--audio-delivery-only', '--grade-workflow-only', '--panorama-only'].includes(arg));
 assert(positional.length <= 1 && positional.every(arg => !arg.startsWith('--')), 'Expected [binary] and an optional suite filter');
-const tier = ciUiOnly ? 'ci-ui' : panoramaOnly ? 'panorama-only' : mobileOnly ? 'mobile-only' : gradeWorkflowOnly ? 'grade-workflow-only' : audioDeliveryOnly ? 'audio-delivery-only' : multicamOnly ? 'multicam-only' : interchangeOnly ? 'interchange-only' : seekCloseOnly ? 'seek-close-only' : transcriptOnly ? 'transcript-only' : hdrMonitorOnly ? 'hdr-monitor-only' : matteOnly ? 'matte-only' : deliveryOnly ? 'delivery-only' : audioOnly ? 'audio-only' : previewOnly ? 'preview-only' : smoke ? 'smoke' : 'full';
+const tier = hostedParity ? 'hosted-parity' : ciUiOnly ? 'ci-ui' : panoramaOnly ? 'panorama-only' : mobileOnly ? 'mobile-only' : gradeWorkflowOnly ? 'grade-workflow-only' : audioDeliveryOnly ? 'audio-delivery-only' : multicamOnly ? 'multicam-only' : interchangeOnly ? 'interchange-only' : seekCloseOnly ? 'seek-close-only' : transcriptOnly ? 'transcript-only' : hdrMonitorOnly ? 'hdr-monitor-only' : matteOnly ? 'matte-only' : deliveryOnly ? 'delivery-only' : audioOnly ? 'audio-only' : previewOnly ? 'preview-only' : smoke ? 'smoke' : 'full';
 const output=resolve(process.env.VIDEO_EDITOR_TEST_OUTPUT || `test-results/phase6/ui-${tier}-${new Date().toISOString().replaceAll(/[:.]/g,'-')}`);
 const binary=resolve(positional[0] || 'apps/open_quartz_video_editor/target/debug/open_quartz_video_editor');
 const ffmpeg=resolve(process.env.OPEN_QUARTZ_FFMPEG_PATH || 'apps/open_quartz_slint/runtime/ffmpeg');
@@ -42,12 +43,12 @@ const server=createServer();await new Promise(r=>server.listen(0,'127.0.0.1',r))
 let child,client,exited,stdout='',stderr='';
 const project=join(output,'edit.oqvideo.json');
 async function launch(path){
-  stdout='';stderr='';child=spawn(binary,[...(mobileOnly?['--mobile-ui']:[]),...(path && !ciUiOnly ? ['--project', path] : [])],{env:{...process.env,SLINT_MCP_PORT:String(port),OPEN_QUARTZ_UI_CLOSE_STDIN:'1',OPEN_QUARTZ_EDITOR_RECOVERY_DIR:join(output,'recovery'),OPEN_QUARTZ_RENDER_QUEUE_DIR:join(output,'render-queue'),OPEN_QUARTZ_PROXY_CACHE_DIR:join(output,'proxies'),OPEN_QUARTZ_PANORAMA_MEDIA_DIR:join(output,'panorama-media')},stdio:['pipe','pipe','pipe']});
+  stdout='';stderr='';child=spawn(binary,[...(mobileOnly?['--mobile-ui']:[]),...(path && !ciUiOnly && !hostedParity ? ['--project', path] : [])],{env:{...process.env,SLINT_MCP_PORT:String(port),OPEN_QUARTZ_UI_CLOSE_STDIN:'1',OPEN_QUARTZ_EDITOR_RECOVERY_DIR:join(output,'recovery'),OPEN_QUARTZ_RENDER_QUEUE_DIR:join(output,'render-queue'),OPEN_QUARTZ_PROXY_CACHE_DIR:join(output,'proxies'),OPEN_QUARTZ_PANORAMA_MEDIA_DIR:join(output,'panorama-media')},stdio:['pipe','pipe','pipe']});
   child.stdout.on('data',data=>stdout+=data);child.stderr.on('data',data=>stderr+=data);
   exited=new Promise((accept,reject)=>{child.once('error',reject);child.once('close',(code,signal)=>accept({code,signal}));});
   client=new SlintUiClient(`http://127.0.0.1:${port}/mcp`);
   await client.waitFor(async()=>{try{await client.init();await client.useWindow();return true;}catch{return false;}},{description:'native editor window'});
-  if (path && ciUiOnly) {
+  if (path && (ciUiOnly || hostedParity)) {
     // Initialize the window surface before the opened project submits a preview frame.
     await fileAction('OPEN', path, 'Open project');
     await waitState('Project opened');
@@ -101,7 +102,8 @@ async function waitState(fragment, options) {
   return client.waitFor(async () => {
     const current = await state();
     if (fragment === 'Export complete' && current.includes('Export failed')) throw Error(current);
-    return current.includes(fragment);
+    const expected = hostedParity ? fragment.replace(/ · CPU image bytes 0$/, '') : fragment;
+    return current.includes(expected);
   }, { description: fragment, ...options });
 }
 async function previewHasColor(png,color){const preview=await client.find({label:'Video preview',role:'Image'});const image=decodePng(png);const window=await client.windowProperties();const scale=window.scaleFactor||1;const sx=image.width/(window.size.width/scale),sy=image.height/(window.size.height/scale);const x=Math.floor(((preview.absolutePosition.x||0)+preview.size.width/2)*sx);const y=Math.floor(((preview.absolutePosition.y||0)+preview.size.height/2)*sy);let hits=0;for(let dy=-15;dy<15;dy++)for(let dx=-15;dx<15;dx++){const at=((y+dy)*image.width+x+dx)*image.channels;const [r,g,b]=image.pixels.subarray(at,at+3);if(color==='red'?r>220&&g<25&&b<25:color==='blue'?b>220&&r<25&&g<25:color==='magenta'?r>220&&b>220&&g<25:color==='blend'?r>=178&&r<=196&&g<25&&b>=178&&b<=196:color==='three-quarter'?r>=218&&r<=234&&g<25&&b>=125&&b<=150:r<5&&g<5&&b<5)hits++;}return hits>=890;}
@@ -795,7 +797,7 @@ async function shortTimelineRoundTrip() {
 
 async function runVideoCases() {
  await step('Empty native window',async()=>{await launch();await waitState('assets 0; clips 0');await click('EXPORT');await waitState('Add media to the timeline before exporting');if (captureSnapshots) await snapshot('01-empty');}, { core: true });
- if (!ciUiOnly) await step('Frameless window controls follow configuration and maximize/restore',async()=>{
+ if (!ciUiOnly && !hostedParity) await step('Frameless window controls follow configuration and maximize/restore',async()=>{
   const labels=['Close window','Minimize window','Maximize window'];
   const controls=await Promise.all(labels.map(label=>client.find({label,role:'Button'})));
   const before=await client.windowProperties();
@@ -4601,15 +4603,15 @@ try {
     if (audioOnly || (!smoke && !previewOnly)) await audioOnlyRoundTrip();
     if (!audioOnly) await runVideoCases();
     if (!audioOnly && !previewOnly) await panoramaImportRoundTrip();
-    if (!audioOnly && !previewOnly) await personMatteRoundTrip();
+    if (!audioOnly && !previewOnly && !hostedParity) await personMatteRoundTrip();
     if (!audioOnly && !previewOnly) await interchangeRoundTrip();
     if (!audioOnly && !previewOnly) await multicamRoundTrip();
     if (!audioOnly && !previewOnly) await audioDeliveryRoundTrip();
     if (!audioOnly && !previewOnly) await gradeWorkflowRoundTrip();
     if (!audioOnly && !previewOnly) await sharedGradeRoundTrip();
     if (!audioOnly && !previewOnly) await polygonMaskRoundTrip();
-    if (!audioOnly) await hdrMonitorRoundTrip();
-    if (!audioOnly && process.env.OPEN_QUARTZ_TEST_TRANSCRIPT_AUDIO) await transcriptRoundTrip();
+    if (!audioOnly && !hostedParity) await hdrMonitorRoundTrip();
+    if (!audioOnly && !hostedParity && process.env.OPEN_QUARTZ_TEST_TRANSCRIPT_AUDIO) await transcriptRoundTrip();
     if (!audioOnly) await seekCloseRoundTrip();
   }
   report.passed=true;

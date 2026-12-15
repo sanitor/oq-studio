@@ -85,8 +85,8 @@ if(mode==='package'){
 async function runEditorUi(binary, options, testEnv, hosted = false) {
   const failures = [];
   const suites = [
-    ['test-video-editor-ui.mjs', hosted ? ['--ci-ui'] : options],
-    ['test-video-editor-nodes-ui.mjs', hosted ? ['--hosted'] : options],
+    ['test-video-editor-ui.mjs', hosted ? [testEnv.OPEN_QUARTZ_HOSTED_FFMPEG ? '--hosted-parity' : '--ci-ui'] : options],
+    ['test-video-editor-nodes-ui.mjs', hosted ? [testEnv.OPEN_QUARTZ_HOSTED_FFMPEG ? '--hosted-parity' : '--hosted'] : options],
   ];
   for (const [script, flags] of suites) {
     try { await run(process.execPath, [`scripts/${script}`, binary, ...flags], testEnv); }
@@ -102,7 +102,13 @@ if (windows && [...uiModes, 'test-coverage'].includes(mode)) {
 }
 const editorExecutable = windows ? 'open_quartz_video_editor.exe' : 'open_quartz_video_editor';
 if (uiModes.includes(mode)) {
-  await run('cargo',['build','--locked','--manifest-path',manifest,'--features','ui-automation'],env);
+  const hosted = mode === 'test-ui-ci' && process.env.OPEN_QUARTZ_CI_SOFTWARE_RENDERING === '1';
+  if (hosted) {
+    const { default: installer } = await import('@ffmpeg-installer/ffmpeg');
+    env.OPEN_QUARTZ_HOSTED_FFMPEG = installer.path;
+    env.OPEN_QUARTZ_TEST_FFMPEG_PATH = installer.path;
+  }
+  await run('cargo',['build','--locked','--manifest-path',manifest,'--features',hosted ? 'hosted-e2e' : 'ui-automation'],env);
   const binary = join(root, 'apps/open_quartz_video_editor/target/debug', editorExecutable);
   if (mode === 'test-ui-ci') {
     await runEditorUi(binary, [], env, true);

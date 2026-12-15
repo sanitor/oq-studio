@@ -1,7 +1,7 @@
 use crate::document::{fingerprint_until, new_id, MediaAsset, ProjectData};
 use crate::file_lock::{try_lock, try_lock_shared, unlock};
 use crate::proxy_cache::{lock, make_room, CACHE_BYTES};
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(all(any(target_os = "macos", windows), not(all(debug_assertions, feature = "hosted-e2e"))))]
 use oq_media::Session;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -346,6 +346,10 @@ fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Res
 
 #[cfg(any(target_os = "macos", windows))]
 fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    #[cfg(all(debug_assertions, feature = "hosted-e2e"))]
+    let encoder = std::env::var_os("OPEN_QUARTZ_HOSTED_FFMPEG")
+        .ok_or("Hosted FFmpeg executable was not configured")?;
+    #[cfg(not(all(debug_assertions, feature = "hosted-e2e")))]
     let encoder = crate::media::hardware_encoder_path()?;
     let (width, height) = proxy_extent(asset);
     #[cfg(windows)]
@@ -363,10 +367,12 @@ fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Res
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    #[cfg(target_os = "macos")]
-    let codec = ["-c:v", "h264_videotoolbox", "-allow_sw", "0", "-pix_fmt", "yuv420p"];
-    #[cfg(windows)]
-    let codec = ["-c:v", "h264_mf", "-hw_encoding", "1", "-pix_fmt", "nv12"];
+    #[cfg(all(debug_assertions, feature = "hosted-e2e"))]
+    let options = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-vsync", "0"];
+    #[cfg(all(target_os = "macos", not(all(debug_assertions, feature = "hosted-e2e"))))]
+    let options = ["-c:v", "h264_videotoolbox", "-allow_sw", "0", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough"];
+    #[cfg(all(windows, not(all(debug_assertions, feature = "hosted-e2e"))))]
+    let options = ["-c:v", "h264_mf", "-hw_encoding", "1", "-pix_fmt", "nv12", "-fps_mode", "passthrough"];
     let mut child = command
         .args([
             "-hide_banner",
@@ -384,15 +390,13 @@ fn transcode(asset: &MediaAsset, destination: &Path, cancel: &AtomicBool) -> Res
             "-an",
             "-vf",
             &filter,
-            "-fps_mode",
-            "passthrough",
             "-enc_time_base",
         ])
         .arg(format!(
             "{}/{}",
             asset.time_base.numerator, asset.time_base.denominator
         ))
-        .args(codec)
+        .args(options)
         .args([
             "-b:v",
             "1400k",
@@ -433,7 +437,7 @@ fn match_frames(original: &Path, proxy: &Path, cancel: &Arc<AtomicBool>) -> Resu
     crate::mobile_video::verify_proxy(original, proxy, cancel)
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(all(any(target_os = "macos", windows), not(all(debug_assertions, feature = "hosted-e2e"))))]
 fn match_frames(original: &Path, proxy: &Path, cancel: &Arc<AtomicBool>) -> Result<(), String> {
     let mut original =
         Session::open_with_cancel(original, cancel.clone()).map_err(|error| error.to_string())?;
@@ -485,5 +489,32 @@ fn match_frames(original: &Path, proxy: &Path, cancel: &Arc<AtomicBool>) -> Resu
     if tail_end(source, original_duration)? != tail_end(derived, proxy_duration)? {
         return Err("Proxy does not preserve the original tail frame coverage".into());
     }
+    Ok(())
+}
+
+#[cfg(all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e"))]
+fn match_frames(original: &Path, proxy: &Path, cancel: &Arc<AtomicBool>) -> Result<(), String> {
+    use oq_media::hosted_video::Reader;
+    let mut original = Reader::open(original)?;
+    let mut proxy = Reader::open(proxy)?;
+    let duration = |reader: &Reader| reader.info.duration_ns()?.ok_or_else(|| "Unknown video duration".to_owned());
+    let original_duration = duration(&original)?;
+    let proxy_duration = duration(&proxy)?;
+    let mut tail = None;
+    loop {
+        if cancel.load(Ordering::Acquire) { return Err("Proxy cancelled".into()); }
+        match (original.decode()?, proxy.decode()?) {
+            (None, None) => break,
+            (Some(source), Some(derived)) if source.pts_ns == derived.pts_ns => {
+                let end = |pts, declared: Option<i64>, duration| pts + declared.unwrap_or(0).min(duration - pts).max(0);
+                tail = Some((end(source.pts_ns, source.duration_ns, original_duration),
+                    end(derived.pts_ns, derived.duration_ns, proxy_duration.min(original_duration))));
+            }
+            (Some(_), Some(_)) => return Err("Proxy presentation timestamps differ from the original".into()),
+            _ => return Err("Proxy frame count differs from the original".into()),
+        }
+    }
+    let (original, proxy) = tail.ok_or("Video has no presentation frames")?;
+    if original != proxy { return Err("Proxy does not preserve the original tail frame coverage".into()); }
     Ok(())
 }

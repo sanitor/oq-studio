@@ -12,6 +12,7 @@ readme = "README.md"
 [features]
 default = []
 audio = ["dep:ffmpeg-next"]
+hosted-e2e = ["audio", "ffmpeg-next/software-scaling"]
 videotoolbox = ["audio"]
 d3d12 = ["audio", "dep:windows-core", "dep:windows"]
 

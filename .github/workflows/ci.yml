@@ -23,7 +23,7 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 70
+    timeout-minutes: 130
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -50,7 +50,9 @@ jobs:
           name: e2e-desktop-${{ matrix.os }}
           path: |
             test-results/phase6/ui-ci-ui-*/
+            test-results/phase6/ui-hosted-parity-*/
             test-results/clip-pipeline/nodes-ui-hosted-*/
+            test-results/clip-pipeline/nodes-ui-hosted-parity-*/
           retention-days: 7
 
   ios:

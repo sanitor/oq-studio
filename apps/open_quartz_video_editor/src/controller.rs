@@ -2850,11 +2850,17 @@ impl Controller {
         self.refresh_timeline_window();
     }
 
+    fn preview_image(&self, texture: &wgpu::Texture) -> Result<slint::Image, String> {
+        #[cfg(all(windows, debug_assertions, feature = "hosted-e2e"))]
+        return crate::preview::hosted_video::present(&self.backend, texture);
+        #[cfg(not(all(windows, debug_assertions, feature = "hosted-e2e")))]
+        slint::Image::try_from(texture.clone()).map_err(|error| format!("{error:?}"))
+    }
+
     fn present_preview_update(&mut self) {
         if let Some(update) = self.preview.take_update() {
-            // Winit can select Slint's software window renderer on hosted
-            // Windows runners. Its painter cannot import a WGPU texture.
             if cfg!(all(windows, debug_assertions, feature = "ui-automation"))
+                && !cfg!(feature = "hosted-e2e")
                 && option_env!("OPEN_QUARTZ_CI_SOFTWARE_RENDERING") == Some("1")
             {
                 self.preview.acknowledge_presented();
@@ -2871,7 +2877,7 @@ impl Controller {
                     if let Some(window) = self.window.upgrade() {
                         let result = (|| {
                             let output = update.image?.into_output();
-                            let image = slint::Image::try_from((*output.texture).clone())
+                            let image = self.preview_image(&output.texture)
                                 .map_err(|error| format!("Cannot present delivery frame: {error:?}"))?;
                             review.images.push(output);
                             let model = window.get_export_review_frames();
@@ -2902,7 +2908,7 @@ impl Controller {
                         let cpu_copy_bytes = update.cpu_copy_bytes;
                         if let Some(mut comparison) = self.cut_comparison.take() {
                             if comparison.incoming.is_none() {
-                                let image = match slint::Image::try_from((*frame.output().texture).clone()) {
+                                let image = match self.preview_image(&frame.output().texture) {
                                     Ok(image) => image,
                                     Err(error) => {
                                         self.cut_comparison = Some(comparison);
@@ -2933,7 +2939,7 @@ impl Controller {
                             self.cut_comparison = Some(comparison);
                         }
                         if let Some(window) = self.window.upgrade() {
-                            let image = slint::Image::try_from((*frame.output().texture).clone())
+                            let image = self.preview_image(&frame.output().texture)
                                 .map_err(|error| format!("{error:?}"));
                             match image {
                                 Ok(image) => {

@@ -1,11 +1,11 @@
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e")))]
 use crate::document::{HdrTransfer, MediaAsset};
 use crate::delivery::ExportColor;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e")))]
 use open_quartz::operators::CameraLog;
 use open_quartz::project::{Edge, Graph, NodeFactoryRequest};
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e")))]
 pub(super) fn convert_sources<'a>(
     graph: &mut Graph,
     sources: impl Iterator<Item = (String, &'a MediaAsset, u64)>,
@@ -51,7 +51,7 @@ pub(super) fn convert_sources<'a>(
     Ok(())
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e")))]
 fn camera_source(profile: CameraLog, managed: bool) -> String {
     // The platform video decoder supplies range-expanded RGB. Reconstitute the
     // 10-bit legal-range code used by the Sony S-Log3 inverse transfer.
@@ -103,7 +103,7 @@ fn camera_source(profile: CameraLog, managed: bool) -> String {
     "#, open_quartz::operators::WGSL_COLOR_TRANSFORMS)
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e")))]
 fn managed_sdr_source() -> String {
     format!("{}{}", open_quartz::operators::WGSL_COLOR_TRANSFORMS, r#"
         @group(0) @binding(0) var pixels: texture_2d<f32>;
@@ -179,8 +179,9 @@ fn delivery_shader(color: ExportColor) -> String {
     "#)
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(any(target_os = "macos", windows), debug_assertions, feature = "hosted-e2e")))]
 fn conversion(transfer: HdrTransfer, managed: bool) -> String {
+    #[cfg(target_os = "android")]
     let sample = if crate::android_video_surface::enabled() {
         "let code = clamp(textureLoad(p010, position, 0).rgb, vec3f(0.0), vec3f(1.0));"
     } else {
@@ -195,6 +196,8 @@ fn conversion(transfer: HdrTransfer, managed: bool) -> String {
                 y + 1.8814 * cb), vec3f(0.0), vec3f(1.0));
         "#
     };
+    #[cfg(not(target_os = "android"))]
+    let sample = "let code = clamp(textureLoad(p010, position, 0).rgb, vec3f(0.0), vec3f(1.0));";
     let decode = match transfer {
         HdrTransfer::Pq => r#"
             let u = pow(code, vec3f(32.0 / 2523.0));
