@@ -1225,6 +1225,14 @@ async function runVideoCases() {
  await step('Linked audio and a resampled WAV play together and export as stereo AAC', async () => {
    const { linked, independent } = writeAudioFixture();
    await launch();
+   if (hostedParity) {
+     // Match the three-second fixture's picture size so software-adapter
+     // readbacks leave the UI time to observe the live PCM meter.
+     await click('SEQUENCE');
+     await client.setValue(await findInput('Sequence width'), '320');
+     await client.setValue(await findInput('Sequence height'), '180');
+     await click('Apply settings');
+   }
    await fileAction('IMPORT', linked, 'Import media'); await waitState('assets 1');
    await click('ADD CLIP'); await waitState('clips 1');
    await client.waitFor(async () => (await audioClip('linked-tone.mp4')).accessibleDescription.endsWith('linked video'),
