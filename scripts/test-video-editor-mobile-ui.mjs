@@ -1677,7 +1677,15 @@ async function applyShaderGain() {
       await client.waitFor(enabled, { description: 'the gain value can be edited' });
       await editNodeProperty('Uniform gain', value);
       const [pending] = await client.byLabel('Apply uniforms', { role: 'Button', enabled: true, visible: false });
-      if (pending) await tapNodeProperty('Apply uniforms');
+      if (pending) {
+        // Return can commit the edit and remove the draft button while the
+        // inspector updates. The resulting monitor still has to match below.
+        try {
+          await client.activate(pending);
+        } catch (error) {
+          if (!/destroyed|stale/i.test(error.message)) throw error;
+        }
+      }
       await click('Close inspector');
       try {
         await expectPreview();
@@ -5545,8 +5553,10 @@ const cases = [
     await fitTimeline();
     await activate(() => at(30));
     await click('Properties');
-    const selectedTiming = await revealProperty('clip_properties', 'Timeline start');
-    assert.equal(Number(selectedTiming.accessibleValue), 30);
+    await client.waitFor(async () => {
+      const selectedTiming = await revealProperty('clip_properties', 'Timeline start');
+      return Number(selectedTiming.accessibleValue) === 30;
+    }, { description: 'the clip inspector shows the selected clip at frame 30' });
     await click('Close inspector');
     await timelineCommand('Clip tools', 'Delete clip');
     await waitState('clips 1');

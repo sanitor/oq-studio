@@ -907,6 +907,10 @@ async function playbackRoundTrip() {
    const source = generate('playback-red.mp4', 'red', 12);
    const playhead = async () => Number((await state()).match(/playhead (\d+) frames/)?.[1]);
    await launch();
+   await click('SEQUENCE');
+   await client.setValue(await findInput('Sequence width'), '320');
+   await client.setValue(await findInput('Sequence height'), '180');
+   await click('Apply settings');
    await fileAction('IMPORT', source, 'Import media');
    await waitState('assets 1');
    await click('ADD CLIP');
@@ -914,18 +918,20 @@ async function playbackRoundTrip() {
    await expectColor('red');
    const start = await playhead();
    assert.equal(start, 0);
-   await click('PLAY');
+   const transport = await client.find({ id: 'EditorWindow::play-pause' });
+   assert.equal(transport.accessibleLabel, 'PLAY');
+   await client.click(transport);
    const advanced = await client.waitFor(async () => {
      const frame = await playhead();
      return frame >= start + 3 && frame;
    }, { description: 'the playing video advances the native sequence clock' });
-   const pause = await client.waitFor(async () => (await client.byLabel('PAUSE', { role: 'Button', enabled: true }))[0],
+   await client.waitFor(async () => (await client.properties(transport)).accessibleLabel === 'PAUSE',
      { description: 'Pause is available while the sequence plays' });
-   await client.click(pause);
-   await client.waitFor(async () => (await client.byLabel('PLAY', { role: 'Button', enabled: true }))[0],
+   await client.click(transport);
+   await client.waitFor(async () => (await client.properties(transport)).accessibleLabel === 'PLAY',
      { description: 'Play is available once the sequence pauses' });
    const paused = await playhead();
-   assert(paused >= advanced);
+   assert(paused >= advanced && paused < 12 * 30 - 1, 'the video paused before reaching its last frame');
    await snapshot('07-playing-paused', 'red');
    await delay(200);
    assert.equal(await playhead(), paused);
@@ -1005,8 +1011,11 @@ async function runVideoCases() {
   await snapshot('13-long-reopened','red');await close();
  });
  const multiProject = join(output, 'multitrack.oqvideo.json');
- const background = generate('background.mp4', 'blue', 5, 30, '1920x1080');
- const foreground = generate('foreground.mp4', 'red', 5, 24, '1920x1080');
+ // Preserve two live streams and different cadences on the hosted adapter
+ // with a smaller fixture for the preview readback during pointer movement.
+ const layerSize = hostedParity ? '640x360' : '1920x1080';
+ const background = generate('background.mp4', 'blue', 5, 30, layerSize);
+ const foreground = generate('foreground.mp4', 'red', 5, 24, layerSize);
  const item = async name => (await timeline(name))[0];
  await step('Drag media to the upper video track and render both layers', async () => {
    await launch();
@@ -1028,7 +1037,8 @@ async function runVideoCases() {
  }, { core: true });
  await step('Viewer grips resize and drag the overlay with one undo per gesture', async () => {
    await click('TRANSFORM');
-   const resize = await client.find({ label: 'Resize bottom right', role: 'Button' });
+   const resize = await client.waitFor(async () => (await buttons('Resize bottom right'))[0],
+     { description: 'the composited preview exposes its bottom-right grip' });
    const corner = center(resize);
    await client.drag(resize, { x: corner.x - 70, y: corner.y - 40 });
    const cornerPosition = async () => {
