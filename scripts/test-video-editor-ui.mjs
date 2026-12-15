@@ -137,7 +137,39 @@ async function waitState(fragment, options) {
     return current.includes(expected);
   }, { description: fragment, ...options });
 }
-async function previewHasColor(png,color){const preview=await client.find({label:'Video preview',role:'Image'});const image=decodePng(png);const window=await client.windowProperties();const scale=window.scaleFactor||1;const sx=image.width/(window.size.width/scale),sy=image.height/(window.size.height/scale);const x=Math.floor(((preview.absolutePosition.x||0)+preview.size.width/2)*sx);const y=Math.floor(((preview.absolutePosition.y||0)+preview.size.height/2)*sy);let hits=0;for(let dy=-15;dy<15;dy++)for(let dx=-15;dx<15;dx++){const at=((y+dy)*image.width+x+dx)*image.channels;const [r,g,b]=image.pixels.subarray(at,at+3);if(color==='red'?r>220&&g<25&&b<25:color==='blue'?b>220&&r<25&&g<25:color==='magenta'?r>220&&b>220&&g<25:color==='blend'?r>=178&&r<=196&&g<25&&b>=178&&b<=196:color==='three-quarter'?r>=218&&r<=234&&g<25&&b>=125&&b<=150:r<5&&g<5&&b<5)hits++;}return hits>=890;}
+const previewColors = {
+  red: [[221, 255], [0, 24], [0, 24]],
+  blue: [[0, 24], [0, 24], [221, 255]],
+  magenta: [[221, 255], [0, 24], [221, 255]],
+  blend: [[178, 196], [0, 24], [178, 196]],
+  'three-quarter': [[218, 234], [0, 24], [125, 150]],
+  black: [[0, 4], [0, 4], [0, 4]],
+};
+async function previewHasColor(png, color) {
+  const preview = await client.find({ label: 'Video preview', role: 'Image' });
+  const image = decodePng(png);
+  const window = await client.windowProperties();
+  const scale = window.scaleFactor || 1;
+  const sx = image.width * scale / window.size.width;
+  const sy = image.height * scale / window.size.height;
+  const position = center(preview);
+  const x = Math.floor(position.x * sx);
+  const y = Math.floor(position.y * sy);
+  const radiusX = Math.max(1, Math.floor(15 * Math.min(1, sx)));
+  const radiusY = Math.max(1, Math.floor(15 * Math.min(1, sy)));
+  const ranges = previewColors[color] || previewColors.black;
+  let hits = 0;
+  for (let dy = -radiusY; dy < radiusY; dy++) {
+    for (let dx = -radiusX; dx < radiusX; dx++) {
+      const pixel = ((y + dy) * image.width + x + dx) * image.channels;
+      if (ranges.every(([min, max], channel) => {
+        const value = image.pixels[pixel + channel];
+        return value >= min && value <= max;
+      })) hits++;
+    }
+  }
+  return hits >= 4 * radiusX * radiusY * (890 / 900);
+}
 async function snapshot(name,color){const path=join(output,`${name}.png`);const png=await client.screenshot(path);report.screenshots.push(path);if(color)assert(await previewHasColor(png,color),`${name}: wrong visible ${color} pixels`);return png;}
 async function expectColor(color) {
   await client.waitFor(async () => previewHasColor(await client.screenshot(), color),
