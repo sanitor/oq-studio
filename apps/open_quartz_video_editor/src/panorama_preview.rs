@@ -12,27 +12,52 @@ use std::path::{Path, PathBuf};
 pub(crate) fn prepare(source: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let original = source.canonicalize()?;
     let tracks = crate::panorama_container::video_tracks(&original)?;
-    if !supports_tracks(&tracks) {
-        return Err("Calibrated preview requires two 3840 × 3840 X4 lens tracks".into());
-    }
+    let model = CameraModel::for_tracks(&tracks)
+        .ok_or("Calibrated preview requires supported Insta360 dual-lens tracks")?;
     let asset = import(&original, &tracks, None)?;
     let workspace = tempfile::Builder::new().prefix("oq-panorama-preview-").tempdir()?;
     let asset_id = asset.id.clone();
-    let fps = asset.fps.ok_or("X4 frame rate is unavailable")?;
+    let fps = asset.fps.ok_or("INSV frame rate is unavailable")?;
     let mut document = EditorDocument::default();
     document.set_sequence(1920, 960, fps)?;
     document.add_asset(asset)?;
     let track = document.data.tracks[0].id.clone();
     document.place_clip(&asset_id, &track, None)?;
-    let path = workspace.path().join("Insta360 X4 Calibration Preview.oqvideo.json");
+    let path = workspace.path().join(match model {
+        CameraModel::X4 => "Insta360 X4 Calibration Preview.oqvideo.json",
+        CameraModel::X5 => "Insta360 X5 Calibration Preview.oqvideo.json",
+    });
     document.save_as(path.clone())?;
     let _ = workspace.keep();
     Ok(path)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CameraModel {
+    X4,
+    X5,
+}
+
+impl CameraModel {
+    fn for_tracks(tracks: &[VideoTrack]) -> Option<Self> {
+        match tracks {
+            [front, rear] if [front.id, rear.id] == [1, 2]
+                && front.width == front.height
+                && (front.width, front.height) == (rear.width, rear.height) =>
+            {
+                match front.width {
+                    3840 => Some(Self::X4),
+                    1920 => Some(Self::X5),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(crate) fn supports_tracks(tracks: &[VideoTrack]) -> bool {
-    matches!(tracks, [front, rear] if [front.id, rear.id] == [1, 2])
-        && tracks.iter().all(|track| track.width == 3840 && track.height == 3840)
+    CameraModel::for_tracks(tracks).is_some()
 }
 
 pub(crate) fn import_proxy(proxy: &Path) -> Result<MediaAsset, ImportError> {
@@ -46,10 +71,15 @@ pub(crate) fn import_proxy(proxy: &Path) -> Result<MediaAsset, ImportError> {
 pub(crate) fn import(
     original: &Path, tracks: &[VideoTrack], requested_proxy: Option<&Path>,
 ) -> Result<MediaAsset, ImportError> {
-    if !supports_tracks(tracks) {
-        return Err("Calibrated X4 import requires 3840 × 3840 lens tracks 1 and 2".into());
-    }
+    let expected_model = CameraModel::for_tracks(tracks)
+        .ok_or("Unsupported Insta360 dual-lens track layout")?;
     let identity = recording_identity(original)?;
+    if identity.model != expected_model {
+        return Err("Unsupported INSV lens dimensions for this camera model".into());
+    }
+    if identity.model == CameraModel::X5 && requested_proxy.is_some() {
+        return Err("X5 camera proxies are unsupported. Import the matching INSV original.".into());
+    }
     let lenses = read_x4_calibration(&mut std::fs::File::open(original)?)?;
     let fingerprint = crate::document::fingerprint(original)?;
     let original_tracks = [tracks[0].id, tracks[1].id];
@@ -57,9 +87,16 @@ pub(crate) fn import(
     let proxy_only = !crate::mobile_video::supports_x4_native_decode(original, &fingerprint);
     #[cfg(not(target_os = "android"))]
     let proxy_only = false;
-    let matched = requested_proxy.map(Path::to_path_buf).or_else(|| matching_file(original, false));
+    let matched = if identity.model == CameraModel::X4 {
+        requested_proxy.map(Path::to_path_buf).or_else(|| matching_file(original, false))
+    } else {
+        None
+    };
     if proxy_only && matched.is_none() {
-        return Err("This device cannot hardware-decode the 3840 × 3840 X4 lens tracks. Keep the matching LRV beside the INSV to edit using its camera proxy.".into());
+        return Err(match identity.model {
+            CameraModel::X4 => "This device cannot hardware-decode the 3840 × 3840 X4 lens tracks. Keep the matching LRV beside the INSV to edit using its camera proxy.",
+            CameraModel::X5 => "This device cannot hardware-decode both X5 lens tracks.",
+        }.into());
     }
     let (front, rear, decoded) = inspect_original_pair(original, original_tracks, proxy_only)?;
     if front.codec != "hevc" || rear.codec != "hevc"
@@ -67,11 +104,11 @@ pub(crate) fn import(
         || front.average_frame_rate != rear.average_frame_rate
         || decoded.as_ref().is_some_and(|(front, rear)| front.pts_ns() != rear.pts_ns())
     {
-        return Err("X4 lens tracks must share a HEVC picture clock and first timestamp".into());
+        return Err("INSV lens tracks must share a HEVC picture clock and first timestamp".into());
     }
     let duration = front.duration_pts.zip(rear.duration_pts)
-        .map(|(front, rear)| front.min(rear)).ok_or("Unknown X4 lens duration")?;
-    let fps = front.average_frame_rate.ok_or("X4 frame rate is unavailable")?;
+        .map(|(front, rear)| front.min(rear)).ok_or("Unknown INSV lens duration")?;
+    let fps = front.average_frame_rate.ok_or("INSV frame rate is unavailable")?;
     let fps = Rational::new(fps.numerator, fps.denominator)?;
     let time_base = Rational::new(front.time_base.numerator, front.time_base.denominator)?;
     let audio = crate::media::audio_metadata(original)?;
@@ -88,7 +125,7 @@ pub(crate) fn import(
     };
     let rear_roll = decoded.as_ref().and_then(|(front, rear)| estimate_first_pair_roll(&lenses, front, rear))
         .unwrap_or(0.0);
-    let pipeline = stitch_pipeline(original, &lenses, rear_roll)?;
+    let pipeline = stitch_pipeline(original, identity.model, &lenses, rear_roll)?;
     Ok(MediaAsset {
         id: crate::document::new_id("asset", 0),
         name: original.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -171,6 +208,7 @@ fn matching_file(path: &Path, find_original: bool) -> Option<PathBuf> {
 
 #[derive(PartialEq, Eq)]
 struct RecordingIdentity {
+    model: CameraModel,
     serial: Vec<u8>,
     created: u64,
     first_exposure: u64,
@@ -178,19 +216,26 @@ struct RecordingIdentity {
 
 fn recording_identity(path: &Path) -> Result<RecordingIdentity, ImportError> {
     let bytes = read_x4_record(&mut std::fs::File::open(path)?, 1, 1024 * 1024)?;
-    let mut id = RecordingIdentity { serial: Vec::new(), created: 0, first_exposure: 0 };
-    let mut is_x4 = false;
+    let mut serial = Vec::new();
+    let mut created = 0;
+    let mut first_exposure = 0;
+    let mut model = None;
     crate::panorama_motion::fields(&bytes, |field, number, value| match field {
-        1 => id.serial = value.to_vec(),
-        2 => is_x4 = value == b"Insta360 X4",
-        7 => id.created = number,
-        24 => id.first_exposure = number,
+        1 => serial = value.to_vec(),
+        2 => model = match value {
+            b"Insta360 X4" => Some(CameraModel::X4),
+            b"Insta360 X5" => Some(CameraModel::X5),
+            _ => None,
+        },
+        7 => created = number,
+        24 => first_exposure = number,
         _ => {}
     })?;
-    if !is_x4 || id.serial.is_empty() || id.created == 0 || id.first_exposure == 0 {
-        return Err("Missing Insta360 X4 recording identity".into());
+    let model = model.ok_or("Unsupported INSV camera model")?;
+    if serial.is_empty() || created == 0 || first_exposure == 0 {
+        return Err("Missing INSV recording identity".into());
     }
-    Ok(id)
+    Ok(RecordingIdentity { model, serial, created, first_exposure })
 }
 
 fn validate_proxy(
@@ -231,7 +276,7 @@ fn validate_proxy(
     })
 }
 
-fn stitch_pipeline(original: &Path, lenses: &[LensCalibration; 2], rear_roll: f64) -> Result<ClipPipeline, ImportError> {
+fn stitch_pipeline(original: &Path, model: CameraModel, lenses: &[LensCalibration; 2], rear_roll: f64) -> Result<ClipPipeline, ImportError> {
     let mut pipeline = ClipPipeline::default();
     let node_id = pipeline.add_serial(SOURCE_ID, &shader(lenses, 2.0, rear_roll), "360 Stitch")?;
     let mut node = pipeline
@@ -251,17 +296,19 @@ fn stitch_pipeline(original: &Path, lenses: &[LensCalibration; 2], rear_roll: f6
     for name in ["Yaw", "Pitch"] {
         node.data.uniforms.insert(name.into(), serde_json::json!(0.0));
     }
-    match crate::panorama_motion::read_poses(
-        &mut std::fs::File::open(original)?,
-        &original.to_string_lossy(),
-    ) {
-        Ok(poses) => {
-            node.data.extra.insert(
-                crate::panorama_motion::POSE_KEY.into(),
-                serde_json::to_value(poses)?,
-            );
+    if model == CameraModel::X4 {
+        match crate::panorama_motion::read_poses(
+            &mut std::fs::File::open(original)?,
+            &original.to_string_lossy(),
+        ) {
+            Ok(poses) => {
+                node.data.extra.insert(
+                    crate::panorama_motion::POSE_KEY.into(),
+                    serde_json::to_value(poses)?,
+                );
+            }
+            Err(error) => eprintln!("X4 motion unavailable: {error}"),
         }
-        Err(error) => eprintln!("X4 motion unavailable: {error}"),
     }
     pipeline.apply_command(open_quartz::project::GraphCommand::UpdateNode { node })?;
     Ok(pipeline)
@@ -303,6 +350,23 @@ fn shader(lenses: &[LensCalibration; 2], aspect: f64, rear_roll: f64) -> String 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(target_os = "macos")]
+    #[ignore = "requires native VideoToolbox decoding for both HEVC tracks"]
+    fn x5_4k_original_imports_as_a_calibrated_two_track_clip() {
+        crate::media::configure_runtime().unwrap();
+        let path = crate::media::test_fixture("x5-4k-dual-fisheye.insv");
+        let asset = crate::media::import(&path).unwrap();
+        let source = asset.panorama.as_ref().expect("both lenses belong to one panoramic asset");
+        assert_eq!(source.original_tracks, Some([1, 2]));
+        assert_eq!((asset.width, asset.height), (3840, 1920));
+        let stitch = source.pipeline.graph().nodes.iter()
+            .find(|node| super::ClipPipeline::is_panorama_preview(node))
+            .expect("the X5 calibration supplies a stitch node");
+        assert!(!stitch.data.extra.contains_key(crate::panorama_motion::POSE_KEY));
+        assert!(source.camera_proxy.is_none());
+    }
+
     #[test]
     fn x4_preview_shader_accepts_default_and_recorded_blend_angles() {
         for recorded in [None, Some(180), Some(186)] {

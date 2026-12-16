@@ -83,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 args.next().ok_or("--project requires a file path")?,
             ));
         } else if arg == "--preview-insv" {
-            let source = args.next().ok_or("--preview-insv requires an X4 INSV path")?;
+            let source = args.next().ok_or("--preview-insv requires an INSV path")?;
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             {
                 project = Some(panorama_preview::prepare(std::path::Path::new(&source))?);

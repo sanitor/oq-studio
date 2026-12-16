@@ -23,7 +23,7 @@ pub fn import(path: &Path) -> Result<MediaAsset, String> {
             .map_err(|error| format!("Cannot read camera video tracks: {error}"))?;
         if crate::panorama_preview::supports_tracks(&tracks) {
             return crate::panorama_preview::import(&original, &tracks, None)
-                .map_err(|error| format!("Cannot import X4 panorama: {error}"));
+                .map_err(|error| format!("Cannot import Insta360 panorama: {error}"));
         }
     }
     probe(path)
