@@ -36,7 +36,7 @@
 - **ProRes 422 HQ 母版**。从 **Sequence → ProRes master** 或触屏 **Export → ProRes master** 选范围，保存 .mov。使用序列原尺寸、原帧率、偶数画布宽度。交付编码为 10-bit 4:2:2，渲染输入取自 Studio 的 8-bit SDR 画面。有声音时为 48 kHz 双声道 24-bit PCM。桌面依赖随包的 ProRes / PCM 编码器，移动端取决于发行包和设备是否有可用编码路径。
 - **音频交付**。从 **Sequence → Audio delivery** 或触屏 **Export → Audio delivery** 选范围，填写新的 .audio 目录。**Target LUFS** 支持 −36 至 −10，默认 −16。**Ceiling dBTP** 支持 −12 至 −0.1，默认 −1。应用整体增益保留原动态，真峰值上限优先。有些静音或很短的内容无法测得综合响度。
 - 音频目录包含 **mix.wav**（48 kHz 双声道 24-bit PCM）和 **loudness.json**，记录调整前后的综合响度、真峰值和应用增益。勾选 **Export stems** 新增时间对齐的逐轨 WAV。分轨沿用轨道增益和剪辑，忽略 Mute 与 Solo。主混音反映 Mute 和 Solo，并包含嵌套序列内的声音。
-- **字幕文件**。用 **Export SRT** 选相同范围，保存 UTF-8 .srt。跨边界字幕会裁切到选区，时间重新从零计算。对字幕由播放站点单独管理的交付，核对上传的 SRT 与视频是否需要同时保留画面字幕。[标题与字幕](04-composite.md#标题与字幕)
+- **字幕文件**。在触屏 **Delivery** 或桌面时间线工具栏选 **Export SRT**，使用相同范围，保存 UTF-8 .srt。跨边界字幕会裁切到选区，时间重新从零计算。对字幕由播放站点单独管理的交付，核对上传的 SRT 与视频是否需要同时保留画面字幕。[标题与字幕](04-composite.md#标题与字幕)
 
 ![混音、分轨与响度交付](../images/readme/audio-delivery.webp)
 

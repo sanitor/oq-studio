@@ -37,7 +37,7 @@
 
 ## 监看对比与镜头匹配
 
-- **Color scope** 提供 Histogram、Waveform、RGB Parade 和 Vectorscope。Histogram 用红、绿、蓝显示各通道的分布，Waveform 按画面水平位置看亮度，RGB Parade 把三通道分栏显示。Vectorscope 的轨迹按色相染色，六个色靶可用于参照。Waveform、RGB Parade 和 Vectorscope 中，同一区域命中的采样越多，轨迹越亮。读数来自带效果和合成的 SDR 程序画面，使用 8 位显示码值。
+- Edit 和 Nodes 的成片监视器都可打开示波器。窄监视器点 **Color scopes**，宽鼠标布局用 **Color scope** 下拉框。打开后可在波形窗通过 **Change color scope** 切换类型，点 **Close scopes** 关闭。支持 RGB histogram、Luma waveform、RGB parade 和 Vectorscope。Histogram 用红、绿、蓝显示各通道的分布，Waveform 按画面水平位置看亮度，RGB Parade 把三通道分栏显示。Vectorscope 的轨迹按色相染色，六个色靶可用于参照。Waveform、RGB Parade 和 Vectorscope 中，同一区域命中的采样越多，轨迹越亮。读数来自带效果和合成的 SDR 程序画面，使用 8 位显示码值。
 - 选中一个源或中间节点，点 **View selected node**。再点 **View final output** 返回完整节目。**Compare original**会对同一帧做分屏，拖 **Original comparison split** 改分界，点 **Close comparison** 退出。检查交付效果时返回 Final，并关闭临时比较。
 - 暂停后点 **Grab still** 从当前画面抓参考帧。工程可保存最多八张，选 **Reference still** 切换，**Show still / Show live** 在参考与实时画面间切换。删除参考帧可撤销。
 - 一次匹配从单个在线、可编辑、可见的 SDR 镜头开始。选参考图，停在待调整镜头上后点 **Match shot**，根据中间调的亮度和 RGB 比例添加可编辑的 Corrector，再按需要调整结果。叠加多轨或 HDR 镜头时，先选适用的画面和工作流。

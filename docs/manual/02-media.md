@@ -40,7 +40,7 @@
 
 - 用 **Mark In** 设置源起点，用 **Mark Out** 将当前所见帧纳入取材区间。**Clear marks** 恢复整段素材。源区间反向时需要先纠正才能放置。
 - 在时间线选择目标视频轨，再选择源音频目标。自动分轨适合保留链接声音，**Video only** 只放画面，也可指定可写入的已有音频轨。
-- 点 **Insert** 或 **Overwrite** 将所选源范围放到序列播放头。源监视器的 **Insert and continue in source** 和 **Overwrite and continue in source** 用于放置后继续查看素材。需要以当前素材作为机位时，定位共同同步事件并使用 **Set camera sync point**。
+- 在源监视器点 **Insert** 或 **Overwrite** 将所选源范围放到序列播放头。竖屏或窄源监视器从 **Source options** 打开这两个操作。源监视器的 **Insert and continue in source** 和 **Overwrite and continue in source** 用于放置后继续查看素材。需要以当前素材作为机位时，定位共同同步事件并使用 **Set camera sync point**。
 - 源标记和放置目标可在当前会话使用。想保存剪辑成果，请将选段放入序列并保存工程。工程内可编辑的片段源入出点使用原始流 tick。
 
 ![源监视器、入点和出点](../images/readme/source.webp)

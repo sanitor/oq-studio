@@ -10,15 +10,15 @@
 
 ## Edit on a phone or tablet
 
-The touch workspace puts the monitor above the timeline in portrait, with **Media**, **Edit**, and **Nodes** along the bottom. **Edit** puts Split, Properties, and Fit Timeline on the icon toolbar. Add, Clip Tools, Timeline, and Monitoring open grids with labeled icons. A widescreen sequence fits the width, and a vertical sequence gets a taller preview while leaving room for the tracks. Open a widescreen sequence in landscape full-screen review and return to the edit at the same playhead position.
+The touch workspace puts the monitor above the timeline in portrait, with **Media**, **Edit**, and **Nodes** along the bottom. Clip actions stay beside the selection. Fit, snapping, markers, and trim tools sit at the timeline. Color scopes, safe areas, camera angles, and the audio output meter sit at the program monitor. Landscape uses the same entry points with docked panels and more direct controls where space permits. A widescreen sequence fits the width, and a vertical sequence gets a taller preview while leaving room for the tracks. Open a widescreen sequence in landscape full-screen review and return to the edit at the same playhead position.
 
 <table>
   <tr>
     <td align="center"><img src="docs/images/readme/mobile-edit.webp" alt="iPhone simulator showing a widescreen sequence in the portrait multitrack editor" width="240"></td>
     <td align="center"><img src="docs/images/readme/mobile-portrait.webp" alt="iPhone simulator showing a vertical sequence above the edit controls" width="240"></td>
-    <td align="center"><img src="docs/images/readme/android-edit.webp" alt="Android tablet showing a widescreen still-image sequence with titles, captions, and a narration track" width="314"></td>
+    <td align="center"><img src="docs/images/readme/android-edit.webp" alt="Android emulator in landscape showing docked Media and Properties with a multitrack timeline" width="314"></td>
   </tr>
-  <tr><td>iPhone simulator · widescreen sequence</td><td>iPhone simulator · vertical sequence</td><td>Android tablet · still-image sequence</td></tr>
+  <tr><td>iPhone simulator · widescreen sequence</td><td>iPhone simulator · vertical sequence</td><td>Android emulator · landscape editing</td></tr>
 </table>
 
 ![Landscape full-screen playback on the iPhone simulator with transport controls](docs/images/readme/mobile-landscape.webp)
@@ -67,7 +67,7 @@ Use **Whisper** to find dialogue, jump to its source time, and turn selected seg
 
 ## Mix, export, and exchange
 
-Edit linked or independent audio by waveform. Trim, fade, crossfade, adjust clip gain, and use mute, solo, and track meters. On mobile, tap an audio track header to adjust that track or open **Edit → Monitoring → Audio mixer** to see every track. Deliver a 24-bit PCM mix or time-aligned WAV stems with LUFS and true-peak reporting.
+Edit linked or independent audio by waveform. Trim, fade, crossfade, adjust clip gain, and use mute, solo, and track meters. Tap an audio track header to adjust that track, or open the **Audio mixer** from the program monitor’s output meter to mix all tracks while playing. Deliver a 24-bit PCM mix or time-aligned WAV stems with LUFS and true-peak reporting.
 
 ![Studio audio tracks showing waveforms, track controls, and the selected clip's gain and fades](docs/images/readme/audio.webp)
 
