@@ -2498,12 +2498,18 @@ impl Controller {
         self.poll_mask_tracking();
         if let Some(result) = self.color_scope.update(&self.backend, self.displayed.as_ref()) {
             if let Some(window) = self.window.upgrade() {
-                match result {
-                    Ok(plot) => {
-                        window.set_color_scope_plot(plot.image());
-                        window.set_color_scope_summary(plot.summary.into());
+                match result.and_then(|plot| {
+                    let image = self.preview_image(&plot.texture)?;
+                    Ok((image, plot.summary))
+                }) {
+                    Ok((image, summary)) => {
+                        window.set_color_scope_plot(image);
+                        window.set_color_scope_summary(summary.into());
                     }
-                    Err(error) => window.set_color_scope_summary(format!("Color scope unavailable · {error}").into()),
+                    Err(error) => {
+                        window.set_color_scope_plot(slint::Image::default());
+                        window.set_color_scope_summary(format!("Color scope unavailable · {error}").into());
+                    }
                 }
             }
         }
