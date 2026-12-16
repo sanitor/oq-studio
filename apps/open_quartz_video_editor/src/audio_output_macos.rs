@@ -5,6 +5,13 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const BUFFER_COUNT: usize = 4;
+const CLOCK_RESTARTS: usize = 2;
+
+enum QueueEnd {
+    Drained,
+    ClockChanged,
+    Cancelled,
+}
 
 pub(super) fn play(
     mut mix: AudioMix,
@@ -13,22 +20,70 @@ pub(super) fn play(
     clock: &AudioClock,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    play_queues(start, end, clock, |resume| {
+        play_queue(&mut mix, start, resume, end, clock, cancel)
+    })
+}
+
+fn play_queues(
+    start: u64,
+    end: u64,
+    clock: &AudioClock,
+    mut play_queue: impl FnMut(u64) -> Result<QueueEnd, String>,
+) -> Result<(), String> {
+    for _ in 0..=CLOCK_RESTARTS {
+        // The device's new time origin cannot move the sequence position.
+        // Refill from the last confirmed sample on a fresh queue timeline.
+        let resume = start + clock.played.load(Ordering::Acquire).min(end - start);
+        let outcome = if resume == end {
+            QueueEnd::Drained
+        } else {
+            play_queue(resume)?
+        };
+        match outcome {
+            QueueEnd::Cancelled => return Ok(()),
+            QueueEnd::ClockChanged => continue,
+            QueueEnd::Drained => {
+                clock.played.store(end - start, Ordering::Release);
+                clock.peak.store(0, Ordering::Relaxed);
+                for peak in &clock.track_peaks {
+                    peak.store(0, Ordering::Relaxed);
+                }
+                clock.finished.store(true, Ordering::Release);
+                return Ok(());
+            }
+        }
+    }
+    Err("Audio device clock repeatedly changed during playback".into())
+}
+
+fn play_queue(
+    mix: &mut AudioMix,
+    start: u64,
+    resume: u64,
+    end: u64,
+    clock: &AudioClock,
+    cancel: &AtomicBool,
+) -> Result<QueueEnd, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(QueueEnd::Cancelled);
+    }
     let (send, receive) = mpsc::sync_channel(BUFFER_COUNT);
     let queue = Queue::new(send)?;
-    let mut next = start;
+    let mut next = resume;
     let mut queued = 0;
-    let mut played = 0;
+    let mut played = resume;
     for _ in 0..BUFFER_COUNT {
         if next == end {
             break;
         }
         let buffer = queue.allocate()?;
-        next = queue.enqueue(buffer, &mut mix, next, end, clock)?;
+        next = queue.enqueue(buffer, mix, next, end, clock)?;
         queued += 1;
     }
     while !clock.video_ready.load(Ordering::Acquire) {
         if cancel.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(QueueEnd::Cancelled);
         }
         thread::park_timeout(Duration::from_millis(2));
     }
@@ -39,18 +94,22 @@ pub(super) fn play(
         check(unsafe { AudioQueueStop(queue.raw, false) }, "drain")?;
     }
     while !cancel.load(Ordering::Acquire) {
-        if let Some(sample) = queue.current_sample()? {
-            let sample = sample.min(next - start);
+        let (sample, discontinuity) = queue.current_sample();
+        if discontinuity {
+            return Ok(QueueEnd::ClockChanged);
+        }
+        if let Some(sample) = sample {
+            let sample = resume + sample.min(next - resume);
             if sample > played {
                 last_progress = Instant::now();
                 played = sample;
-                clock.played.store(sample, Ordering::Release);
+                clock.played.store(sample - start, Ordering::Release);
             }
         }
         while let Ok(buffer) = receive.try_recv() {
             queued -= 1;
             if next < end {
-                next = queue.enqueue(buffer as *mut AudioBuffer, &mut mix, next, end, clock)?;
+                next = queue.enqueue(buffer as *mut AudioBuffer, mix, next, end, clock)?;
                 queued += 1;
             }
         }
@@ -59,20 +118,14 @@ pub(super) fn play(
             draining = true;
         }
         if draining && queued == 0 && !queue.is_running()? {
-            clock.played.store(end - start, Ordering::Release);
-            clock.peak.store(0, Ordering::Relaxed);
-            for peak in &clock.track_peaks {
-                peak.store(0, Ordering::Relaxed);
-            }
-            clock.finished.store(true, Ordering::Release);
-            return Ok(());
+            return Ok(QueueEnd::Drained);
         }
         if last_progress.elapsed() > Duration::from_secs(3) {
             return Err("Audio output stopped advancing".into());
         }
         thread::park_timeout(Duration::from_millis(2));
     }
-    Ok(())
+    Ok(QueueEnd::Cancelled)
 }
 
 // Native AudioQueue types follow the AudioToolbox/CoreAudioTypes C ABI.
@@ -215,20 +268,18 @@ impl Queue {
         Ok(start + count as u64)
     }
 
-    fn current_sample(&self) -> Result<Option<u64>, String> {
+    fn current_sample(&self) -> (Option<u64>, bool) {
         let mut time = AudioTimeStamp::default();
         let mut discontinuity = 0;
         let result = unsafe {
             AudioQueueGetCurrentTime(self.raw, self.timeline, &mut time, &mut discontinuity)
         };
         // A queue at startup or after its final buffer may temporarily have no clock.
-        if result != 0 || time.flags & 1 == 0 {
-            return Ok(None);
+        if result != 0 {
+            return (None, false);
         }
-        if discontinuity != 0 {
-            return Err("Audio device clock changed during playback".into());
-        }
-        Ok(Some(time.sample_time.max(0.0) as u64))
+        let sample = (time.flags & 1 != 0).then_some(time.sample_time.max(0.0) as u64);
+        (sample, discontinuity != 0)
     }
 
     fn is_running(&self) -> Result<bool, String> {
@@ -278,5 +329,29 @@ fn check(status: i32, operation: &str) -> Result<(), String> {
         Err(format!(
             "Cannot {operation} audio output (CoreAudio {status})"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resumes_at_the_last_confirmed_sample_when_the_device_clock_changes() {
+        let clock = AudioClock::default();
+        let mut queue_starts = Vec::new();
+        play_queues(1600, 12_800, &clock, |resume| {
+            queue_starts.push(resume);
+            assert!(!clock.finished());
+            if queue_starts.len() == 1 {
+                clock.played.store(4096, Ordering::Release);
+                return Ok(QueueEnd::ClockChanged);
+            }
+            Ok(QueueEnd::Drained)
+        })
+        .unwrap();
+        assert_eq!(queue_starts, [1600, 5696]);
+        assert_eq!(clock.played.load(Ordering::Acquire), 11_200);
+        assert!(clock.finished());
     }
 }
