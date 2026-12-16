@@ -198,6 +198,20 @@ async function audioOnlyRoundTrip() {
     await waitState('assets 1');
     await click('Add audio-only-tone.wav to timeline');
     await waitState('audio clips 1');
+    await click('Audio mixer');
+    const closeMixer = await client.find({ label: 'Close Audio mixer', role: 'Button' });
+    const window = await client.windowProperties();
+    const width = window.size.width / (window.scaleFactor || 1);
+    assert(closeMixer.absolutePosition.x > width / 2);
+    await client.find({ label: 'Apply Audio 1 gain (%)', role: 'Button', enabled: false });
+    if (width >= 1440) {
+      const viewer = await client.find({ label: 'Video preview', role: 'Image' });
+      assert(viewer.absolutePosition.x + viewer.size.width <= width - 348 + 1);
+      const next = await client.find({ label: 'NEXT', role: 'Button' });
+      await client.click(next);
+      await waitState('playhead 1 frames');
+    }
+    await click('Close Audio mixer');
     const view = await client.find({ id: 'EditorWindow::timeline_scroll' });
     await client.value('dispatch_pointer_scroll', { windowHandle: client.windowId, deltaX: 0, deltaY: -170,
       position: { x: view.absolutePosition.x + 100, y: view.absolutePosition.y + 50 } });
@@ -3035,14 +3049,20 @@ async function runVideoCases() {
  }, { core: true });
  await step('Read live histogram, waveform, RGB parade and vectorscope from the program monitor', async () => {
    await launch(exportProject); await waitState('clips 3'); await expectColor('blue');
-   const scope = () => client.find({ label: 'Color scope', role: 'Combobox' });
    const plot = () => client.find({ label: 'Color scope plot', role: 'Image' });
-   const choose = async (key, count) => {
-     await client.click(await scope());
-     for (let i = 0; i < count; i++) await client.key(key);
+   const [scope] = await client.byLabel('Color scope', { role: 'Combobox' });
+   if (scope) {
+     await client.click(scope);
+     await client.key('\uf701');
      await client.key('\n');
+   } else {
+     await click('Color scopes');
+     await click('RGB histogram');
+   }
+   const choose = async name => {
+     await click('Change color scope');
+     await click(name);
    };
-   await choose('\uf701', 1);
    const channel = async color => client.waitFor(async () => {
      const info = (await plot()).accessibleDescription;
      const codes = /RGB peak levels · R (\d+) · G (\d+) · B (\d+)/.exec(info);
@@ -3056,26 +3076,26 @@ async function runVideoCases() {
    for (let i = 3; i < 12; i++) await click('NEXT');
    await channel('red');
    await snapshot('rgb-histogram');
-   await choose('\uf701', 1);
+   await choose('Luma waveform');
    await client.waitFor(async () => {
      const codes = /Luma levels · (\d+)–(\d+)/.exec((await plot()).accessibleDescription);
      return codes && Number(codes[1]) >= 45 && Number(codes[2]) <= 65;
    }, { description: 'luma waveform of the red program frame' });
    await snapshot('luma-waveform');
-   await choose('\uf701', 1);
+   await choose('RGB parade');
    await client.waitFor(async () => {
      const levels = /RGB parade levels · R (\d+)–(\d+) · G (\d+)–(\d+) · B (\d+)–(\d+)/.exec((await plot()).accessibleDescription);
      return levels && Number(levels[2]) > 220 && Number(levels[4]) < 25 && Number(levels[6]) < 25;
    }, { description: 'red program frame in independent RGB parade bands' });
    await snapshot('rgb-parade');
-   await choose('\uf701', 1);
+   await choose('Vectorscope');
    await client.waitFor(async () => {
      const levels = /Vectorscope · Cb (-?\d+)–(-?\d+) · Cr (-?\d+)–(-?\d+)/.exec((await plot()).accessibleDescription);
      return levels && Number(levels[1]) < -20 && Number(levels[4]) > 100;
    }, { description: 'red program frame in the correct vectorscope quadrant' });
    await snapshot('vectorscope');
-   await choose('\uf700', 4);
-   assert.equal((await scope()).accessibleValue, 'Scopes off');
+   await click('Close scopes');
+   if (scope) assert.equal((await client.properties(scope)).accessibleValue, 'Scopes off');
    assert.equal((await client.byLabel('Color scope plot', { role: 'Image' })).length, 0);
    await close();
  }, { core: true });
@@ -4141,7 +4161,7 @@ async function multicamRoundTrip() {
     await click('Set camera sync point'); await waitState('Camera sync point saved');
     await client.click((await timeline('camera-a.mp4'))[0]);
     for (let frame = 0; frame < 5; frame++) await click('NEXT');
-    await click('SEQUENCE'); await click('Camera angles');
+    await click('Camera angles');
     await client.waitFor(async () => {
       const viewer = await client.find({ label: 'Video preview', role: 'Image' });
       const image = decodePng(await client.screenshot());

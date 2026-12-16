@@ -122,6 +122,18 @@ component NodeEffectTile inherits Rectangle {
     }
     Tooltip { text: @markdown("\{root.action_label}"); }
 }
+component AudioOutputButton inherits ToolButton {
+    in property <int> peak;
+    in property <bool> clipping;
+    label: "Audio mixer";
+    symbol: ActionSymbol.audio;
+    Rectangle {
+        x: 6px; y: parent.height - 6px; width: parent.width - 12px; height: 3px;
+        background: #43404b; border-radius: 1px;
+        Rectangle { width: parent.width * clamp(root.peak, 0, 100) / 100; height: parent.height; background: root.clipping ? #ff796d : Theme.accent-text; }
+    }
+}
+
 export struct ExportJobRow { path: string, phase: string, details: string, can_cancel: bool, can_retry: bool }
 export struct TranscriptRow { index: int, label: string, checked: bool }
 export struct AssetRow { id: string, name: string, details: string, online: bool, selected: bool, thumbnail: image, has_thumbnail: bool }
@@ -568,10 +580,13 @@ export component EditorWindow inherits Window {
     changed mobile_ui => {
         // Keep the same active pane when panels dock or become sheets.
         if root.mobile_ui {
+            if root.mobile_pane == "" && root.multicam_open && !root.source_visible { root.mobile_pane = "cameras"; }
             if root.mobile_pane == "" {
                 root.mobile_pane = root.wide_active_side == "media"
                     ? (root.library_tab == "nodes" ? "catalog" : "media") : root.wide_active_side;
             }
+        } else if root.mobile_pane == "cameras" {
+            root.mobile_pane = "";
         } else if root.mobile_pane == "media" || root.mobile_pane == "catalog" || root.mobile_pane == "inspector" {
             root.wide_active_side = root.mobile_pane == "inspector" ? "inspector" : "media";
             if root.wide_active_side == "inspector" { root.wide_inspector_hidden = false; }
@@ -599,16 +614,38 @@ export component EditorWindow inherits Window {
     private property <bool> timeline_overview_open;
     private property <bool> show_safe_areas;
     private property <string> mobile_pane;
+    private property <bool> restore_inspector_after_monitor;
     private property <bool> mobile_media_open: root.mobile_pane == "media" || root.mobile_pane == "media-actions";
     private property <length> mobile_toolbar_height: root.mobile_media_open ? 0px : 44px;
-    private property <string> mobile_tool_group: root.mobile_pane == "edit-timeline" ? "Timeline"
-        : root.mobile_pane == "edit-clips" ? "Clip tools" : root.mobile_pane == "edit-monitoring" ? "Monitoring"
+    private property <string> mobile_tool_group: root.mobile_pane == "timeline-view" ? "Timeline view"
+        : root.mobile_pane == "trim-tools" ? "Trim tools" : root.mobile_pane == "delete-options" ? "Delete options"
+        : root.mobile_pane == "marker-options" ? "Marker options"
         : root.mobile_pane == "add" ? "Add to sequence" : root.mobile_pane == "nodes-more" ? "Node tools" : "";
     private property <string> mobile_track_id;
     private property <bool> mobile_multi_select;
     private property <bool> mobile_keyframe_multi_select;
     private property <bool> mobile_inspector_expanded;
     private property <string> mobile_inspector_tab: "time";
+    private property <bool> audio_mixer_docked: root.mobile_pane == "audio" && root.mobile_track_id == ""
+        && !root.mobile_ui && root.mobile_content_width >= 1440px;
+    function open_monitor_panel(panel: string) {
+        root.restore_inspector_after_monitor = root.mobile_pane == "inspector";
+        root.mobile_pane = panel;
+    }
+    function open_audio_mixer() {
+        if root.mobile_pane == "audio" && root.mobile_track_id == "" { root.close_mobile_pane(); return; }
+        root.mobile_track_id = "";
+        root.open_monitor_panel("audio");
+    }
+    function toggle_transform_handles() {
+        editor_focus.focus();
+        root.show_transform = !root.show_transform;
+        root.monitor_gesture("cancel", "", 0, 0, 0);
+    }
+    function set_color_scope(mode: int) {
+        root.color_scope_mode = mode;
+        root.color_scope_changed(mode);
+    }
     function open_clip_inspector(section: string) {
         if section != "cut" { root.leave_cut_inspector(); }
         root.mobile_inspector_tab = section;
@@ -628,14 +665,14 @@ export component EditorWindow inherits Window {
         root.open_clip_inspector("cut");
     }
     private property <length> lane_height: root.touch_tracks ? 48px : 84px;
-    private property <length> mobile_panel_budget: root.mobile_media_open || root.mobile_pane == "catalog" ? 320px : 176px;
+    private property <length> mobile_panel_budget: root.mobile_media_open || root.mobile_pane == "catalog" ? 320px : 140px;
     private property <length> motion_panel_height: (root.mobile_ui ? 152px : 104px)
         + (root.motion_has_curve && root.motion_curve_index == 3 ? 65px : 0px)
         + (root.motion_effect_visible ? 36px : 0px);
     private property <length> mobile_preview_height: min(
         root.mobile_content_width * max(1, root.project_data_height) / max(1, root.project_data_width),
         root.mobile_content_height * (root.mobile_timeline_first ? 0.35 : 0.5),
-        max(80px, root.mobile_content_height - 144px - root.mobile_toolbar_height - root.mobile_panel_budget - (root.source_visible ? 124px : 0px)
+        max(80px, root.mobile_content_height - 188px - root.mobile_toolbar_height - (!root.nodes_open ? 44px : 0px) - root.mobile_panel_budget - (root.source_visible ? 124px : 0px)
             - (root.mobile_pane == "" && !root.nodes_open && root.motion_open ? root.motion_panel_height : 0px))
     );
     callback review_fullscreen(bool);
@@ -708,6 +745,8 @@ export component EditorWindow inherits Window {
     in property <bool> previous_available;
     in property <bool> export_active;
     in property <string> audio_level;
+    in property <int> audio_output_peak;
+    in property <bool> audio_output_clipping;
     in property <[AudioTrackRow]> audio_tracks;
     in property <[AudioClipRow]> audio_clips;
     in property <string> audio_clip_id;
@@ -1072,6 +1111,7 @@ export component EditorWindow inherits Window {
             { label: "Relink media", key: "relink", enabled: true },
             { label: "Render queue", key: "queue", enabled: true },
             { label: "Rename project", key: "rename", enabled: true },
+            { label: "Session status", key: "status", enabled: true },
         ]; }
         if root.mobile_pane == "delivery" { return [
             { label: "Export MP4", key: "export", enabled: !root.export_active },
@@ -1098,40 +1138,27 @@ export component EditorWindow inherits Window {
     function mobile_tools() -> [MobileTool] {
         if root.mobile_pane == "add" { return [
             { label: "Choose media", key: "media", symbol: ActionSymbol.folder, enabled: true },
-            { label: "Add selected media", key: "add-selected", symbol: ActionSymbol.add, enabled: root.has_selected_asset },
-            { label: "Insert", key: "insert", symbol: ActionSymbol.insert, enabled: root.can_place_visual },
-            { label: "Overwrite", key: "overwrite", symbol: ActionSymbol.overwrite, enabled: root.can_place_visual },
-            { label: "Add video track", key: "video-track-add", symbol: ActionSymbol.track-add, enabled: true },
             { label: "Add title", key: "add-title", symbol: ActionSymbol.title, enabled: true },
             { label: "Add subtitle", key: "add-subtitle", symbol: ActionSymbol.subtitle, enabled: true },
             { label: "Import SRT", key: "import-srt", symbol: ActionSymbol.subtitle-import, enabled: true },
         ]; }
-        if root.mobile_pane == "edit-timeline" { return [
-            { label: "Zoom in", key: "zoom-in", symbol: ActionSymbol.add, enabled: true },
-            { label: "Zoom out", key: "zoom-out", symbol: ActionSymbol.minus, enabled: true },
-            { label: "Toggle snapping", key: "snap", symbol: ActionSymbol.magnet, enabled: true },
-            { label: "Toggle timeline priority", key: "timeline-priority", symbol: ActionSymbol.layers, enabled: true },
-            { label: "Add / remove marker", key: "toggle-marker", symbol: root.marker_here ? ActionSymbol.marker-remove : ActionSymbol.marker-add, enabled: root.sequence_duration > 0 },
-            { label: "Rename current marker", key: "marker-name", symbol: ActionSymbol.edit, enabled: root.marker_here },
-            { label: "Fit timeline", key: "fit-timeline", symbol: ActionSymbol.fit, enabled: true },
-            { label: "Toggle sequence overview", key: "timeline-overview", symbol: ActionSymbol.fit, enabled: true },
+        if root.mobile_pane == "timeline-view" { return [
+            { label: "Zoom in", key: "zoom-in", symbol: ActionSymbol.add, enabled: root.timeline_zoom < 48 },
+            { label: "Zoom out", key: "zoom-out", symbol: ActionSymbol.minus, enabled: root.timeline_zoom > 0.0001 },
+            { label: "Toggle sequence overview", key: "timeline-overview", symbol: ActionSymbol.layers, enabled: true },
+            { label: "Toggle timeline priority", key: "timeline-priority", symbol: ActionSymbol.fit, enabled: root.mobile_ui },
         ]; }
-        if root.mobile_pane == "edit-clips" { return [
-            { label: "Toggle multi-select", key: "multi-select", symbol: ActionSymbol.target, enabled: true },
+        if root.mobile_pane == "trim-tools" { return [
             { label: "Move clips", key: "move", symbol: ActionSymbol.move, enabled: true },
             { label: "Slip", key: "slip", symbol: ActionSymbol.slip, enabled: true },
             { label: "Slide", key: "slide", symbol: ActionSymbol.slide, enabled: true },
-            { label: "Delete clip", key: "lift", symbol: ActionSymbol.delete, enabled: root.selected_clip_id != "" },
-            { label: "Ripple delete", key: "ripple-delete", symbol: ActionSymbol.ripple-delete, enabled: root.selected_clip_writable },
-            { label: "Toggle transform handles", key: "transform", symbol: ActionSymbol.transform, enabled: root.spatial_editable },
-            { label: "Toggle keyframes", key: "keyframes", symbol: ActionSymbol.keyframe, enabled: root.selected_clip_id != "" },
         ]; }
-        if root.mobile_pane == "edit-monitoring" { return [
-            { label: "Audio mixer", key: "audio-mixer", symbol: ActionSymbol.audio, enabled: root.audio_tracks.length > 0 },
-            { label: "Camera angles", key: "camera-monitor", symbol: ActionSymbol.camera, enabled: root.camera_angles.length > 1 },
-            { label: "Color scopes", key: "scope", symbol: ActionSymbol.scope, enabled: true },
-            { label: root.show_safe_areas ? "Hide safe areas" : "Show safe areas", key: "safe-areas", symbol: ActionSymbol.target, enabled: true },
-            { label: "Session status", key: "status", symbol: ActionSymbol.info, enabled: true },
+        if root.mobile_pane == "delete-options" { return [
+            { label: "Ripple delete", key: "ripple-delete", symbol: ActionSymbol.ripple-delete, enabled: root.selected_clip_writable },
+        ]; }
+        if root.mobile_pane == "marker-options" { return [
+            { label: "Rename current marker", key: "marker-name", symbol: ActionSymbol.edit, enabled: root.marker_here },
+            { label: "Remove marker", key: "toggle-marker", symbol: ActionSymbol.marker-remove, enabled: root.marker_here },
         ]; }
         if root.mobile_pane == "nodes-more" { return [
             { label: "Copy nodes", key: "node-copy", symbol: ActionSymbol.copy, enabled: root.pipeline_can_copy },
@@ -1147,38 +1174,38 @@ export component EditorWindow inherits Window {
         ]; }
         return [];
     }
+    function toggle_camera_monitor() {
+        root.project_action("camera-monitor");
+        if root.mobile_ui { root.mobile_pane = root.multicam_open ? "cameras" : ""; }
+    }
     function close_mobile_pane() {
         if root.mobile_pane == "inspector" { root.leave_cut_inspector(); }
         if root.mobile_pane == "cameras" && root.multicam_open { root.project_action("camera-monitor"); }
+        let restore_inspector = root.restore_inspector_after_monitor;
+        root.restore_inspector_after_monitor = false;
         root.mobile_pane = root.mobile_ui && root.mobile_pane == "media-actions" ? "media" : "";
+        if restore_inspector {
+            if root.mobile_ui { root.mobile_pane = "inspector"; }
+            else { root.wide_inspector_hidden = false; root.wide_active_side = "inspector"; }
+        }
         root.cancel_token += 1;
         editor_focus.focus();
     }
     function mobile_command(key: string) {
         root.close_mobile_pane();
-        if key == "media" { root.mobile_workspace("media"); return; }
-        if key == "audio-mixer" { root.mobile_track_id = ""; root.mobile_pane = "audio"; return; }
+        if key == "media" {
+            if root.mobile_ui { root.mobile_workspace("media"); }
+            else { root.library_tab = "media"; root.wide_library_hidden = false; root.wide_active_side = "media"; }
+            return;
+        }
         if key == "queue" { root.delivery_queue_open = true; return; }
         if key == "grades" { root.grades_open = true; return; }
         if key == "rename" || key == "scope" || key == "marker-name" || key == "status" { root.mobile_pane = key; return; }
-        if key == "add-selected" { root.add_to_timeline(); return; }
-        if key == "video-track-add" { root.track_action("", "add", ""); return; }
         if key == "zoom-in" { root.set_zoom(root.timeline_zoom * 2); return; }
         if key == "zoom-out" { root.set_zoom(root.timeline_zoom / 2); return; }
-        if key == "fit-timeline" { root.fit_timeline(); return; }
         if key == "timeline-overview" { root.timeline_overview_open = !root.timeline_overview_open; return; }
-        if key == "safe-areas" { root.show_safe_areas = !root.show_safe_areas; return; }
-        if key == "snap" { root.timeline_snap_enabled = !root.timeline_snap_enabled; return; }
         if key == "timeline-priority" { root.mobile_timeline_first = !root.mobile_timeline_first; return; }
-        if key == "multi-select" { root.mobile_multi_select = !root.mobile_multi_select; return; }
         if key == "move" || key == "slip" || key == "slide" { root.timeline_edit_mode = key == "move" ? "" : key; return; }
-        if key == "lift" { root.lift_clip(); return; }
-        if key == "transform" {
-            root.show_transform = !root.show_transform;
-            root.monitor_gesture("cancel", "", 0, 0, 0);
-            return;
-        }
-        if key == "keyframes" { root.motion_action("toggle", 0, 0, false); return; }
         if key == "node-copy" { root.pipeline_action("copy"); return; }
         if key == "node-paste" { root.pipeline_action("paste"); return; }
         if key == "node-select-all" { root.pipeline_action("select-all"); return; }
@@ -1187,7 +1214,7 @@ export component EditorWindow inherits Window {
         if key == "node-reconnect-edge" { root.pipeline_action("reconnect-edge"); return; }
         if key == "node-cancel-connection" { root.pipeline_action("cancel-connection"); return; }
         root.project_action(key);
-        if key == "camera-monitor" { root.mobile_pane = root.multicam_open ? "cameras" : ""; }
+
     }
     private property <int> cancel_token: 0;
     private property <int> ruler_step: max(1, Math.ceil(100 / max(0.0001, root.timeline_zoom)));
@@ -1344,7 +1371,7 @@ export component EditorWindow inherits Window {
         VerticalLayout {
             x: root.safe-area-insets.left;
             y: root.safe-area-insets.top;
-            width: root.mobile_content_width;
+            width: root.mobile_content_width - (root.audio_mixer_docked ? 348px : 0px);
             height: root.mobile_content_height;
             spacing: 0px;
             if !root.mobile_ui: Rectangle {
@@ -1456,17 +1483,20 @@ export component EditorWindow inherits Window {
                 vertical-stretch: 1; min-height: 0px; clip: true;
                 property <length> desktop_gutter: root.mobile_file_dialogs ? 24px : 12px;
                 property <length> desktop_available: max(0px, self.height - self.desktop_gutter);
-                property <length> timeline_min: min(160px, self.desktop_available * (root.mobile_file_dialogs ? 0.50 : 0.42));
-                property <length> timeline_max: max(self.timeline_min, self.desktop_available - min(185px,
-                    self.desktop_available * (root.mobile_file_dialogs ? 0.42 : 0.55)));
+                property <bool> short_touch_timeline: !root.mobile_ui && root.touch_tracks && self.desktop_available < 330px;
+                property <length> timeline_min: min(160px, self.desktop_available * (root.touch_tracks ? 0.34 : 0.42));
+                property <length> monitor_min: min(root.nodes_open ? 230px : 176px,
+                    self.desktop_available * (root.nodes_open ? 0.66 : 0.54));
+                property <length> timeline_max: max(self.timeline_min, self.desktop_available - self.monitor_min);
                 property <length> desktop_timeline: clamp(self.desktop_available * root.wide_timeline_share, self.timeline_min, self.timeline_max);
                 property <length> desktop_top: self.desktop_available - self.desktop_timeline;
+                property <bool> compact_monitor_header: root.touch_tracks && !root.nodes_open && self.desktop_top < 190px;
                 property <length> desktop_library: root.wide_library_open ? clamp(self.width * 0.19, 190px, 250px) : 0px;
                 property <length> desktop_inspector: root.wide_inspector_open ? clamp(self.width * 0.22, 200px, 284px) : 0px;
                 property <length> desktop_center_width: max(0px, self.width - self.desktop_library - self.desktop_inspector);
                 property <length> desktop_graph_width: root.nodes_open ? self.desktop_center_width * 0.48 : 0px;
                 property <length> desktop_monitor_width: max(0px, self.desktop_center_width - self.desktop_graph_width);
-                property <length> mobile_monitor_height: root.mobile_preview_height + 48px + (root.source_visible ? 124px : 0px);
+                property <length> mobile_monitor_height: root.mobile_preview_height + 92px + (root.source_visible ? 124px : 0px);
                 Rectangle {
                     x: root.mobile_ui ? 0px : workspace.desktop_library;
                     y: 0px;
@@ -1475,7 +1505,7 @@ export component EditorWindow inherits Window {
                     background: #101213;
                     VerticalLayout {
                         spacing: 0px;
-                        if !root.mobile_ui: HorizontalLayout { height: 44px; padding-left: 14px; padding-right: 14px; spacing: 6px; cross-axis-alignment: center; Text { text: root.nodes_open ? (root.pipeline_monitor_label == "" ? "Final · " + root.selected_clip_name : "Node · " + root.pipeline_monitor_label) : "Preview"; color: root.text; font-size: 12px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; } if !root.nodes_open: ToolButton { label: "TRANSFORM"; symbol: ActionSymbol.transform; tooltip-text: "Transform clip"; selected: root.show_transform; clicked => { editor_focus.focus(); root.show_transform = !root.show_transform; root.monitor_gesture("cancel", "", 0, 0, 0); } }
+                        if !root.mobile_ui && !workspace.compact_monitor_header: HorizontalLayout { height: 44px; padding-left: 14px; padding-right: 14px; spacing: 6px; cross-axis-alignment: center; Text { text: root.nodes_open ? (root.pipeline_monitor_label == "" ? "Final · " + root.selected_clip_name : "Node · " + root.pipeline_monitor_label) : "Preview"; color: root.text; font-size: 12px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; } if !root.nodes_open: ToolButton { label: "TRANSFORM"; symbol: ActionSymbol.transform; tooltip-text: "Transform clip"; selected: root.show_transform; clicked => { root.toggle_transform_handles(); } }
                             if root.nodes_open: ToolButton {
                                 label: root.pipeline_monitor_label == "" ? "View selected node" : "View final output"; symbol: root.pipeline_monitor_label == "" ? ActionSymbol.node : ActionSymbol.monitor;
                                 active: root.pipeline_monitor_label != "" || root.pipeline_selection_count == 1;
@@ -1485,7 +1515,11 @@ export component EditorWindow inherits Window {
                                 label: "Grade versions"; symbol: ActionSymbol.layers; active: root.grade_available;
                                 clicked => { root.grades_open = true; }
                             }
-                            ComboBox {
+                            if root.touch_tracks || workspace.desktop_monitor_width < (root.nodes_open ? 560px : 410px): ToolButton {
+                                label: "Color scopes"; symbol: ActionSymbol.scope; selected: root.color_scope_mode != 0;
+                                clicked => { root.open_monitor_panel("scope"); }
+                            }
+                            if !root.touch_tracks && workspace.desktop_monitor_width >= (root.nodes_open ? 560px : 410px): ComboBox {
                                 width: root.compact-workspace ? 118px : 146px; accessible-label: "Color scope";
                                 model: root.color_scope_names;
                                 current-index <=> root.color_scope_mode;
@@ -1579,21 +1613,6 @@ export component EditorWindow inherits Window {
                                 width: parent.width; height: parent.height; source: root.reference_image; image-fit: contain;
                                 accessible-role: image; accessible-label: "Reference still preview";
                             }
-                            if root.color_scope_mode != 0 && !root.reference_viewing: Rectangle {
-                                width: min(272px, parent.width - 20px); height: 144px;
-                                x: parent.width - self.width - 10px; y: 10px;
-                                background: #14191cec; border-color: root.border; border-width: 1px; border-radius: 5px;
-                                VerticalLayout {
-                                    padding: 7px; spacing: 4px;
-                                    Image {
-                                        source: root.color_scope_plot; image-fit: contain;
-                                        accessible-role: image; accessible-label: "Color scope plot";
-                                        accessible-description: root.color_scope_summary;
-                                    }
-                                    Text { text: root.color_scope_summary; color: root.text; font-size: 10px; }
-                                }
-                            }
-
                             if !root.has_monitor_image: VerticalLayout { alignment: LayoutAlignment.center; cross-axis-alignment: center; spacing: 8px; ActionIcon { symbol: ActionSymbol.film; width: 36px; height: 36px; stroke: #444b50; } Text { text: "Add media to the timeline"; color: #7c848a; font-size: 12px; horizontal-alignment: center; } }
                             if !root.nodes_open && root.show_transform && root.monitor_box.visible: Path {
                                 width: parent.width; height: parent.height;
@@ -1652,6 +1671,46 @@ export component EditorWindow inherits Window {
                                     if self.armed && root.show_transform { root.monitor_pointer("move", self.handle, self.mouse-x, self.mouse-y); }
                                 }
                             }
+                            if !root.mobile_ui && workspace.compact_monitor_header: Rectangle {
+                                x: 4px; y: 4px; width: 90px; height: 44px; background: #191c1edb; border-radius: 5px;
+                                HorizontalLayout {
+                                    MobileToolbarButton { label: "TRANSFORM"; symbol: ActionSymbol.transform; selected: root.show_transform; active: root.spatial_editable; clicked => { root.toggle_transform_handles(); } }
+                                    MobileToolbarButton { label: "Color scopes"; symbol: ActionSymbol.scope; selected: root.color_scope_mode != 0; clicked => { root.open_monitor_panel("scope"); } }
+                                }
+                            }
+                            if root.color_scope_mode != 0 && !root.reference_viewing: scope_overlay := Rectangle {
+                                width: min(272px, parent.width - 20px); height: max(0px, min(172px, parent.height - 8px));
+                                x: parent.width - self.width - 10px; y: 4px;
+                                background: #14191cec; border-color: root.border; border-width: 1px; border-radius: 5px;
+                                property <bool> compact: self.height < 112px;
+                                HorizontalLayout {
+                                    width: scope_overlay.compact ? 92px : parent.width - 8px;
+                                    height: 44px;
+                                    x: parent.width - self.width - 4px;
+                                    y: scope_overlay.compact ? max(0px, (parent.height - self.height) / 2) : 4px;
+                                    MobileToolbarButton {
+                                        label: "Change color scope"; symbol: ActionSymbol.scope; show-label: !scope_overlay.compact;
+                                        clicked => { root.open_monitor_panel("scope"); }
+                                    }
+                                    MobileButton {
+                                        height: 44px; min-width: 44px; label: "Close scopes"; symbol: ActionSymbol.close;
+                                        clicked => { root.set_color_scope(0); }
+                                    }
+                                }
+                                Image {
+                                    x: 4px; y: scope_overlay.compact ? 4px : 50px;
+                                    width: parent.width - (scope_overlay.compact ? 100px : 8px);
+                                    height: max(0px, parent.height - (scope_overlay.compact ? 8px : 66px));
+                                    source: root.color_scope_plot; image-fit: contain;
+                                    accessible-role: image; accessible-label: "Color scope plot";
+                                    accessible-description: root.color_scope_summary;
+                                }
+                                if !scope_overlay.compact: Text {
+                                    x: 4px; y: parent.height - 16px; width: parent.width - 8px;
+                                    text: root.color_scope_summary; overflow: elide; color: root.text; font-size: 10px;
+                                }
+                            }
+
                         }
                         if root.source_visible: Rectangle {
                             height: 28px;
@@ -1715,11 +1774,13 @@ export component EditorWindow inherits Window {
                             }
                             HorizontalLayout {
                                 spacing: 4px;
-                                Text { text: root.source_range; color: root.secondary; font-size: 12px; vertical-alignment: center; }
-                                Rectangle { horizontal-stretch: 1; }
+                                Text { text: root.source_range; color: root.secondary; font-size: 12px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                                if workspace.desktop_monitor_width < 400px: ToolButton { label: "Source options"; symbol: ActionSymbol.more; clicked => { root.mobile_pane = "source"; } }
+                                if workspace.desktop_monitor_width >= 400px: ToolButton { label: "Insert"; symbol: ActionSymbol.insert; active: root.can_place_visual; clicked => { root.project_action("insert"); } }
+                                if workspace.desktop_monitor_width >= 400px: ToolButton { label: "Overwrite"; symbol: ActionSymbol.overwrite; active: root.can_place_visual; clicked => { root.project_action("overwrite"); } }
                                 ToolButton { label: "Insert and continue in source"; symbol: ActionSymbol.insert; active: root.can_place_visual; clicked => { root.project_action("source-insert-continue"); } }
                                 ToolButton { label: "Overwrite and continue in source"; symbol: ActionSymbol.overwrite; active: root.can_place_visual; clicked => { root.project_action("source-overwrite-continue"); } }
-                                if root.source_has_audio: ComboBox {
+                                if root.source_has_audio && workspace.desktop_monitor_width >= 400px: ComboBox {
                                     width: 142px; accessible-label: "Source audio destination";
                                     model: root.source_audio_tracks;
                                     current-index <=> root.source_audio_index;
@@ -1755,6 +1816,19 @@ export component EditorWindow inherits Window {
                             ToolButton { label: "Close angles"; symbol: ActionSymbol.close; clicked => { editor_focus.focus(); root.project_action("camera-monitor"); } }
                         }
                         if !root.mobile_ui && !root.mobile_file_dialogs: Text { text: root.playback_summary; accessible-role: AccessibleRole.text; accessible-label: root.playback_metrics; height: 18px; color: root.secondary; font-size: 10px; overflow: elide; }
+                        if root.mobile_ui: HorizontalLayout {
+                            height: 44px; spacing: 2px;
+                            MobileToolbarButton { label: "Color scopes"; symbol: ActionSymbol.scope; selected: root.color_scope_mode != 0; clicked => { root.open_monitor_panel("scope"); } }
+                            MobileToolbarButton { label: root.show_safe_areas ? "Hide safe areas" : "Show safe areas"; symbol: ActionSymbol.target; selected: root.show_safe_areas; clicked => { root.show_safe_areas = !root.show_safe_areas; } }
+                            if !root.nodes_open && root.spatial_editable: MobileToolbarButton { label: "Toggle transform handles"; symbol: ActionSymbol.transform; selected: root.show_transform; clicked => { root.toggle_transform_handles(); } }
+                            if !root.source_visible && root.camera_angles.length > 1: MobileToolbarButton { label: "Camera angles"; symbol: ActionSymbol.camera; selected: root.multicam_open; clicked => { root.toggle_camera_monitor(); } }
+                            AudioOutputButton {
+                                height: 44px; min-width: 44px; max-width: 10000px; horizontal-stretch: 1;
+                                peak: root.audio_output_peak; clipping: root.audio_output_clipping;
+                                accessible-description: root.audio_level; active: root.audio_tracks.length > 0;
+                                clicked => { root.open_audio_mixer(); }
+                            }
+                        }
                         if root.mobile_ui: Rectangle {
                             height: 48px; background: #1a202b;
                             HorizontalLayout {
@@ -1772,7 +1846,7 @@ export component EditorWindow inherits Window {
                             height: 52px; background: #191c1e;
                             min-width: 0px; preferred-width: 0px; max-width: 10000px;
                             private property <bool> show-duration: true;
-                            changed width => { self.show-duration = self.width >= 350px; }
+                            changed width => { self.show-duration = self.width >= (root.touch_tracks ? 430px : 380px); }
                             HorizontalLayout {
                                 width: parent.width; height: parent.height;
                                 padding-left: 8px; padding-right: 12px;
@@ -1789,6 +1863,12 @@ export component EditorWindow inherits Window {
                                     label: root.show_safe_areas ? "Hide safe areas" : "Show safe areas";
                                     symbol: ActionSymbol.target; selected: root.show_safe_areas;
                                     clicked => { root.show_safe_areas = !root.show_safe_areas; }
+                                }
+                                if !root.source_visible && root.camera_angles.length > 1: ToolButton { label: "Camera angles"; symbol: ActionSymbol.camera; selected: root.multicam_open; clicked => { root.toggle_camera_monitor(); } }
+                                AudioOutputButton {
+                                    peak: root.audio_output_peak; clipping: root.audio_output_clipping;
+                                    accessible-description: root.audio_level; selected: root.audio_mixer_docked; active: root.audio_tracks.length > 0;
+                                    clicked => { root.open_audio_mixer(); }
                                 }
                                 if root.mobile_file_dialogs: ToolButton { label: "Fullscreen preview"; symbol: ActionSymbol.fit-view; clicked => { root.set_review(true); } }
                             }
@@ -1896,27 +1976,30 @@ export component EditorWindow inherits Window {
                 VerticalLayout {
                     spacing: 0px;
                     if !root.mobile_ui: timeline-tools := Rectangle {
-                        height: 44px;
+                        height: workspace.short_touch_timeline ? 36px : 44px;
                         min-width: 0px; preferred-width: 0px; max-width: 10000px;
                         horizontal-stretch: 1;
-                        private property <bool> show-labels: true;
-                        changed width => { self.show-labels = self.width >= 1320px; }
+                        private property <bool> show-labels: self.width >= 1320px && !root.touch_tracks;
+                        private property <bool> compact: self.width < 950px;
                         HorizontalLayout {
                             width: parent.width; height: parent.height; padding-left: 12px; padding-right: 12px; spacing: timeline-tools.show-labels ? 8px : 4px; cross-axis-alignment: center;
-                            Text { text: "Timeline"; color: root.text; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                            if !timeline-tools.compact: Text { text: "Timeline"; color: root.text; font-size: 12px; font-weight: 600; vertical-alignment: center; }
                             Rectangle { width: 1px; height: 20px; background: root.border; }
-                            ToolButton { label: "ADD TRACK"; symbol: ActionSymbol.track-add; tooltip-text: "Add video track"; clicked => { editor_focus.focus(); root.track_action("", "add", ""); } }
+                            ToolButton { label: "ADD TRACK"; symbol: ActionSymbol.track-add; show-label: timeline-tools.show-labels; tooltip-text: "Add video track"; clicked => { editor_focus.focus(); root.track_action("", "add", ""); } }
                             Rectangle { horizontal-stretch: 1; }
-                            ToolButton { label: "ADD CLIP"; symbol: ActionSymbol.add; tooltip-text: "Add selected media to timeline"; active: root.assets.length > 0; clicked => { editor_focus.focus(); root.add_to_timeline(); } }
-                            ToolButton { label: "Add title"; symbol: ActionSymbol.title; show-label: timeline-tools.show-labels; clicked => { editor_focus.focus(); root.project_action("add-title"); } }
-                            ToolButton { label: "Add subtitle"; symbol: ActionSymbol.subtitle; show-label: timeline-tools.show-labels; clicked => { editor_focus.focus(); root.project_action("add-subtitle"); } }
-                            ToolButton { label: "Import SRT"; symbol: ActionSymbol.subtitle-import; show-label: timeline-tools.show-labels; clicked => { editor_focus.focus(); root.project_action("import-srt"); } }
-                            ToolButton { label: "Export SRT"; symbol: ActionSymbol.subtitle-export; show-label: timeline-tools.show-labels; clicked => { editor_focus.focus(); root.project_action("export-srt"); } }
-                            ToolButton { label: "Insert"; symbol: ActionSymbol.insert; show-label: timeline-tools.show-labels; active: root.can_place_visual; clicked => { editor_focus.focus(); root.project_action("insert"); } }
-                            ToolButton { label: "Overwrite"; symbol: ActionSymbol.overwrite; show-label: timeline-tools.show-labels; active: root.can_place_visual; clicked => { editor_focus.focus(); root.project_action("overwrite"); } }
-                            ToolButton { label: "SPLIT"; symbol: ActionSymbol.split; active: root.selected_clip_id != "" || (root.audio_clip_id != "" && !root.audio_clip_locked && !root.audio_clip_linked); clicked => { editor_focus.focus(); root.split_clip(); } }
-                            ToolButton { label: "DELETE"; symbol: ActionSymbol.delete; tooltip-text: "Lift clip"; active: root.selected_clip_id != ""; clicked => { editor_focus.focus(); root.lift_clip(); } }
-                            ToolButton { label: "Ripple delete"; symbol: ActionSymbol.ripple-delete; show-label: timeline-tools.show-labels; active: root.selected_clip_writable; clicked => { editor_focus.focus(); root.project_action("ripple-delete"); } }
+                            ToolButton { label: "ADD CLIP"; symbol: ActionSymbol.add; show-label: timeline-tools.show-labels; tooltip-text: "Add selected media to timeline"; active: root.assets.length > 0; clicked => { editor_focus.focus(); root.add_to_timeline(); } }
+                            if timeline-tools.compact: ToolButton { label: "Add"; symbol: ActionSymbol.title; clicked => { root.mobile_pane = "add"; } }
+                            if !timeline-tools.compact: ToolButton { label: "Add title"; symbol: ActionSymbol.title; show-label: timeline-tools.show-labels; clicked => { editor_focus.focus(); root.project_action("add-title"); } }
+                            if !timeline-tools.compact: ToolButton { label: "Add subtitle"; symbol: ActionSymbol.subtitle; show-label: timeline-tools.show-labels; clicked => { editor_focus.focus(); root.project_action("add-subtitle"); } }
+                            if !timeline-tools.compact: ToolButton { label: "Import SRT"; symbol: ActionSymbol.subtitle-import; show-label: timeline-tools.show-labels; clicked => { editor_focus.focus(); root.project_action("import-srt"); } }
+                            if !timeline-tools.compact || !root.mobile_file_dialogs: ToolButton { label: "Export SRT"; symbol: ActionSymbol.subtitle-export; show-label: timeline-tools.show-labels; clicked => { editor_focus.focus(); root.project_action("export-srt"); } }
+                            if !root.source_visible && (!timeline-tools.compact || !root.mobile_file_dialogs): ToolButton { label: "Insert"; symbol: ActionSymbol.insert; show-label: timeline-tools.show-labels; active: root.can_place_visual; clicked => { editor_focus.focus(); root.project_action("insert"); } }
+                            if !root.source_visible && (!timeline-tools.compact || !root.mobile_file_dialogs): ToolButton { label: "Overwrite"; symbol: ActionSymbol.overwrite; show-label: timeline-tools.show-labels; active: root.can_place_visual; clicked => { editor_focus.focus(); root.project_action("overwrite"); } }
+                            ToolButton { label: "SPLIT"; symbol: ActionSymbol.split; show-label: timeline-tools.show-labels; active: root.selected_clip_id != "" || (root.audio_clip_id != "" && !root.audio_clip_locked && !root.audio_clip_linked); clicked => { editor_focus.focus(); root.split_clip(); } }
+                            if timeline-tools.compact: ToolButton { label: "Properties"; symbol: ActionSymbol.controls; active: root.selected_clip_id != "" || root.audio_clip_id != ""; clicked => { root.open_clip_inspector("time"); } }
+                            ToolButton { label: "DELETE"; symbol: ActionSymbol.delete; show-label: timeline-tools.show-labels; tooltip-text: "Lift clip"; active: root.selected_clip_id != ""; clicked => { editor_focus.focus(); root.lift_clip(); } }
+                            if timeline-tools.compact: ToolButton { label: "Delete options"; symbol: ActionSymbol.ripple-delete; active: root.selected_clip_writable; clicked => { root.mobile_pane = "delete-options"; } }
+                            if !timeline-tools.compact: ToolButton { label: "Ripple delete"; symbol: ActionSymbol.ripple-delete; show-label: timeline-tools.show-labels; active: root.selected_clip_writable; clicked => { editor_focus.focus(); root.project_action("ripple-delete"); } }
                             Rectangle { width: 1px; height: 20px; background: root.border; }
                             ToolButton {
                                 label: "Toggle timeline snapping"; symbol: ActionSymbol.magnet; selected: root.timeline_snap_enabled;
@@ -1924,16 +2007,49 @@ export component EditorWindow inherits Window {
                                 tooltip-text: root.timeline_snap_enabled ? "Disable timeline snapping" : "Enable timeline snapping";
                                 clicked => { editor_focus.focus(); root.timeline_snap_enabled = !root.timeline_snap_enabled; }
                             }
-                            ToolButton { label: "FIT TIMELINE"; symbol: ActionSymbol.fit; tooltip-text: "Fit entire sequence"; active: root.sequence_duration > 0; clicked => { root.fit_timeline(); } }
-                            ToolButton {
+                            ToolButton { label: "FIT TIMELINE"; symbol: ActionSymbol.fit; show-label: timeline-tools.show-labels; tooltip-text: "Fit entire sequence"; active: root.sequence_duration > 0; clicked => { root.fit_timeline(); } }
+                            if timeline-tools.compact: ToolButton { label: "Timeline view"; symbol: ActionSymbol.layers; clicked => { root.mobile_pane = "timeline-view"; } }
+                            if workspace.short_touch_timeline: ToolButton {
+                                label: root.marker_here ? "Marker options" : "Add marker"; symbol: root.marker_here ? ActionSymbol.edit : ActionSymbol.marker-add;
+                                active: root.sequence_duration > 0;
+                                clicked => { if root.marker_here { root.mobile_pane = "marker-options"; } else { root.project_action("toggle-marker"); } }
+                            }
+                            if workspace.short_touch_timeline: ToolButton {
+                                label: root.motion_open ? "Hide keyframes" : "Show keyframes"; symbol: ActionSymbol.keyframe;
+                                active: root.selected_clip_id != ""; selected: root.motion_open;
+                                clicked => { root.motion_action("toggle", 0, 0, false); }
+                            }
+                            if !timeline-tools.compact: ToolButton {
                                 label: "Toggle sequence overview"; symbol: ActionSymbol.fit;
                                 selected: root.timeline_overview_open;
                                 clicked => { root.timeline_overview_open = !root.timeline_overview_open; }
                             }
-                            ToolButton { label: "ZOOM OUT"; symbol: ActionSymbol.minus; tooltip-text: "Zoom out"; active: root.timeline_zoom > 0.0001; clicked => { root.set_zoom(root.timeline_zoom > 4 ? root.timeline_zoom - 2 : root.timeline_zoom / 2); } }
-                            Text { text: root.timeline_zoom >= 1 ? Math.round(root.timeline_zoom * 100) / 100 + " px/f" : Math.round(100 / root.timeline_zoom) / 100 + " f/px"; width: 88px; color: root.secondary; font-size: 11px; vertical-alignment: center; horizontal-alignment: center; }
-                            ToolButton { label: "ZOOM IN"; symbol: ActionSymbol.add; tooltip-text: "Zoom in"; active: root.timeline_zoom < 48; clicked => { root.set_zoom(root.timeline_zoom >= 4 ? root.timeline_zoom + 2 : root.timeline_zoom * 2); } }
+                            if !timeline-tools.compact: ToolButton { label: "ZOOM OUT"; symbol: ActionSymbol.minus; tooltip-text: "Zoom out"; active: root.timeline_zoom > 0.0001; clicked => { root.set_zoom(root.timeline_zoom > 4 ? root.timeline_zoom - 2 : root.timeline_zoom / 2); } }
+                            if !timeline-tools.compact: Text { text: root.timeline_zoom >= 1 ? Math.round(root.timeline_zoom * 100) / 100 + " px/f" : Math.round(100 / root.timeline_zoom) / 100 + " f/px"; width: 88px; color: root.secondary; font-size: 11px; vertical-alignment: center; horizontal-alignment: center; }
+                            if !timeline-tools.compact: ToolButton { label: "ZOOM IN"; symbol: ActionSymbol.add; tooltip-text: "Zoom in"; active: root.timeline_zoom < 48; clicked => { root.set_zoom(root.timeline_zoom >= 4 ? root.timeline_zoom + 2 : root.timeline_zoom * 2); } }
                         }
+                    }
+                    if root.mobile_ui: HorizontalLayout {
+                        height: 44px; spacing: 1px;
+                        MobileToolbarButton { label: "Fit timeline"; symbol: ActionSymbol.fit; active: root.sequence_duration > 0; clicked => { root.fit_timeline(); } }
+                        MobileToolbarButton {
+                            label: "Toggle snapping"; symbol: ActionSymbol.magnet; selected: root.timeline_snap_enabled;
+                            accessible-description: root.timeline_snap_enabled ? "Snapping enabled" : "Snapping disabled";
+                            clicked => { root.timeline_snap_enabled = !root.timeline_snap_enabled; }
+                        }
+                        MobileToolbarButton {
+                            label: root.marker_here ? "Marker options" : "Add marker"; symbol: root.marker_here ? ActionSymbol.edit : ActionSymbol.marker-add;
+                            active: root.sequence_duration > 0; opens-grid: root.marker_here;
+                            clicked => { if root.marker_here { root.mobile_pane = "marker-options"; } else { root.project_action("toggle-marker"); } }
+                        }
+                        MobileToolbarButton { label: "Toggle multi-select"; symbol: ActionSymbol.target; selected: root.mobile_multi_select; clicked => { root.mobile_multi_select = !root.mobile_multi_select; } }
+                        MobileToolbarButton {
+                            label: "Trim tools"; symbol: root.timeline_edit_mode == "slip" ? ActionSymbol.slip : root.timeline_edit_mode == "slide" ? ActionSymbol.slide : ActionSymbol.move;
+                            accessible-description: root.timeline_edit_mode == "" ? "Move clips" : root.timeline_edit_mode == "slip" ? "Slip" : "Slide";
+                            selected: root.timeline_edit_mode != ""; opens-grid: true; clicked => { root.mobile_pane = "trim-tools"; }
+                        }
+                        MobileToolbarButton { label: "Timeline view"; symbol: ActionSymbol.layers; opens-grid: true; clicked => { root.mobile_pane = "timeline-view"; } }
+                        MobileToolbarButton { label: "Toggle keyframes"; symbol: ActionSymbol.keyframe; selected: root.motion_open; active: root.selected_clip_id != ""; clicked => { root.motion_action("toggle", 0, 0, false); } }
                     }
                     if root.timeline_overview_open: HorizontalLayout {
                         height: 30px; spacing: 0px;
@@ -1987,9 +2103,18 @@ export component EditorWindow inherits Window {
                         }
                     }
                     HorizontalLayout {
-                        height: root.mobile_ui ? 32px : 44px; spacing: 0px;
+                        height: workspace.short_touch_timeline ? 36px : 44px; spacing: 0px;
                         Rectangle { width: root.track_header_width; background: #1b1e21;
-                            if root.touch_tracks: Text { text: "Tracks"; color: root.secondary; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
+                            if root.mobile_ui: MobileToolbarButton { width: parent.width; height: parent.height; label: "Add video track"; symbol: ActionSymbol.track-add; clicked => { root.track_action("", "add", ""); } }
+                            if root.touch_tracks && !root.mobile_ui: HorizontalLayout {
+                                padding: 2px; spacing: 2px;
+                                MobileToolbarButton { height: parent.height - 4px; label: "Toggle multi-select"; symbol: ActionSymbol.target; selected: root.mobile_multi_select; clicked => { root.mobile_multi_select = !root.mobile_multi_select; } }
+                                MobileToolbarButton {
+                                    height: parent.height - 4px; label: "Trim tools"; symbol: root.timeline_edit_mode == "slip" ? ActionSymbol.slip : root.timeline_edit_mode == "slide" ? ActionSymbol.slide : ActionSymbol.move;
+                                    accessible-description: root.timeline_edit_mode == "" ? "Move clips" : root.timeline_edit_mode == "slip" ? "Slip" : "Slide";
+                                    selected: root.timeline_edit_mode != ""; opens-grid: true; clicked => { root.mobile_pane = "trim-tools"; }
+                                }
+                            }
                             if !root.touch_tracks: HorizontalLayout {
                                 padding: 3px; cross-axis-alignment: center;
                                 SegmentedControl {
@@ -2463,7 +2588,7 @@ export component EditorWindow inherits Window {
                             }
                         }
                     }
-                    if !root.mobile_ui: Rectangle { height: 30px; background: #151719; HorizontalLayout { padding-left: 12px; padding-right: 12px; Text { text: root.clips.length + " video · " + root.audio_clips.length + " audio · " + root.sequence_duration + " frames"; color: root.secondary; font-size: 11px; vertical-alignment: center; } Rectangle { horizontal-stretch: 1; } if root.selection_size > 1: Text { text: root.selection_size + " selected"; color: Theme.accent-text; font-size: 11px; vertical-alignment: center; }
+                    if !root.mobile_ui && !workspace.short_touch_timeline: Rectangle { height: 30px; background: #151719; HorizontalLayout { padding-left: 12px; padding-right: 12px; Text { text: root.clips.length + " video · " + root.audio_clips.length + " audio · " + root.sequence_duration + " frames"; color: root.secondary; font-size: 11px; vertical-alignment: center; } Rectangle { horizontal-stretch: 1; } if root.selection_size > 1: Text { text: root.selection_size + " selected"; color: Theme.accent-text; font-size: 11px; vertical-alignment: center; }
                         ToolButton {
                             label: root.motion_open ? "Hide keyframes" : "Show keyframes"; symbol: ActionSymbol.keyframe; show-label: true; selected: root.motion_open;
                             active: root.selected_clip_id != "";
@@ -2471,7 +2596,7 @@ export component EditorWindow inherits Window {
                         }
                         if root.marker_here: LineEdit { width: 156px; text: root.marker_name; accessible-label: "Marker name"; accepted(value) => { root.marker_name_changed(value); } }
                         ToolButton { label: root.marker_here ? "Remove marker" : "Add marker"; symbol: root.marker_here ? ActionSymbol.marker-remove : ActionSymbol.marker-add; show-label: true; active: root.sequence_duration > 0; clicked => { editor_focus.focus(); root.project_action("toggle-marker"); } }
-                        Text { text: root.audio_level; color: root.secondary; font-size: 11px; vertical-alignment: center; } } }
+                    } }
                 }
             }
                 Rectangle {
@@ -2783,6 +2908,10 @@ export component EditorWindow inherits Window {
                                     if clip_properties.show_timing && !root.selected_clip_uses_sequence_timing: TimingField { touch_apply: root.touch_tracks; label: "Source in"; value: root.selected_clip_source_in; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("source_in", value); } }
                                     if clip_properties.show_timing && !root.selected_clip_uses_sequence_timing: TimingField { touch_apply: root.touch_tracks; label: "Source out"; value: root.selected_clip_source_out; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("source_out", value); } }
                                     if clip_properties.show_timing && root.selected_clip_id != "" && !root.selected_clip_uses_sequence_timing: TimingField { touch_apply: root.touch_tracks; label: "Speed (%)"; value: root.selected_clip_speed; enabled: root.selected_clip_writable; committed(value) => { root.clip_timing_changed("speed", value); } }
+                                    if clip_properties.show_timing && (root.can_roll_end || root.can_dissolve_end): ToolButton {
+                                        label: "Open Cut Inspector"; symbol: ActionSymbol.split; show-label: true;
+                                        clicked => { root.open_timeline_cut(root.selected_clip_id); }
+                                    }
                                     if clip_properties.show_cut && root.can_roll_end: TimingField { touch_apply: root.touch_tracks; label: "Roll cut (frame)"; value: root.selected_clip_end; committed(value) => { root.clip_timing_changed("roll", value); } }
                                     if clip_properties.show_cut && root.can_dissolve_end: TimingField {
                                         touch_apply: root.touch_tracks || self.can_preview;
@@ -2925,23 +3054,17 @@ export component EditorWindow inherits Window {
                 if root.nodes_open: MobileToolbarButton { label: "Monitor"; symbol: ActionSymbol.monitor; clicked => { root.mobile_pane = "nodes-monitor"; } }
                 if root.nodes_open: MobileToolbarButton { label: "More"; symbol: ActionSymbol.more; opens-grid: true; clicked => { root.mobile_pane = "nodes-more"; } }
                 if !root.nodes_open: MobileToolbarButton {
-                    label: root.audio_clip_id != "" ? "Audio clip controls" : (root.selected_clip_is_title || root.selected_clip_is_subtitle) ? "Edit text"
-                        : root.can_dissolve_end || root.can_roll_end ? "Edit outgoing cut"
-                        : root.selected_clip_id != "" ? "Adjust picture" : "Fit timeline";
-                    symbol: root.audio_clip_id != "" ? ActionSymbol.audio : (root.selected_clip_is_title || root.selected_clip_is_subtitle) ? ActionSymbol.title
-                        : root.can_dissolve_end || root.can_roll_end ? ActionSymbol.split
-                        : root.selected_clip_id != "" ? ActionSymbol.transform : ActionSymbol.fit;
-                    clicked => {
-                        if root.audio_clip_id != "" { root.open_clip_inspector("time"); }
-                        else if root.selected_clip_is_title || root.selected_clip_is_subtitle { root.open_clip_inspector("text"); }
-                        else if root.can_dissolve_end || root.can_roll_end { root.open_timeline_cut(root.selected_clip_id); }
-                        else if root.selected_clip_id != "" { root.open_clip_inspector("transform"); }
-                        else { root.fit_timeline(); }
-                    }
+                    label: "Delete clip"; symbol: ActionSymbol.delete; active: root.selected_clip_id != "";
+                    clicked => { root.lift_clip(); }
                 }
-                if !root.nodes_open: MobileToolbarButton { label: "Clip tools"; symbol: ActionSymbol.edit; opens-grid: true; clicked => { root.mobile_pane = "edit-clips"; } }
-                if !root.nodes_open: MobileToolbarButton { label: "Timeline"; symbol: ActionSymbol.layers; opens-grid: true; clicked => { root.mobile_pane = "edit-timeline"; } }
-                if !root.nodes_open: MobileToolbarButton { label: "Monitoring"; symbol: ActionSymbol.monitor; opens-grid: true; clicked => { root.mobile_pane = "edit-monitoring"; } }
+                if !root.nodes_open: MobileToolbarButton {
+                    label: "Delete options"; symbol: ActionSymbol.ripple-delete; active: root.selected_clip_writable; opens-grid: true;
+                    clicked => { root.mobile_pane = "delete-options"; }
+                }
+                if !root.nodes_open && root.selected_clip_id != "" && (root.can_dissolve_end || root.can_roll_end): MobileToolbarButton {
+                    label: "Edit outgoing cut"; symbol: ActionSymbol.split;
+                    clicked => { root.open_timeline_cut(root.selected_clip_id); }
+                }
             }
             if root.mobile_ui: Rectangle {
                 height: 48px; background: #1a202b;
@@ -2952,7 +3075,7 @@ export component EditorWindow inherits Window {
                     MobileButton { label: "Nodes"; show-label: true; horizontal-stretch: 1; selected: root.nodes_open; clicked => { root.mobile_workspace("nodes"); } }
                 }
             }
-            if !root.mobile_ui: Rectangle { height: 26px; background: #121415; HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 12px; Text { text: root.export_status == "" ? root.project_status : root.export_status; color: #939ba2; font-size: 11px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; } Text { text: root.project_data_width + " × " + root.project_data_height + " · " + root.sequence_fps + " fps"; color: #939ba2; font-size: 11px; vertical-alignment: center; } } }
+            if !root.mobile_ui: Rectangle { height: 26px; background: #121415; HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 12px; ToolButton { height: 24px; label: "Session status"; symbol: ActionSymbol.info; clicked => { root.mobile_pane = "status"; } } Text { text: root.export_status == "" ? root.project_status : root.export_status; color: #939ba2; font-size: 11px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; } Text { text: root.project_data_width + " × " + root.project_data_height + " · " + root.sequence_fps + " fps"; color: #939ba2; font-size: 11px; vertical-alignment: center; } } }
         }
         if root.mobile_review: Rectangle {
             width: parent.width; height: parent.height;
@@ -3005,9 +3128,9 @@ export component EditorWindow inherits Window {
         }
 
         if root.mobile_pane != "" && root.mobile_pane != "media"
-                && root.mobile_pane != "catalog" && root.mobile_pane != "inspector": Rectangle {
+                && root.mobile_pane != "catalog" && root.mobile_pane != "inspector" && !root.audio_mixer_docked: Rectangle {
             width: parent.width; height: parent.height;
-            background: root.mobile_pane == "cameras" ? transparent : #00000085;
+            background: root.mobile_pane == "cameras" || root.mobile_pane == "audio" ? transparent : #00000085;
             TouchArea { clicked => { root.close_mobile_pane(); } }
             if root.mobile_menu().length > 0: MobileCommands {
                 y: parent.height - self.height; width: parent.width; height: min(parent.height - 48px, 540px);
@@ -3022,61 +3145,6 @@ export component EditorWindow inherits Window {
                 entries: root.mobile_tools();
                 chosen(key) => { root.mobile_command(key); }
                 close => { root.close_mobile_pane(); }
-            }
-            if root.mobile_pane == "audio": MobileSheet {
-                property <int> tracks_shown: root.mobile_track_id == "" ? root.audio_tracks.length : 1;
-                title: "Audio mixer";
-                y: parent.height - self.height; width: parent.width;
-                height: min(parent.height - 48px, min(480px, 120px + self.tracks_shown * 84px));
-                close => { root.close_mobile_pane(); }
-                ScrollView {
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        alignment: start;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text { text: root.audio_level; color: root.text; wrap: word-wrap; horizontal-stretch: 1; }
-                            MobileButton {
-                                label: root.playing ? "Pause" : "Play"; symbol: root.playing ? ActionSymbol.pause : ActionSymbol.play;
-                                active: root.sequence_duration > 0;
-                                clicked => { root.playback(root.playing ? "pause" : "play"); }
-                            }
-                        }
-                        if root.audio_tracks.length == 0: Text { text: "Add audio media to the sequence"; color: root.secondary; }
-                        for track[index] in root.audio_tracks: VerticalLayout {
-                            if root.mobile_track_id == "" || track.id == root.mobile_track_id: VerticalLayout {
-                                padding-top: 4px;
-                                spacing: 4px;
-                                Text { text: track.name; color: root.text; font-weight: 650; }
-                                Rectangle {
-                                    height: 5px; background: #302738;
-                                    property <int> peak: index < root.audio_track_peaks.length ? root.audio_track_peaks[index] : 0;
-                                    accessible-role: AccessibleRole.text;
-                                    accessible-label: track.name + " level";
-                                    accessible-description: self.peak + "%";
-                                    Rectangle { width: parent.width * min(100, parent.peak) / 100; height: parent.height; background: parent.peak > 100 ? #ff796d : root.accent; }
-                                }
-                                HorizontalLayout {
-                                    spacing: 4px;
-                                    MobileButton { label: track.muted ? "Unmute " + track.name : "Mute " + track.name; symbol: track.muted ? ActionSymbol.audio-off : ActionSymbol.audio; selected: track.muted; clicked => { root.audio_track_action(track.id, "mute", ""); } }
-                                    MobileButton { label: "Solo " + track.name; accessible-description: track.solo ? "Solo enabled" : "Solo disabled"; symbol: ActionSymbol.solo; selected: track.solo; clicked => { root.audio_track_action(track.id, "solo", ""); } }
-                                    MobileButton { label: (track.locked ? "Unlock " : "Lock ") + track.name; symbol: track.locked ? ActionSymbol.lock : ActionSymbol.unlock; selected: track.locked; clicked => { root.audio_track_action(track.id, "lock", ""); } }
-                                    MobileButton { label: "Ripple sync " + track.name; symbol: ActionSymbol.sync; selected: track.sync_ripple; clicked => { root.audio_track_action(track.id, "sync-ripple", ""); } }
-                                    gain := LineEdit {
-                                        min-width: 0px; horizontal-stretch: 1;
-                                        text: track.gain; accessible-label: track.name + " gain (%)";
-                                        accepted(value) => { root.audio_track_action(track.id, "gain", value); }
-                                    }
-                                    MobileButton {
-                                        label: "Apply " + track.name + " gain (%)"; symbol: ActionSymbol.check;
-                                        active: gain.text != track.gain;
-                                        clicked => { root.audio_track_action(track.id, "gain", gain.text); }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
             if root.mobile_pane == "video-track": MobileSheet {
                 title: "Video track";
@@ -3215,8 +3283,7 @@ export component EditorWindow inherits Window {
                         for name[index] in root.color_scope_names: MobileButton {
                             label: name; show-label: true; selected: index == root.color_scope_mode;
                             clicked => {
-                                root.color_scope_mode = index;
-                                root.color_scope_changed(index);
+                                root.set_color_scope(index);
                                 root.close_mobile_pane();
                             }
                         }
@@ -3230,11 +3297,6 @@ export component EditorWindow inherits Window {
                     vertical-stretch: 1;
                     VerticalLayout {
                         spacing: 4px;
-                        ComboBox {
-                            accessible-label: "Color scope"; model: root.color_scope_names;
-                            current-index <=> root.color_scope_mode;
-                            selected => { root.color_scope_changed(self.current-index); }
-                        }
                         if root.nodes_open: MobileButton {
                             label: root.pipeline_monitor_label == "" ? "View selected node" : "View final output";
                             show-label: true;
@@ -3351,6 +3413,64 @@ export component EditorWindow inherits Window {
                 }
             }
         }
+        if root.mobile_pane == "audio": MobileSheet {
+            property <int> tracks_shown: root.mobile_track_id == "" ? root.audio_tracks.length : 1;
+            title: "Audio mixer";
+            x: root.safe-area-insets.left + (root.audio_mixer_docked ? root.mobile_content_width - self.width : 0px);
+            y: root.safe-area-insets.top + root.mobile_content_height - self.height;
+            width: root.audio_mixer_docked ? 348px : root.mobile_content_width;
+            height: root.audio_mixer_docked ? root.mobile_content_height : min(root.mobile_content_height - 48px, min(480px, 120px + self.tracks_shown * 84px));
+            close => { root.close_mobile_pane(); }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    alignment: start;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: root.audio_level; color: root.text; wrap: word-wrap; horizontal-stretch: 1; }
+                        MobileButton {
+                            label: root.audio_mixer_docked ? (root.playing ? "Pause from mixer" : "Play from mixer") : (root.playing ? "Pause" : "Play"); symbol: root.playing ? ActionSymbol.pause : ActionSymbol.play;
+                            active: root.sequence_duration > 0;
+                            clicked => { root.playback(root.playing ? "pause" : "play"); }
+                        }
+                    }
+                    if root.audio_tracks.length == 0: Text { text: "Add audio media to the sequence"; color: root.secondary; }
+                    for track[index] in root.audio_tracks: VerticalLayout {
+                        if root.mobile_track_id == "" || track.id == root.mobile_track_id: VerticalLayout {
+                            padding-top: 4px;
+                            spacing: 4px;
+                            Text { text: track.name; color: root.text; font-weight: 650; }
+                            Rectangle {
+                                height: 5px; background: #302738;
+                                property <int> peak: index < root.audio_track_peaks.length ? root.audio_track_peaks[index] : 0;
+                                accessible-role: AccessibleRole.text;
+                                accessible-label: track.name + " level";
+                                accessible-description: self.peak + "%";
+                                Rectangle { width: parent.width * min(100, parent.peak) / 100; height: parent.height; background: parent.peak > 100 ? #ff796d : root.accent; }
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                MobileButton { label: track.muted ? "Unmute " + track.name : "Mute " + track.name; symbol: track.muted ? ActionSymbol.audio-off : ActionSymbol.audio; selected: track.muted; clicked => { root.audio_track_action(track.id, "mute", ""); } }
+                                MobileButton { label: "Solo " + track.name; accessible-description: track.solo ? "Solo enabled" : "Solo disabled"; symbol: ActionSymbol.solo; selected: track.solo; clicked => { root.audio_track_action(track.id, "solo", ""); } }
+                                MobileButton { label: (track.locked ? "Unlock " : "Lock ") + track.name; symbol: track.locked ? ActionSymbol.lock : ActionSymbol.unlock; selected: track.locked; clicked => { root.audio_track_action(track.id, "lock", ""); } }
+                                MobileButton { label: "Ripple sync " + track.name; symbol: ActionSymbol.sync; selected: track.sync_ripple; clicked => { root.audio_track_action(track.id, "sync-ripple", ""); } }
+                                gain := LineEdit {
+                                    min-width: 0px; horizontal-stretch: 1;
+                                    text: track.gain; accessible-label: track.name + " gain (%)";
+                                    accepted(value) => { root.audio_track_action(track.id, "gain", value); }
+                                }
+                                MobileButton {
+                                    label: "Apply " + track.name + " gain (%)"; symbol: ActionSymbol.check;
+                                    active: gain.text != track.gain;
+                                    clicked => { root.audio_track_action(track.id, "gain", gain.text); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if root.settings_open: Rectangle {
             width: parent.width; height: parent.height; background: #000000b0;
             TouchArea { clicked => { root.settings_open = false; editor_focus.focus(); } }
@@ -3382,7 +3502,6 @@ export component EditorWindow inherits Window {
                     }
                     if !root.mobile_ui && root.camera_angles.length > 0: HorizontalLayout {
                         spacing: 8px;
-                        ToolButton { label: "Camera angles"; symbol: ActionSymbol.camera; show-label: true; active: root.camera_angles.length > 1; clicked => { root.settings_open = false; editor_focus.focus(); root.project_action("camera-monitor"); } }
                         ToolButton { label: "Clear camera sync"; symbol: ActionSymbol.unlink; show-label: true; clicked => { root.settings_open = false; root.project_action("clear-cameras"); } }
                     }
                     if root.mobile_ui && root.camera_angles.length > 0: MobileButton { label: "Clear camera sync"; show-label: true; clicked => { root.project_action("clear-cameras"); } }

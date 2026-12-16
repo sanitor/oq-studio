@@ -1179,7 +1179,7 @@ const motionKey = frame => control(`Keyframe ${frame}`);
 const hasMotionKey = async frame => (await client.byLabel(`Keyframe ${frame}`, { role: 'Button' })).length > 0;
 
 async function openCropKeys() {
-  await timelineCommand('Clip tools', 'Toggle keyframes');
+  await click('Toggle keyframes');
   await chooseCombo(() => control('Animation property', 'Combobox'), 2, 'Crop');
 }
 
@@ -1407,7 +1407,7 @@ async function openTimelineFixture(name, snap = false) {
   const red = visualFixtureName(`${name}-red`), blue = visualFixtureName(`${name}-blue`);
   if (snap) {
     while ((await timelineClip(red)).size.width / ranges[0][1] > 5) {
-      await timelineCommand('Timeline', 'Zoom out');
+      await timelineCommand('Timeline view', 'Zoom out');
     }
   }
   return { red, blue, pixels: (await timelineClip(red)).size.width / ranges[0][1] };
@@ -1415,14 +1415,14 @@ async function openTimelineFixture(name, snap = false) {
 
 async function selectTimelinePair(red, blue) {
   await client.click(await (timelineClip(red)));
-  await timelineCommand('Clip tools', 'Toggle multi-select');
+  await click('Toggle multi-select');
   await client.click(await timelineClip(blue));
   await waitState('2 selected');
 }
 
 async function nameCurrentMarker() {
-  await timelineCommand('Timeline', 'Add / remove marker');
-  await timelineCommand('Timeline', 'Rename current marker');
+  await click('Add marker');
+  await timelineCommand('Marker options', 'Rename current marker');
   await enter('Marker name', 'Cutaway');
   await control('Go to Cutaway');
 }
@@ -1906,7 +1906,7 @@ async function verifyOfflineCameraProxy(name, { audio = false } = {}) {
   const [pause] = await client.byLabel('Pause', { role: 'Button' });
   if (pause) await client.activate(pause);
   if (envelope.data.audio_tracks.some(track => track.clips.length)) {
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     await click('Mute Audio 1');
     await click('Close Audio mixer');
   }
@@ -2166,6 +2166,8 @@ const cases = [
         });
         await client.waitFor(async () => (await control('Resize timeline')).absolutePosition.y < before - 3,
           { description: 'landscape timeline grows when its divider is dragged up' });
+        assert((await control('Video preview', 'Image')).size.height >= 70,
+          'the compact landscape monitor still has space for the preview and scope');
         const panel = await control('Toggle media panel');
         await client.click(panel);
         const mediaShown = (await client.byLabel('Search media', { role: 'TextInput' })).length;
@@ -2195,6 +2197,14 @@ const cases = [
         await client.waitFor(async () => (await state()).includes('Frame 0 · source PTS'), {
           description: 'the wide workspace keeps the selected picture while opening track controls',
         });
+        await click('Toggle multi-select');
+        await click('Toggle multi-select');
+        await timelineCommand('Trim tools', 'Slip');
+        assert.equal((await control('Trim tools')).accessibleDescription, 'Slip');
+        await click('Color scopes');
+        await click('RGB histogram');
+        const scope = await control('Color scope plot', 'Image');
+        assert(scope.size.height >= 32, 'short landscape keeps a readable plot beside its controls');
         await click('NEXT');
         await waitState('playhead 1 frames');
         adb('shell', 'cmd', 'window', 'user-rotation', 'lock', '0');
@@ -2204,6 +2214,12 @@ const cases = [
         }, { description: 'Android resizes this running editor to portrait' });
         await control('Edit');
         await waitState('playhead 1 frames');
+        assert.equal((await control('Trim tools')).accessibleDescription, 'Slip');
+        await control('Color scope plot', 'Image');
+        await click('Close scopes');
+        await control('Timeline start', 'TextInput');
+        await click('Close inspector');
+        await timelineCommand('Trim tools', 'Move clips');
         if (!(await client.byLabel('Search media', { role: 'TextInput' })).length) await click('Media');
         await control('Search media', 'TextInput');
         await expectColor('red');
@@ -2243,23 +2259,33 @@ const cases = [
     assert.deepEqual(tabs.map(tab => tab.accessibleLabel), ['Media', 'Edit', 'Nodes']);
     await click('Media');
     await control('Media actions');
-    const editToolLabels = /^(Add|Split|Properties|Fit timeline|Clip tools|Timeline|Monitoring|More)$/;
-    assert.deepEqual(await client.byLabel(editToolLabels, { role: 'Button' }), []);
+    const clipToolLabels = /^(Add|Split|Properties|Delete clip|Delete options)$/;
+    assert.deepEqual(await client.byLabel(clipToolLabels, { role: 'Button' }), []);
     await click('Edit');
-    assert.deepEqual((await client.byLabel(editToolLabels, { role: 'Button' })).map(tool => tool.accessibleLabel),
-      ['Add', 'Split', 'Properties', 'Fit timeline', 'Clip tools', 'Timeline', 'Monitoring']);
-    await click('Timeline');
-    const [zoomIn, zoomOut, snapping, marker] = await Promise.all(
-      ['Zoom in', 'Zoom out', 'Toggle snapping', 'Add / remove marker'].map(label => control(label)));
+    const [scope, fit, track, clipTools] = await Promise.all([
+      control('Color scopes'), control('Fit timeline'), control('Add video track'),
+      client.byLabel(clipToolLabels, { role: 'Button' }),
+    ]);
+    assert.deepEqual(clipTools.map(tool => tool.accessibleLabel),
+      ['Add', 'Split', 'Properties', 'Delete clip', 'Delete options']);
+    assert(scope.absolutePosition.y < fit.absolutePosition.y);
+    assert(fit.absolutePosition.y < track.absolutePosition.y);
+    assert(track.absolutePosition.y < clipTools[0].absolutePosition.y);
+    await click('Timeline view');
+    const [zoomIn, zoomOut, overview, priority] = await Promise.all(
+      ['Zoom in', 'Zoom out', 'Toggle sequence overview', 'Toggle timeline priority'].map(label => control(label)));
     assert(zoomIn.absolutePosition.x < zoomOut.absolutePosition.x &&
-      zoomOut.absolutePosition.x < snapping.absolutePosition.x);
-    assert.equal(zoomIn.absolutePosition.y, snapping.absolutePosition.y);
-    assert(marker.absolutePosition.y > snapping.absolutePosition.y);
-    await click('Close Timeline');
-    await click('Clip tools');
-    await control('Slip');
-    await click('Close Clip tools');
-    await control('Fit timeline');
+      zoomOut.absolutePosition.x < overview.absolutePosition.x);
+    assert.equal(zoomIn.absolutePosition.y, overview.absolutePosition.y);
+    assert(priority.absolutePosition.y > overview.absolutePosition.y);
+    await click('Close Timeline view');
+    await timelineCommand('Trim tools', 'Slip');
+    assert.equal((await control('Trim tools')).accessibleDescription, 'Slip');
+    await timelineCommand('Trim tools', 'Move clips');
+    assert.equal((await control('Trim tools')).accessibleDescription, 'Move clips');
+    await click('Project menu');
+    await chooseMobileCommand('Session status');
+    await click('Close Session status');
     const video = await control('Video preview', 'Image');
     assert(Math.abs(video.size.height - Math.min(video.size.width * 9 / 16, portrait.height / 2)) < 3);
     const name = 'mobile-workspace-red.mp4';
@@ -2274,6 +2300,14 @@ const cases = [
     await control('Timeline start', 'TextInput');
     await click('Transform');
     await control('Scale', 'TextInput');
+    await click('Color scopes');
+    await click('RGB histogram');
+    await control('Scale', 'TextInput');
+    await click('Close scopes');
+    await click('Toggle transform handles');
+    await control('Resize bottom right');
+    await control('Scale', 'TextInput');
+    await click('Toggle transform handles');
     await click('Close inspector');
     await click('Next frame');
     await waitState('playhead 1 frames');
@@ -2306,11 +2340,10 @@ const cases = [
       const frame = await control('Video preview', 'Image');
       return frame.size.height > video.size.height && frame.size.height <= portrait.height / 2 + 2;
     }, { description: 'the vertical program grows within its half-height cap' });
-    await click('Add');
     await click('Add video track');
     await seedWav('mobile-workspace-audio.wav', { seconds: 1, hz: 440 });
     await click('Edit');
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     await control(/^Mute Audio /);
     await click('Close Audio mixer');
     const destination = `${directory}/mobile-workspace-portrait.mp4`;
@@ -2875,7 +2908,7 @@ const cases = [
       .map(row => row.accessibleDescription), ['9600 samples to 24000', '24000 samples to 48000']);
     await click('Undo');
     await audioRange(name, '9600 samples to 48000');
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     await click('Lock Audio 2');
     await click('Close Audio mixer');
     const tryDrag = async asset => {
@@ -2886,7 +2919,7 @@ const cases = [
     };
     await tryDrag(name);
     await audioRange(name, '9600 samples to 48000');
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     await click('Unlock Audio 2');
     await click('Close Audio mixer');
     await tryDrag(linked);
@@ -2924,7 +2957,7 @@ const cases = [
     await seedMixedAudio();
     await fitTimeline();
     const lock = async label => {
-      await timelineCommand('Monitoring', 'Audio mixer');
+      await click('Audio mixer');
       await click(label);
       await click('Close Audio mixer');
     };
@@ -2952,7 +2985,7 @@ const cases = [
     ['0 samples to 1600 · linked video', '1600 samples to 144000 · linked video']);
     await click('Undo');
     await waitState('audio clips 2');
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     await field('Audio 1 gain (%)', '25');
     await click('Apply Audio 1 gain (%)');
     await client.waitFor(async () => (await client.byLabel('Apply Audio 1 gain (%)', { role: 'Button' }))
@@ -2976,7 +3009,7 @@ const cases = [
     assert.equal(data.audio_tracks[0].gain, 0.25);
     await launch(path);
     await waitState('audio clips 2');
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     assert.equal((await control('Audio 1 gain (%)', 'TextInput')).accessibleValue, '25');
     await click('Close Audio mixer');
     await showAudioLanes();
@@ -3067,7 +3100,7 @@ const cases = [
     await click('Close Video track');
     await click('Track Video 1');
     await click('Close Video track');
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     await click('Ripple sync Audio 2');
     await click('Close Audio mixer');
     await seek(10);
@@ -3091,7 +3124,7 @@ const cases = [
     const initial = await saveProject('mobile-ripple-inserted');
     assert.deepEqual(savedPlacements(initial.data, base), [[0, 10], [10, 3], [13, 80]]);
     check(initial.data, [[0, 10], [13, 80]], 20800);
-    await timelineCommand('Clip tools', 'Ripple delete');
+    await timelineCommand('Delete options', 'Ripple delete');
     await waitState('clips 5');
     check((await saveProject('mobile-ripple-deleted')).data, [[0, 10], [10, 80]], 16000);
     await click('Undo');
@@ -3112,7 +3145,7 @@ const cases = [
     await click('Lock track');
     await click('Close Video track');
     await client.click(await timelineClip(base));
-    await timelineCommand('Clip tools', 'Ripple delete');
+    await timelineCommand('Delete options', 'Ripple delete');
     await waitState('Sync Picture is locked');
     const { data } = await saveProject('mobile-ripple-locked-unchanged');
     assert.deepEqual(savedPlacements(data, base), [[0, 90]]);
@@ -3133,7 +3166,7 @@ const cases = [
     await waitState('audio clips 3');
     await expectColor('blue');
     await check('inserted', [[1, 15]], [[0, 1], [16, 89]]);
-    await timelineCommand('Clip tools', 'Ripple delete');
+    await timelineCommand('Delete options', 'Ripple delete');
     await waitState('clips 2');
     await expectColor('red');
     await check('deleted', [], [[0, 1], [1, 89]]);
@@ -3163,12 +3196,12 @@ const cases = [
     await waitState('clips 3');
     await client.click(await timelineClip(outgoing));
     await rollSelectedCut(15);
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     await click('Lock Audio 1');
     await click('Close Audio mixer');
     await rollSelectedCut(16);
     await waitState('Audio 1 is locked');
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     await click('Unlock Audio 1');
     await click('Close Audio mixer');
     await rollSelectedCut(17);
@@ -3420,7 +3453,7 @@ const cases = [
     await waitState('clips 1');
     await expectPreviewPoint(0.5, 0.5, 'blue');
     await client.click(await timelineClip('Picture and sound'));
-    await timelineCommand('Clip tools', 'Toggle transform handles');
+    await click('Toggle transform handles');
     const before = (await control('Resize top left')).absolutePosition.y;
     const sequences = () => control('Active sequence', 'Combobox');
     await click('Sequence settings');
@@ -3431,7 +3464,7 @@ const cases = [
     await field('Sequence width', 640);
     await click('Apply settings');
     await client.click(await timelineClip('nested-mobile-blue.mp4'));
-    await timelineCommand('Clip tools', 'Delete clip');
+    await click('Delete clip');
     await waitState('clips 2');
     await click('Sequence settings');
     await chooseCombo(sequences, 1, 'Sequence 1');
@@ -3444,7 +3477,7 @@ const cases = [
     await seek(0);
     await waitState('Frame 0 ');
     if (!(await state()).includes('Transform handles on'))
-      await timelineCommand('Clip tools', 'Toggle transform handles');
+      await click('Toggle transform handles');
     assert((await control('Resize top left')).absolutePosition.y > before + 20);
   }],
   ['Transcribe real speech locally, seek by text and export the rough cut captions', async () => {
@@ -3578,7 +3611,7 @@ const cases = [
       ];
     });
     await expectPreviewPoint(0.5, 0.5, 'red');
-    await timelineCommand('Clip tools', 'Toggle keyframes');
+    await click('Toggle keyframes');
     const channel = () => control('Animation property', 'Combobox');
     await client.click(await channel());
     for (let index = 0; index < 3; index++) await client.key('\uf701');
@@ -3742,7 +3775,7 @@ const cases = [
     await seek(4);
     await click('Split');
     await waitState('clips 2');
-    await timelineCommand('Timeline', 'Add / remove marker');
+    await click('Add marker');
     const { data: before } = await saveProject('interchange-native-original');
     const otio = `${directory}/interchange-native.otio`;
     await click('Delivery');
@@ -3922,7 +3955,7 @@ const cases = [
     await control('Solo Audio 2');
     assert.equal((await client.byLabel('Solo Audio 1', { role: 'Button' })).length, 0);
     await click('Close Audio mixer');
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     await control('Solo Audio 1');
     const solo = () => control('Solo Audio 2');
     assert.equal((await solo()).accessibleDescription, 'Solo disabled');
@@ -3942,7 +3975,7 @@ const cases = [
     assert(toneAmplitude(samples, 0.45, 440) < 0.006);
     assert(toneAmplitude(samples, 0.45, 880) > 0.04);
     await click('Undo');
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     assert.equal((await solo()).accessibleDescription, 'Solo disabled');
   }],
   ['Report clipping from the mixed signal before it is clamped', async () => {
@@ -3950,7 +3983,7 @@ const cases = [
     await seedWav('clipping.wav', {
       source: 'aevalsrc=0.56*sin(2*PI*440*t)|0.56*sin(2*PI*440*t):s=48000:d=5:c=stereo',
     });
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     await enter('Audio 1 gain (%)', '200');
     await click('Play', true);
     await waitState('Audio output 100% · clipping');
@@ -4078,7 +4111,7 @@ const cases = [
     await seek(45);
     await click('Split');
     await waitState('clips 2');
-    await timelineCommand('Clip tools', 'Delete clip');
+    await click('Delete clip');
     await waitState('clips 1');
     await click('Undo');
     await waitState('clips 2');
@@ -4160,7 +4193,6 @@ const cases = [
     await importVideo('upper-drop-blue.mp4', 'blue');
     await click('Add selected media');
     await waitState('clips 1');
-    await click('Add');
     await click('Add video track');
     await fitTimeline();
     const base = await timelineClip('upper-drop-blue.mp4');
@@ -4207,7 +4239,7 @@ const cases = [
     await openStackedStills('viewer-grips');
     await client.click(await timelineClip('red-still.png'));
     const toggle = async () => {
-      await timelineCommand('Clip tools', 'Toggle transform handles');
+      await click('Toggle transform handles');
     };
     const center = element => ({ x: (element.absolutePosition.x ?? 0) + element.size.width / 2,
       y: (element.absolutePosition.y ?? 0) + element.size.height / 2 });
@@ -4241,7 +4273,7 @@ const cases = [
     await click('Properties');
     assert.equal((await control('Timeline start', 'TextInput')).accessibleValue, '0');
     await click('Close inspector');
-    await timelineCommand('Clip tools', 'Toggle transform handles');
+    await click('Toggle transform handles');
     const rotation = await control('Rotate clip');
     await client.drag(rotation, { x: rotation.absolutePosition.x + rotation.size.width / 2 + 60,
       y: rotation.absolutePosition.y + rotation.size.height / 2 + 9 });
@@ -4322,11 +4354,11 @@ const cases = [
     await expectClipPositions(red, [[60, 44], [120, 16]]);
     assert.equal((await client.byLabel('Snap guide')).length, 0);
     await click('Undo');
-    await timelineCommand('Timeline', 'Toggle snapping');
+    await click('Toggle snapping');
     await dragTimeline(await first(), 47, pixels);
     await expectClipPositions(red, [[59, 44], [120, 16]]);
     await click('Undo');
-    await timelineCommand('Timeline', 'Toggle snapping');
+    await click('Toggle snapping');
     await dragTimeline(await first(), 47, pixels);
     await client.click(await first());
     const edge = async side => (await client.byLabel(`Trim ${side} of ${red}`, { role: 'Button' }))
@@ -4359,7 +4391,7 @@ const cases = [
     await click('Undo');
     await expectClipPositions(red, [[7, 6], [16, 6]]);
     await expectClipPositions(blue, [[4, 6]]);
-    await timelineCommand('Clip tools', 'Delete clip');
+    await click('Delete clip');
     await waitState('clips 1');
     await expectClipPositions(red, [[16, 6]]);
     await expectClipPositions(blue, []);
@@ -4384,10 +4416,10 @@ const cases = [
     await fitTimeline();
     await click('Go to Cutaway');
     await waitState('playhead 7 frames');
-    await timelineCommand('Timeline', 'Rename current marker');
+    await timelineCommand('Marker options', 'Rename current marker');
     assert.equal((await control('Marker name', 'TextInput')).accessibleValue, 'Cutaway');
     await click('Close Name marker');
-    await timelineCommand('Timeline', 'Add / remove marker');
+    await timelineCommand('Marker options', 'Remove marker');
     assert.equal((await client.byLabel('Go to Cutaway', { role: 'Button' })).length, 0);
     await click('Undo');
     await control('Go to Cutaway');
@@ -4415,7 +4447,7 @@ const cases = [
     const middle = async () => (await timelineRows(blue))[1];
     await client.click(await middle());
     const zoom = (await middle()).size.width / 10;
-    await timelineCommand('Clip tools', 'Slip');
+    await timelineCommand('Trim tools', 'Slip');
     await dragTimeline(await middle(), 2, zoom);
     const sourceIn = async () => {
       await click('Properties');
@@ -4427,7 +4459,7 @@ const cases = [
     const slipped = asset.start_pts + second + second * 2 / 30;
     await expectClipPositions(blue, [[0, 10], [10, 10], [20, 10]]);
     assert(Math.abs(await sourceIn() - slipped) <= 1);
-    await timelineCommand('Clip tools', 'Slide');
+    await timelineCommand('Trim tools', 'Slide');
     await dragTimeline(await middle(), 2, zoom);
     await expectClipPositions(blue, [[0, 12], [12, 10], [22, 8]]);
     assert(Math.abs(await sourceIn() - slipped) <= 1);
@@ -4550,7 +4582,7 @@ const cases = [
       await client.drag(slider, { x: slider.absolutePosition.x + slider.size.width * fraction,
         y: slider.absolutePosition.y + slider.size.height / 2 });
     };
-    await timelineCommand('Timeline', 'Toggle sequence overview');
+    await timelineCommand('Timeline view', 'Toggle sequence overview');
     await jumpFromOverview(0.75);
     await client.waitFor(async () => (await mounted()).some(item =>
       Number(/^Timeline start (\d+)/.exec(item.accessibleDescription)?.[1]) > 12000),
@@ -4559,7 +4591,7 @@ const cases = [
     await client.waitFor(async () => (await mounted()).some(item =>
       Number(/^Timeline start (\d+)/.exec(item.accessibleDescription)?.[1]) < 500),
     { description: 'sequence overview returns to early clips without changing zoom' });
-    await timelineCommand('Timeline', 'Toggle sequence overview');
+    await timelineCommand('Timeline view', 'Toggle sequence overview');
     await scrollArea('timeline_scroll', -64000, 0);
     const later = await client.waitFor(async () => {
       const view = await client.find({ id: 'EditorWindow::timeline_scroll' });
@@ -4573,7 +4605,7 @@ const cases = [
     await client.click(later);
     await waitState(`playhead ${start} frames`);
     await expectColor('blue');
-    await timelineCommand('Timeline', 'Toggle snapping');
+    await click('Toggle snapping');
     const current = async () => (await mounted()).find(item => item.accessibleDescription.startsWith(`Timeline start ${start} frames`));
     const item = await current();
     await client.drag(item, { x: item.absolutePosition.x + item.size.width / 2 + 12,
@@ -4697,7 +4729,7 @@ const cases = [
     assert.equal((await clip()).accessibleDescription, original);
     assert.equal((await clip()).size.width, 900 * 16);
     for (let i = 0; i < 7 && (await clip()).size.width < 900 * 48; i++) {
-      await timelineCommand('Timeline', 'Zoom in');
+      await timelineCommand('Timeline view', 'Zoom in');
     }
     assert.equal((await clip()).size.width, 900 * 48);
     await expectColor('red');
@@ -4711,7 +4743,7 @@ const cases = [
     const window = await client.windowProperties();
     assert(fitted.absolutePosition.x + fitted.size.width <= window.size.width / window.scaleFactor);
     for (let i = 0; i < 6 && (await clip()).size.width >= 900; i++) {
-      await timelineCommand('Timeline', 'Zoom out');
+      await timelineCommand('Timeline view', 'Zoom out');
     }
     const pixelsPerFrame = (await clip()).size.width / 900;
     assert(pixelsPerFrame < 1);
@@ -4816,13 +4848,13 @@ const cases = [
     await click('Transform');
     await setClipProperty('Scale', 0.75);
     await click('Close inspector');
-    await timelineCommand('Clip tools', 'Toggle transform handles');
+    await click('Toggle transform handles');
     const grip = await control('Resize bottom right');
     const before = { x: grip.absolutePosition.x + grip.size.width / 2, y: grip.absolutePosition.y + grip.size.height / 2 };
     await client.drag(grip, { x: before.x - 60, y: before.y - 35 });
     await client.waitFor(async () => (await control('Resize bottom right')).absolutePosition.x < before.x - 25,
       { description: 'the native viewer scales the generated title' });
-    await timelineCommand('Clip tools', 'Toggle transform handles');
+    await click('Toggle transform handles');
     await click('Undo');
     await click('Undo');
     await waitState('assets 0; clips 1');
@@ -4873,11 +4905,11 @@ const cases = [
     await enter('Timeline end', 4);
     await click('Close inspector');
     await expectSubtitlePixels();
-    await timelineCommand('Monitoring', 'Show safe areas');
+    await click('Show safe areas');
     const actionSafe = await control('Action safe area', 'Image');
     const titleSafe = await control('Title safe area', 'Image');
     assert(Math.abs(titleSafe.size.width / actionSafe.size.width - 8 / 9) < 0.025);
-    await timelineCommand('Monitoring', 'Hide safe areas');
+    await click('Hide safe areas');
     assert.equal((await client.byLabel('Title safe area', { role: 'Image' })).length, 0);
     assert((await timelineClip('Handwritten cue')).accessibleDescription.includes('start 2 frames; duration 2'));
     const srt = join(output, 'burned-subtitles.srt');
@@ -4929,9 +4961,9 @@ const cases = [
     assert.match(card.accessibleDescription, /160 × 90 · Still image/);
     await expectPreviewPoint(0.5, 0.5, 'red');
     await click('Close media');
-    await click('Add');
     await click('Add video track');
     await click('Add');
+    await chooseMobileCommand('Choose media');
     await click('Add selected media');
     await waitState('clips 2');
     await client.click(await timelineClip(name));
@@ -5163,6 +5195,10 @@ const cases = [
     const { outgoing, incoming, red } = await openDissolveFixture('authored-dissolve');
     await click(`Edit cut after ${red}`);
     await waitState('playhead 6 frames');
+    await click('Close inspector');
+    await seek(4);
+    await click('Edit outgoing cut');
+    await waitState('playhead 6 frames');
     await color([0, 0, 255]);
     await click('Compare sides');
     await client.waitFor(async () => {
@@ -5366,7 +5402,7 @@ const cases = [
     await sourceSync(blue, 2);
     await client.click(await timelineClip(red));
     await seek(5);
-    await timelineCommand('Monitoring', 'Camera angles');
+    await click('Camera angles');
     await expectPreviewPoint(0.25, 0.25, 'red');
     await expectPreviewPoint(0.75, 0.25, 'blue');
     await click(`Cut to ${blue}`);
@@ -5530,6 +5566,7 @@ const cases = [
     await changeSpeed(200);
     await clipFrames(name, 30);
     await click('Add');
+    await chooseMobileCommand('Choose media');
     await click('Add selected media');
     await waitState('clips 2');
     await fitTimeline();
@@ -5540,13 +5577,13 @@ const cases = [
     await changeSpeed(50);
     await waitState('Video track clips cannot overlap');
     assert.equal((await timelineRows(name)).length, 2);
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     await click('Lock Audio 1');
     await click('Close Audio mixer');
     await changeSpeed(400);
     await waitState('Audio 1 is locked');
     assert((await at(0)).accessibleDescription.includes('duration 30 frames'));
-    await timelineCommand('Monitoring', 'Audio mixer');
+    await click('Audio mixer');
     await click('Unlock Audio 1');
     await control('Lock Audio 1');
     await click('Close Audio mixer');
@@ -5558,7 +5595,7 @@ const cases = [
       return Number(selectedTiming.accessibleValue) === 30;
     }, { description: 'the clip inspector shows the selected clip at frame 30' });
     await click('Close inspector');
-    await timelineCommand('Clip tools', 'Delete clip');
+    await click('Delete clip');
     await waitState('clips 1');
     await fitTimeline();
     await activate(() => at(0));
@@ -5801,7 +5838,9 @@ const cases = [
     await seedStill('red', 2);
     await seek(0);
     const choose = async name => {
-      await timelineCommand('Monitoring', 'Color scopes');
+      const [current] = await client.byLabel('Change color scope', { role: 'Button' });
+      if (current) await client.click(current);
+      else await click('Color scopes');
       await client.click(await control(name));
       await client.waitFor(async () => !(await client.byLabel('Close Color scopes', { role: 'Button' })).length,
         { description: 'choosing a scope returns to the video monitor' });
@@ -5823,8 +5862,15 @@ const cases = [
     await choose('Vectorscope');
     await plot(/Vectorscope · Cb (-?\d+)–(-?\d+) · Cr (-?\d+)–(-?\d+)/,
       ([cb, , , cr]) => cb < -20 && cr > 100);
-    await choose('Scopes off');
+    await click('Nodes');
+    await control('Color scopes');
+    await control('Color scope plot', 'Image');
+    await click('Close scopes');
     assert.equal((await client.byLabel('Color scope plot', { role: 'Image' })).length, 0);
+    await choose('RGB histogram');
+    await click('Edit');
+    await control('Color scope plot', 'Image');
+    await click('Close scopes');
   }],
   ['Create, rename, duplicate and reopen independent sequences sharing one media library', async () => {
     await launch();

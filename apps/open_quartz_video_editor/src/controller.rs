@@ -2545,16 +2545,20 @@ impl Controller {
         }
         #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
         if let Some(window) = self.window.upgrade() {
-            let (status, peaks) = self.audio.as_ref().map_or_else(
-                || (String::new(), Vec::new()),
+            let (peak, clipping, status, peaks) = self.audio.as_ref().map_or_else(
+                || (0, false, String::new(), Vec::new()),
                 |audio| {
-                    let clipping = if audio.clock.clipping() { " · clipping" } else { "" };
-                    let status = format!("Audio output {}%{clipping}", (audio.clock.peak() * 100.0).round() as u32);
+                    let peak = (audio.clock.peak() * 100.0).round() as i32;
+                    let clipping = audio.clock.clipping();
+                    let warning = if clipping { " · clipping" } else { "" };
+                    let status = format!("Audio output {peak}%{warning}");
                     let peaks = audio.clock.track_peaks().map(|peak| (peak * 100.0).round() as i32).collect();
-                    (status, peaks)
+                    (peak, clipping, status, peaks)
                 }
             );
             if window.get_audio_level().as_str() != status { window.set_audio_level(status.into()); }
+            if window.get_audio_output_peak() != peak { window.set_audio_output_peak(peak); }
+            if window.get_audio_output_clipping() != clipping { window.set_audio_output_clipping(clipping); }
             if window.get_audio_track_peaks().iter().ne(peaks.iter().copied()) {
                 window.set_audio_track_peaks(ModelRc::new(VecModel::from(peaks)));
             }
