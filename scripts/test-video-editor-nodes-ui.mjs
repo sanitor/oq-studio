@@ -260,6 +260,24 @@ async function revealInspector(label, role = 'TextInput') {
   }
   throw Error(`Inspector did not reveal ${label} after real scrolling`);
 }
+async function enableQualifier() {
+  let clicked = false;
+  await client.waitFor(async () => {
+    try {
+      const checkbox = await revealInspector('Qualifier enabled', 'Checkbox');
+      if (checkbox.accessibleChecked) return true;
+      if (!clicked && checkbox.accessibleEnabled !== false) {
+        await client.click(checkbox);
+        clicked = true;
+      }
+    } catch (error) {
+      // Applying another Corrector parameter can remount this control before
+      // the pointer action is dispatched. Resolve its current handle again.
+      if (!/element.*(?:destroyed|stale)|stale.*element/i.test(error.message)) throw error;
+    }
+    return false;
+  }, { description: 'the native qualifier checkbox is checked' });
+}
 async function expandShader() {
   const controls = await client.byLabel('Expand SHADER EDITOR', { role: 'Button' });
   if (controls.length) await client.activate(controls[0]);
@@ -997,7 +1015,7 @@ async function runVideoCases() {
     };
     await edit(CORRECTOR_EXPOSURE, '-2'); await waitColor('dim-cyan');
     await client.activate(await revealInspector('Corrector palette Qualifier', 'Button'));
-    await client.click(await revealInspector('Qualifier enabled', 'Checkbox'));
+    await enableQualifier();
     await edit('Corrector Hue half-width', '36'); await waitColor('cyan');
     await client.activate(await revealInspector('Corrector Output Matte', 'Button')); await waitColor('black');
     await edit('Corrector Hue center', '180'); await waitColor('white');
@@ -1085,7 +1103,7 @@ async function parameterControls() {
     };
     await edit('Corrector Warmth override', '25');
     await client.activate(await revealInspector('Corrector palette Qualifier', 'Button'));
-    await client.click(await revealInspector('Qualifier enabled', 'Checkbox'));
+    await enableQualifier();
     await client.activate(await revealInspector('Corrector Output Matte', 'Button'));
     await waitColor('white');
     await fileAction('SAVE AS', project, 'Save project');
