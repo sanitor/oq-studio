@@ -4,7 +4,7 @@
 
 **A native video editor for Windows, macOS, iOS, iPadOS, and Android.** Cut on a multitrack timeline, grade and composite with per-clip GPU node graphs, and use local AI to turn dialogue into an editable rough cut or isolate a person in a shot.
 
-[Desktop downloads](https://github.com/sanitor/oq-studio/releases) · [Mobile builds](#get-studio) · [中文使用文档](apps/open_quartz_video_editor/README.md) · [Roadmap](apps/open_quartz_video_editor/TODO.md)
+[Desktop downloads](https://github.com/sanitor/oq-studio/releases) · [Mobile builds](#get-studio) · [中文使用说明书](docs/manual/README.md) · [Roadmap](apps/open_quartz_video_editor/TODO.md)
 
 ![OpenQuartz Studio for macOS editing Orbit Study, with the media library, program monitor, title and caption tracks, and timeline markers](docs/images/readme/desktop-edit.webp)
 

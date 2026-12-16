@@ -3,6 +3,8 @@
 独立 Rust + Slint 应用，和原节点图应用 `apps/open_quartz_slint` 并列，提供素材库、硬件预览、多轨时间线及片段级 Nodes 渲染管线。**Nodes复用OpenQuartz节点编辑器交互与GPU图执行，工作区流程参考DaVinci Resolve Color页**；不声称完整Resolve功能对等，不包含其专有代码、品牌和资源。
 
 
+安装、剪辑、调色和交付流程见 [中文使用说明书](../../docs/manual/README.md)。
+
 优先事项和暂缓的功能见 [后续计划](TODO.md)。
 
 ## 启动
