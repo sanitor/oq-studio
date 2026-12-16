@@ -3003,6 +3003,11 @@ async function runVideoCases() {
    await client.waitFor(async () => (await mounted(true)).some(item =>
      Number(/^Timeline start (\d+)/.exec(item.accessibleDescription)?.[1]) < 500),
    { description: 'sequence overview returns to early clips without changing zoom' });
+   const overview = await client.find({ label: 'Sequence overview', role: 'Slider' });
+   await client.setValue(overview, '100');
+   await waitState('playhead 100 frames');
+   await waitState('Frame 100 · source PTS');
+   await expectColor('blue');
    await click('Toggle sequence overview');
    const viewport = await client.find({ id: 'EditorWindow::timeline_scroll' });
    await client.value('dispatch_pointer_scroll', {
@@ -3015,6 +3020,7 @@ async function runVideoCases() {
    const start = Number(/^Timeline start (\d+)/.exec(later.accessibleDescription)[1]);
    await client.click(later);
    await waitState(`playhead ${start} frames`);
+   await waitState(`Frame ${start} · source PTS`);
    await expectColor('blue');
    await click('Toggle timeline snapping');
    const selected = (await mounted(true)).find(row => row.accessibleDescription.startsWith(`Timeline start ${start} frames`));

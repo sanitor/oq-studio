@@ -1202,10 +1202,9 @@ export component EditorWindow inherits Window {
         root.set_zoom((timeline_scroll.visible-width / 1px - 32) / max(1, root.sequence_duration));
         timeline_scroll.content-x = 0px;
     }
-    function jump_from_overview(frame: int) {
+    function pan_from_overview(frame: int) {
         let desired = timeline_scroll.visible-width / 2 - 10px - frame * root.timeline_zoom * 1px;
         timeline_scroll.content-x = clamp(desired, min(0px, timeline_scroll.visible-width - timeline_scroll.content-width), 0px);
-        root.seek_frame(frame);
     }
     function ruler_label(frame: int) -> string {
         if root.timeline_zoom >= 4 { return frame + "f"; }
@@ -1943,12 +1942,35 @@ export component EditorWindow inherits Window {
                             horizontal-stretch: 1;
                             background: #1b1e21;
                             overview := Slider {
+                                property <bool> preview_pending: false;
+                                property <int> preview_frame: 0;
                                 x: 8px; width: parent.width - 16px; height: 22px;
                                 accessible-label: "Sequence overview";
                                 minimum: 0; maximum: max(1, root.sequence_duration - 1); step: 1;
                                 enabled: root.sequence_duration > 0;
                                 value: root.selected_frame;
-                                changed(value) => { root.jump_from_overview(Math.round(value)); }
+                                changed(value) => {
+                                    self.preview_frame = Math.round(value);
+                                    self.preview_pending = true;
+                                    root.pan_from_overview(self.preview_frame);
+                                }
+                                released(value) => {
+                                    self.preview_pending = false;
+                                    let frame = Math.round(value);
+                                    if frame != root.selected_frame { root.seek_frame(frame); }
+                                }
+                            }
+                            // Move the viewport at pointer speed and submit only
+                            // the latest preview frame between timer ticks.
+                            Timer {
+                                interval: 80ms;
+                                running: overview.preview_pending;
+                                triggered => {
+                                    overview.preview_pending = false;
+                                    if overview.preview_frame != root.selected_frame {
+                                        root.seek_frame(overview.preview_frame);
+                                    }
+                                }
                             }
                             for band in root.overview_bands: Rectangle {
                                 x: overview.x + band.start * overview.width;
