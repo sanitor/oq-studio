@@ -32,6 +32,45 @@ mod tests {
         }
     }
     #[test]
+    #[cfg(all(target_os = "macos", not(feature = "hosted-e2e")))]
+    #[ignore = "requires native VideoToolbox playback and a Metal device"]
+    fn rotated_video_is_upright_in_source_and_timeline() {
+        crate::media::configure_runtime().unwrap();
+        // The coded 96×64 frame is red on the left and blue on the right.
+        // A 90° track display matrix makes it 64×96, blue above red.
+        let asset = crate::media::import(&crate::media::test_fixture("rotated-video.mp4")).unwrap();
+        assert_eq!((asset.width, asset.height), (64, 96));
+        let (mut bridge, _, _) = PreviewBridge::new().unwrap();
+        let check = |bridge: &PreviewBridge, request: PreviewRequest| {
+            let ticket = request.ticket;
+            bridge.request(request).unwrap();
+            let update = wait(bridge, ticket);
+            assert_eq!(update.actual_pts_ns, Some(0));
+            assert_eq!(update.cpu_copy_bytes, 0);
+            let image = update.image.unwrap();
+            let pixels = pollster::block_on(bridge.backend.read_texture_rgba(
+                &image.output().texture, 64, 96,
+            )).unwrap();
+            let pixel = |x: usize, y: usize| &pixels[(y * 64 + x) * 4..][..4];
+            let blue = pixel(32, 24);
+            let red = pixel(32, 72);
+            assert!(blue[2] > 210 && blue[0] < 30, "top pixel: {blue:?}");
+            assert!(red[0] > 210 && red[2] < 30, "bottom pixel: {red:?}");
+        };
+        check(&bridge, asset_request(asset.clone(), 1, 0, 0, 64, 96));
+
+        let mut project = document::EditorDocument::default();
+        project.set_sequence(64, 96, document::Rational::new(30, 1).unwrap()).unwrap();
+        let asset_id = asset.id.clone();
+        let track_id = project.data.tracks[0].id.clone();
+        project.add_asset(asset).unwrap();
+        project.place_clip(&asset_id, &track_id, None).unwrap();
+        let request = sequence_request(&project.data, 2, 0, 0, |_| None, None).unwrap();
+        check(&bridge, request);
+        bridge.shutdown();
+    }
+
+    #[test]
     #[cfg_attr(
         all(any(target_os = "macos", windows), not(feature = "test-still-preview")),
         ignore = "requires native hardware video playback"

@@ -9,6 +9,7 @@ pub(super) struct Conversion {
     primaries: u8,
     managed: bool,
     camera: Option<CameraLog>,
+    rotation: u8,
 }
 
 impl Conversion {
@@ -25,22 +26,29 @@ impl Conversion {
             ColorPrimaries::Bt470Bg => 1,
             ColorPrimaries::Bt2020 => 2,
         };
-        Self { format, matrix, full: color.full_range, transfer, primaries, managed, camera }
+        Self { format, matrix, full: color.full_range, transfer, primaries, managed, camera, rotation: 0 }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn with_rotation(mut self, quarter_turns: u8) -> Self {
+        self.rotation = quarter_turns;
+        self
     }
 
     pub(super) fn key(&self) -> u16 {
         u16::from(((self.format * 6 + self.matrix * 2 + u8::from(self.full)) * 4 + self.transfer) * 3 + self.primaries)
             + if self.managed { 216 } else { 0 }
             + self.camera.map_or(0, |profile| profile.index() as u16 * 432)
+            + (u16::from(self.rotation) << 12)
     }
 
     pub(super) fn create(&self, device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
-        let Self { format, matrix, full, transfer, primaries, managed, camera } = *self;
-        create_pipeline(device, format, matrix, full, transfer, primaries, managed, camera)
+        let Self { format, matrix, full, transfer, primaries, managed, camera, rotation } = *self;
+        create_pipeline(device, format, matrix, full, transfer, primaries, managed, camera, rotation)
     }
 }
 
-fn create_pipeline(device: &wgpu::Device, format: u8, matrix: u8, full: bool, transfer: u8, primaries: u8, managed: bool, camera: Option<CameraLog>) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+fn create_pipeline(device: &wgpu::Device, format: u8, matrix: u8, full: bool, transfer: u8, primaries: u8, managed: bool, camera: Option<CameraLog>, rotation: u8) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
     let (kr, kb) = match matrix { 0 => (0.299f64, 0.114f64), 1 => (0.2126, 0.0722), _ => (0.2627, 0.0593) };
     let kg = 1.0 - kr - kb;
     let (scale, y_offset, y_range, c_mid, c_range) = match (format, full) {
@@ -82,13 +90,20 @@ fn create_pipeline(device: &wgpu::Device, format: u8, matrix: u8, full: bool, tr
         let encoded = select(1.055 * pow(max(mapped, vec3f(0.0)), vec3f(1.0 / 2.4)) - vec3f(0.055), 12.92 * mapped, mapped <= vec3f(0.0031308));
         return clamp(encoded, vec3f(0.0), vec3f(1.0));
     "#) };
+    // Inverse display rotation maps each output pixel to the coded plane once.
+    let source_uv = match rotation {
+        1 => "vec2f(1.0 - uv.y, uv.x)",
+        2 => "vec2f(1.0) - uv",
+        3 => "vec2f(uv.y, 1.0 - uv.x)",
+        _ => "uv",
+    };
     let source = format!(r#"
 struct O {{ @builtin(position) p: vec4f, @location(0) uv: vec2f }}
 @vertex fn vs(@builtin(vertex_index) i: u32) -> O {{ var o: O; let x = f32(i / 2u) * 4.0 - 1.0; let y = f32(i % 2u) * 4.0 - 1.0; o.p = vec4f(x,y,0,1); o.uv = vec2f((x+1.0)*0.5,(1.0-y)*0.5); return o; }}
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
 @group(0) @binding(1) var uv_tex: texture_2d<f32>;
 fn output_color(v: vec3f) -> vec3f {{ {transfer} }}
-@fragment fn fs(@location(0) uv: vec2f) -> @location(0) vec4f {{ let ys = textureDimensions(y_tex); let cs = textureDimensions(uv_tex); let p = vec2i(clamp(uv * vec2f(ys), vec2f(0.0), vec2f(ys - 1u))); let c = vec2i(clamp(uv * vec2f(cs), vec2f(0.0), vec2f(cs - 1u))); {conversion} }}
+@fragment fn fs(@location(0) uv: vec2f) -> @location(0) vec4f {{ let q = {source_uv}; let ys = textureDimensions(y_tex); let cs = textureDimensions(uv_tex); let p = vec2i(clamp(q * vec2f(ys), vec2f(0.0), vec2f(ys - 1u))); let c = vec2i(clamp(q * vec2f(cs), vec2f(0.0), vec2f(cs - 1u))); {conversion} }}
 "#);
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("native-video-conversion"), source: wgpu::ShaderSource::Wgsl(source.into()) });
     let entries = [0, 1].map(|binding| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None });

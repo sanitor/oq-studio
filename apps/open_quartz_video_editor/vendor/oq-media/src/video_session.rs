@@ -48,6 +48,8 @@ pub struct HardwareFrame {
     color: ColorInfo,
     pts_ns: Option<i64>,
     timestamp: Option<SourceTimestamp>,
+    #[cfg(target_os = "macos")]
+    rotation: u8,
 }
 // The retained AVFrame and native surface are immutable after publication. FFmpeg's
 // buffer references are thread-safe and the consumer never receives mutable access.
@@ -69,6 +71,8 @@ impl HardwareFrame {
             color: self.color,
             pts_ns: self.pts_ns,
             timestamp: self.timestamp,
+            #[cfg(target_os = "macos")]
+            rotation: self.rotation,
         })
     }
     #[cfg(target_os = "macos")]
@@ -113,11 +117,27 @@ impl HardwareFrame {
         let height = context.height.max(0) as u64;
         (row * height + row * height.div_ceil(2)).div_ceil(65_536) * 65_536
     }
+    fn display_dimensions(&self) -> (u32, u32) {
+        let dimensions = unsafe { ((*self.raw).width as u32, (*self.raw).height as u32) };
+        #[cfg(target_os = "macos")]
+        return rotated_dimensions(dimensions, self.rotation);
+        #[cfg(windows)]
+        return dimensions;
+    }
     pub fn width(&self) -> u32 {
-        unsafe { (*self.raw).width as u32 }
+        self.display_dimensions().0
     }
     pub fn height(&self) -> u32 {
-        unsafe { (*self.raw).height as u32 }
+        self.display_dimensions().1
+    }
+    #[cfg(target_os = "macos")]
+    pub fn coded_dimensions(&self) -> (u32, u32) {
+        unsafe { ((*self.raw).width as u32, (*self.raw).height as u32) }
+    }
+    /// Number of counterclockwise quarter turns from the coded picture.
+    #[cfg(target_os = "macos")]
+    pub fn rotation_quarter_turns(&self) -> u8 {
+        self.rotation
     }
     pub fn format(&self) -> PixelFormat {
         self.format
@@ -241,12 +261,40 @@ fn surface_format(raw: &ffi::AVFrame) -> Result<(PixelFormat, bool), MediaError>
     Ok((format, raw.color_range == ffi::AVColorRange::AVCOL_RANGE_JPEG))
 }
 
+#[cfg(target_os = "macos")]
+fn rotated_dimensions((width, height): (u32, u32), rotation: u8) -> (u32, u32) {
+    if rotation % 2 == 0 { (width, height) } else { (height, width) }
+}
+
+#[cfg(target_os = "macos")]
+fn display_rotation(bytes: &[u8]) -> Result<u8, MediaError> {
+    // FFmpeg exposes the native-endian QuickTime matrix. The last row's x/y
+    // translation positions the rotated rectangle. The GPU addresses that
+    // rectangle in local coordinates. Reject scaling, mirroring and perspective.
+    let matrix: [u8; 36] = bytes.try_into().map_err(|_| MediaError::unsupported(
+        "Invalid video display matrix"
+    ))?;
+    let [a, b, u, c, d, v, _, _, w] =
+        std::array::from_fn(|i| i32::from_ne_bytes(matrix[i * 4..i * 4 + 4].try_into().unwrap()));
+    const ONE: i32 = 1 << 16;
+    const REVERSE: i32 = -ONE;
+    match (a, b, c, d, u, v, w) {
+        (ONE, 0, 0, ONE, 0, 0, 0x4000_0000) => Ok(0),
+        (0, REVERSE, ONE, 0, 0, 0, 0x4000_0000) => Ok(1),
+        (REVERSE, 0, 0, REVERSE, 0, 0, 0x4000_0000) => Ok(2),
+        (0, ONE, REVERSE, 0, 0, 0, 0x4000_0000) => Ok(3),
+        _ => Err(MediaError::unsupported("Video display matrix must be a right-angle rotation")),
+    }
+}
+
 pub struct Session {
     path: PathBuf,
     input: format::context::Input,
     decoder: codec::decoder::Video,
     stream_index: usize,
     info: SourceInfo,
+    #[cfg(target_os = "macos")]
+    rotation: u8,
     cancelled: Arc<AtomicBool>,
     request_cancelled: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     io_started: Arc<Mutex<Instant>>,
@@ -402,14 +450,13 @@ impl Session {
             codec,
             has_audio,
         };
-        // Display matrices require transformation, which this slice does not apply.
-        if stream
-            .side_data()
-            .any(|s| s.kind() == ffmpeg_next::codec::packet::side_data::Type::DisplayMatrix)
-        {
-            return Err(crate::MediaError::unsupported(
-                "Video display matrix/rotation is unsupported",
-            ));
+        let matrix = stream.side_data()
+            .find(|s| s.kind() == ffmpeg_next::codec::packet::side_data::Type::DisplayMatrix);
+        #[cfg(target_os = "macos")]
+        let rotation = matrix.map(|matrix| display_rotation(matrix.data())).transpose()?.unwrap_or(0);
+        #[cfg(windows)]
+        if matrix.is_some() {
+            return Err(MediaError::unsupported("Video display matrix/rotation is unsupported"));
         }
         let mut context = codec::context::Context::from_parameters(stream.parameters())
             .map_err(|e| format!("Cannot create decoder: {e}"))?;
@@ -444,6 +491,8 @@ impl Session {
             decoder,
             stream_index,
             info,
+            #[cfg(target_os = "macos")]
+            rotation,
             cancelled,
             request_cancelled,
             io_started,
@@ -469,7 +518,11 @@ impl Session {
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
-        (self.decoder.width(), self.decoder.height())
+        let dimensions = (self.decoder.width(), self.decoder.height());
+        #[cfg(target_os = "macos")]
+        return rotated_dimensions(dimensions, self.rotation);
+        #[cfg(windows)]
+        return dimensions;
     }
 
     fn is_cancelled(&self) -> bool {
@@ -715,17 +768,25 @@ impl Session {
                             "Cropped video is unsupported",
                         ));
                     }
-                    if !unsafe {
+                    let matrix = unsafe {
                         ffi::av_frame_get_side_data(
                             frame.as_ptr(),
                             ffi::AVFrameSideDataType::AV_FRAME_DATA_DISPLAYMATRIX,
-                        )
-                    }
-                    .is_null()
-                    {
-                        return Err(crate::MediaError::unsupported(
-                            "Video frame rotation is unsupported",
-                        ));
+                        ).as_ref()
+                    };
+                    if let Some(_matrix) = matrix {
+                        #[cfg(target_os = "macos")]
+                        {
+                            if _matrix.size != 36 || _matrix.data.is_null() {
+                                return Err(MediaError::unsupported("Invalid video frame display matrix"));
+                            }
+                            let bytes = unsafe { std::slice::from_raw_parts(_matrix.data, _matrix.size) };
+                            if display_rotation(bytes)? != self.rotation {
+                                return Err(MediaError::unsupported("Video frame rotation differs from the track rotation"));
+                            }
+                        }
+                        #[cfg(windows)]
+                        return Err(MediaError::unsupported("Video frame rotation is unsupported"));
                     }
                     if raw.sample_aspect_ratio.num > 0
                         && raw.sample_aspect_ratio.den > 0
@@ -847,6 +908,8 @@ impl Session {
                             },
                             pts_ns: pts,
                             timestamp,
+                            #[cfg(target_os = "macos")]
+                            rotation: self.rotation,
                         },
                         source_epoch: self.source_epoch,
                         timeline_epoch: self.timeline_epoch,

@@ -199,6 +199,8 @@ impl GpuBackend {
         if width == 0 || height == 0 || width > limit || height > limit || output.width != width || output.height != height || !matches!(output.format, TextureFormat::Rgba8Unorm | TextureFormat::Rgba16Float) {
             return Err("invalid VideoToolbox frame or output dimensions/format".into());
         }
+        #[cfg(target_os = "macos")]
+        let (width, height) = frame.coded_dimensions();
         let buffer = frame.pixel_buffer();
         if buffer.is_null() { return Err("null VideoToolbox pixel buffer".into()); }
         let (pixel_type, plane_count) = unsafe { (CVPixelBufferGetPixelFormatType(buffer), CVPixelBufferGetPlaneCount(buffer)) };
@@ -254,6 +256,8 @@ impl GpuBackend {
             cv_textures[plane] = Some(cv_texture);
         }
         let conversion = Conversion::new(format, frame.color(), output.format == TextureFormat::Rgba16Float, camera);
+        #[cfg(target_os = "macos")]
+        let conversion = conversion.with_rotation(frame.rotation_quarter_turns());
         let (layout, pipeline) = state.pipelines.entry(conversion.key()).or_insert_with(|| conversion.create(&self.device));
         let view0 = textures[0].as_ref().unwrap().create_view(&Default::default());
         let view1 = textures[if format == 2 { 0 } else { 1 }].as_ref().unwrap().create_view(&Default::default());

@@ -301,6 +301,13 @@ impl NativeVideoSource {
         } else {
             (None, None)
         };
+        #[cfg(target_os = "macos")]
+        let info = if let Some(session) = &exact_session {
+            let (width, height) = session.dimensions();
+            NativeVideoInfo { width, height, ..info }
+        } else {
+            info
+        };
         let mut source = Self {
             ffmpeg,
             config,
